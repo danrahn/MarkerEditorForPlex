@@ -399,8 +399,10 @@ export class MarkerTable {
         const tableBody = this.#tbody();
         if (this.#markers.length === 0) {
             // This is the first marker for the episode, which means we also have
-            // to remove the placeholder 'No markers found' row.
-            tableBody.removeChild(tableBody.firstChild);
+            // to remove any placeholder 'No markers found' row.
+            for (const placeholder of tableBody.querySelectorAll('.noMarkerRow')) {
+                tableBody.removeChild(placeholder);
+            }
         }
 
         let newIndex = 0;
@@ -502,7 +504,7 @@ export class MarkerTable {
         }
 
         this.#animateRowRemoval(row, () => {
-            if (needsNoMarkerRow) {
+            if (needsNoMarkerRow && !tableBody.querySelector('.noMarkerRow')) {
                 tableBody.insertBefore(TableElements.noMarkerRow(), tableBody.firstChild);
             }
         });

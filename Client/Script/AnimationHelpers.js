@@ -107,11 +107,11 @@ export function animateOpacity(ele, start, end, options, callback) {
  * @param {string} prop */
 function checkProp(ele, prop) {
     let sav = ele.style[prop];
-    if ((ele instanceof HTMLImageElement) && prop in ['width', 'height']) {
+    if ((ele instanceof HTMLImageElement) && ['width', 'height'].includes(prop)) {
         // For images, use the width/height property directly if
         // the style isn't set, but make sure it ends with 'px'.
         sav ||= ele[prop];
-        if (sav === 'number') {
+        if (typeof sav === 'number') {
             sav += 'px';
         }
     }

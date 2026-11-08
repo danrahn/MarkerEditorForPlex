@@ -1,25 +1,33 @@
 // Test dependencies
 import TestBase from './TestBase.js';
 
-import BasicCRUD from './TestClasses/BasicCRUDTest.js';
-import ImageTest from './TestClasses/ImageTest.js';
-import MultipleMarkers from './TestClasses/MultipleMarkersTest.js';
 
 // Server/Shared dependencies
 import { ConsoleLog, ContextualLog } from '../Shared/ConsoleLog.js';
 import { GetServerState, ServerState } from '../Server/ServerState.js';
+
+import AuthTest from './TestClasses/AuthTest.js';
+import BasicCRUD from './TestClasses/BasicCRUDTest.js';
 import BulkAddTest from './TestClasses/BulkAddTest.js';
 import BulkDeleteTest from './TestClasses/BulkDeleteTest.js';
 import ChapterTest from './TestClasses/ChapterTest.js';
 import ClientTests from './TestClasses/ClientTests.js';
+import ConfigBootstrapTest from './TestClasses/ConfigBootstrapTest.js';
 import ConfigTest from './TestClasses/ConfigTest.js';
-import DateUtilTest from './TestClasses/DateUtilTest.js';
 import DeleteAllTest from './TestClasses/DeleteAllTest.js';
 import DetachedModeTest from './TestClasses/DetachedModeTest.js';
+import ImageTest from './TestClasses/ImageTest.js';
 import ImportExportTest from './TestClasses/ImportExportTest.js';
+import LifecycleTest from './TestClasses/LifecycleTest.js';
+import MarkerCacheManagerTest from './TestClasses/MarkerCacheManagerTest.js';
+import MarkerEditCacheTest from './TestClasses/MarkerEditCacheTest.js';
+import MultipleMarkers from './TestClasses/MultipleMarkersTest.js';
+import PurgeTest from './TestClasses/PurgeTest.js';
+import QueryParseTest from './TestClasses/QueryParseTest.js';
 import QueryTest from './TestClasses/QueryTest.js';
 import ShiftTest from './TestClasses/ShiftTest.js';
 import TimeExpressionTest from './TestClasses/TimeExpressionTest.js';
+import TransactionBuilderTest from './TestClasses/TransactionBuilderTest.js';
 
 
 /**
@@ -77,14 +85,21 @@ class TestRunner {
         ShiftTest,
         BulkDeleteTest,
         BulkAddTest,
+        AuthTest,
         DeleteAllTest,
         ClientTests,
         DetachedModeTest,
         ImportExportTest,
+        LifecycleTest,
         ChapterTest,
-        DateUtilTest,
+        ConfigBootstrapTest,
         ConfigTest,
+        MarkerCacheManagerTest,
+        MarkerEditCacheTest,
+        PurgeTest,
+        QueryParseTest,
         TimeExpressionTest,
+        TransactionBuilderTest,
     };
 
     constructor() {
@@ -150,9 +165,9 @@ class TestRunner {
                     method : 'POST',
                     headers : { accept : 'application/json' }
                 }
-            ).then(d => d.json()).then(_ => {
+            ).then(d => d.json()).then(async _ => {
                 TestLog.info('Finished running tests, cleaning up and exiting process.');
-                TestBase.Cleanup();
+                await TestBase.Cleanup();
             }).catch(err => {
                 TestLog.error(err.message, `Trouble shutting down test server`);
             });

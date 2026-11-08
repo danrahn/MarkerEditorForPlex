@@ -3,8 +3,10 @@ import { readdirSync } from 'fs';
 
 import { ProjectRoot } from '../../Server/Config/MarkerEditorConfig.js';
 
-import TestBase from '../TestBase.js';
+import TestBase, { ExpectLog } from '../TestBase.js';
 import TestHelpers from '../TestHelpers.js';
+
+import { ConsoleLog } from '../../Shared/ConsoleLog.js';
 
 class ImageTest extends TestBase {
     constructor() {
@@ -39,7 +41,7 @@ class ImageTest extends TestBase {
     /**
      * Ensure we return a failing status code if a non-existent icon is asked for. */
     async testMissingSVG() {
-        this.expectFailure();
+        using _expectFailure = new ExpectLog(ConsoleLog.Level.Error);
         const endpoint = `i/_BADIMAGE.svg`;
         const result = await this.get(endpoint);
         TestHelpers.verify(result.status === 404, `Expected request for "${endpoint}" to return 404, found ${result.status}`);

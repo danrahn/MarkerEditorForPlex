@@ -9,6 +9,9 @@ ENV NODE_ENV=$NODE_ENV
 COPY package*.json ./
 RUN npm ci && npm cache clean --force
 
+# ffmpeg for on-the-fly thumbnail generation
+RUN apt-get update && apt-get install -y ffmpeg && apt-get clean && rm -rf /var/lib/apt/lists/*
+
 # Copy everything else over
 COPY . .
 

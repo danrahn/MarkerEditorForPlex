@@ -1,5 +1,8 @@
-import TestBase from '../TestBase.js';
+import TestBase, { ExpectLog } from '../TestBase.js';
 import TestHelpers from '../TestHelpers.js';
+
+import { ConsoleLog } from '../../Shared/ConsoleLog.js';
+import { PostCommands } from '../../Shared/PostCommands.js';
 
 /**
  * Integration test for basic Create, Update, and Delete operations.
@@ -136,7 +139,7 @@ class BasicCRUD extends TestBase {
     /**
      * Ensure attempting to add a marker with a negative index fails. */
     async testNegativeStart() {
-        this.expectFailure();
+        using _expectFailure = new ExpectLog(ConsoleLog.Level.Error);
         const show = TestBase.DefaultMetadata.Show1;
         const response = await this.addMarkerRaw(show.Season1.Episode1.Id, -1, 10000);
 
@@ -146,7 +149,7 @@ class BasicCRUD extends TestBase {
     /**
      * A marker can't have the same start and end time. */
     async testEqualStartAndEnd() {
-        this.expectFailure();
+        using _expectFailure = new ExpectLog(ConsoleLog.Level.Error);
         const show = TestBase.DefaultMetadata.Show1;
         const response = await this.addMarkerRaw(show.Season1.Episode1.Id, 10000, 10000);
 
@@ -177,7 +180,7 @@ class BasicCRUD extends TestBase {
      * Helper that tries to add a marker to an item with the given metadataId,
      * which isn't an episode. */
     async #addToWrongMetadataType(metadataId) {
-        this.expectFailure();
+        using _expectFailure = new ExpectLog(ConsoleLog.Level.Error);
         const response = await this.addMarkerRaw(metadataId, 0, 10000);
 
         return TestHelpers.verifyBadRequest(response);
@@ -272,8 +275,7 @@ class BasicCRUD extends TestBase {
     /**
      * Ensure we fail if we attempt to edit a marker that doesn't exist. */
     async testEditOfNonexistentMarker() {
-        // Don't surface expected errors from the main application log
-        this.expectFailure();
+        using _expectFailure = new ExpectLog(ConsoleLog.Level.Error);
         /* MarkerId of 100 = arbitrary bad value */
         const response = await this.editMarkerRaw(100, 0, 10000, 'intro', false /*final*/);
 
@@ -283,9 +285,8 @@ class BasicCRUD extends TestBase {
     /**
      * Ensure that if we try to mark an intro marker final, we still edit it, but don't mark it final. */
     async testEditOfFinalIntroMarker() {
-        // With default config, taggings id 1 is a marker from 15 to 45 seconds.
         const show = TestBase.DefaultMetadata.Show1;
-        this.expectFailure(); // We get warned about doing this, as we should.
+        using _expectFailure = new ExpectLog(ConsoleLog.Level.Warn);
         const marker = await this.editMarker(show.Season1.Episode2.Marker1.Id, 14000, 46000, 'intro', true /*final*/);
 
         return TestHelpers.validateMarker(marker,
@@ -358,7 +359,7 @@ class BasicCRUD extends TestBase {
      * Helper to verify that the given DefaultMetadata Marker was deleted.
      * @param {{Id: number, Start: number, End: number, Index: number, Type: string, Final: boolean}} toDelete */
     async #testSingleDelete(toDelete) {
-        const marker = await this.send('delete', { id : toDelete.Id });
+        const marker = await this.send(PostCommands.DeleteMarker, { id : toDelete.Id });
         return TestHelpers.validateMarker(
             marker,
             toDelete.Type,
@@ -374,9 +375,8 @@ class BasicCRUD extends TestBase {
     /**
      * Ensure we fail if we attempt to delete a marker that doesn't exist. */
     async testDeleteOfNonexistentMarker() {
-        // Don't surface expected errors from the main application log
-        this.expectFailure();
-        const response = await this.send('delete', {
+        using _expectFailure = new ExpectLog(ConsoleLog.Level.Error);
+        const response = await this.send(PostCommands.DeleteMarker, {
             id : 100, /* arbitrary bad value */
         }, true /*raw*/);
 
@@ -385,7 +385,7 @@ class BasicCRUD extends TestBase {
 
     /** Small helper that tests start > end requests for adding and editing markers. */
     async #flippedTestHelper(endpoint, parameters) {
-        this.expectFailure();
+        using _expectFailure = new ExpectLog(ConsoleLog.Level.Error);
         const response = await this.send(endpoint, parameters, true /*raw*/);
 
         return TestHelpers.verifyBadRequest(response, `${endpoint} with startMs greater than endMs`);

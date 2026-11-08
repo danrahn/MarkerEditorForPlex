@@ -1,7 +1,11 @@
 import { MarkerEnum, MarkerType } from '../../Shared/MarkerType.js';
 import { PlexQueries } from '../../Server/PlexQueryManager.js';
-import TestBase from '../TestBase.js';
+import { PostCommands } from '../../Shared/PostCommands.js';
+
+import TestBase, { ExpectLog } from '../TestBase.js';
 import TestHelpers from '../TestHelpers.js';
+
+import { ConsoleLog } from '../../Shared/ConsoleLog.js';
 
 class DeleteAllTest extends TestBase {
     constructor() {
@@ -15,6 +19,8 @@ class DeleteAllTest extends TestBase {
             this.deleteCreditsMarkersMovieTest,
             this.deleteAdMarkersTest,
             this.deleteBadSectionNoOpTest,
+            this.deleteAllInvalidDeleteTypeIsClean,
+            this.deleteAllPreservesUnseededSectionTest,
         ];
     }
 
@@ -26,7 +32,7 @@ class DeleteAllTest extends TestBase {
         this.#verifyShowMarkerCountPrecondition();
 
         /** @type {{ deleted : number, backupDeleted : number, cacheDeleted : number }} */
-        const data = await this.send('nuke_section', { sectionId : 1, deleteType : MarkerEnum.All });
+        const data = await this.send(PostCommands.Nuke, { sectionId : 1, deleteType : MarkerEnum.All });
 
         // TODO: Better tracking of '6' if/when it changes. It'd be much easier to have a single source of truth.
         TestHelpers.verify(data.deleted === 6, `Expected 6 markers to be deleted from section 1, got ${data.deleted}`);
@@ -48,7 +54,7 @@ class DeleteAllTest extends TestBase {
         this.#verifyMovieMarkerCountPrecondition();
 
         /** @type {{ deleted : number, backupDeleted : number, cacheDeleted : number }} */
-        const data = await this.send('nuke_section', { sectionId : 2, deleteType : MarkerEnum.All });
+        const data = await this.send(PostCommands.Nuke, { sectionId : 2, deleteType : MarkerEnum.All });
 
         TestHelpers.verify(data.deleted === 5, `Expected 5 markers to be deleted from section 2, got ${data.deleted}`);
         TestHelpers.verify(data.cacheDeleted === 5, `Expected 5 markers to be deleted from section 2 cache, got ${data.cacheDeleted}`);
@@ -69,7 +75,7 @@ class DeleteAllTest extends TestBase {
         this.#verifyShowMarkerCountPrecondition();
 
         /** @type {{ deleted : number, backupDeleted : number, cacheDeleted : number }} */
-        const data = await this.send('nuke_section', { sectionId : 1, deleteType : MarkerEnum.Intro });
+        const data = await this.send(PostCommands.Nuke, { sectionId : 1, deleteType : MarkerEnum.Intro });
 
         // TODO: Better tracking of '6' if/when it changes. It'd be much easier to have a single source of truth.
         TestHelpers.verify(data.deleted === 4, `Expected 4 markers to be deleted from section 1, got ${data.deleted}`);
@@ -90,7 +96,7 @@ class DeleteAllTest extends TestBase {
         this.#verifyMovieMarkerCountPrecondition();
 
         /** @type {{ deleted : number, backupDeleted : number, cacheDeleted : number }} */
-        const data = await this.send('nuke_section', { sectionId : 2, deleteType : MarkerEnum.Intro });
+        const data = await this.send(PostCommands.Nuke, { sectionId : 2, deleteType : MarkerEnum.Intro });
 
         TestHelpers.verify(data.deleted === 2, `Expected 2 markers to be deleted from section 2, got ${data.deleted}`);
         TestHelpers.verify(data.cacheDeleted === 2, `Expected 2 markers to be deleted from section 2 cache, got ${data.cacheDeleted}`);
@@ -110,7 +116,7 @@ class DeleteAllTest extends TestBase {
         this.#verifyShowMarkerCountPrecondition();
 
         /** @type {{ deleted : number, backupDeleted : number, cacheDeleted : number }} */
-        const data = await this.send('nuke_section', { sectionId : 1, deleteType : MarkerEnum.Credits });
+        const data = await this.send(PostCommands.Nuke, { sectionId : 1, deleteType : MarkerEnum.Credits });
 
         // TODO: Better tracking of '6' if/when it changes. It'd be much easier to have a single source of truth.
         TestHelpers.verify(data.deleted === 2, `Expected 2 markers to be deleted from section 1, got ${data.deleted}`);
@@ -132,7 +138,7 @@ class DeleteAllTest extends TestBase {
         this.#verifyMovieMarkerCountPrecondition();
 
         /** @type {{ deleted : number, backupDeleted : number, cacheDeleted : number }} */
-        const data = await this.send('nuke_section', { sectionId : 2, deleteType : MarkerEnum.Credits });
+        const data = await this.send(PostCommands.Nuke, { sectionId : 2, deleteType : MarkerEnum.Credits });
 
         TestHelpers.verify(data.deleted === 2, `Expected 2 markers to be deleted from section 2, got ${data.deleted}`);
         TestHelpers.verify(data.cacheDeleted === 2, `Expected 2 markers to be deleted from section 2 cache, got ${data.cacheDeleted}`);
@@ -153,7 +159,7 @@ class DeleteAllTest extends TestBase {
         this.#verifyMovieMarkerCountPrecondition();
 
         /** @type {{ deleted : number, backupDeleted : number, cacheDeleted : number }} */
-        const data = await this.send('nuke_section', { sectionId : 2, deleteType : MarkerEnum.Ad });
+        const data = await this.send(PostCommands.Nuke, { sectionId : 2, deleteType : MarkerEnum.Ad });
 
         TestHelpers.verify(data.deleted === 1, `Expected 1 marker to be deleted from section 2, got ${data.deleted}`);
         TestHelpers.verify(data.cacheDeleted === 1, `Expected 1 marker to be deleted from section 2 cache, got ${data.cacheDeleted}`);
@@ -172,10 +178,30 @@ class DeleteAllTest extends TestBase {
      * Don't do anything if a bad section is provided. */
     async deleteBadSectionNoOpTest() {
         /** @type {{ deleted : number, backupDeleted : number, cacheDeleted : number }} */
-        const data = await this.send('nuke_section', { sectionId : 3, deleteType : MarkerEnum.Intro | MarkerEnum.Credits });
+        const data = await this.send(PostCommands.Nuke, { sectionId : 3, deleteType : MarkerEnum.Intro | MarkerEnum.Credits });
         TestHelpers.verify(data.deleted === 0, `Expected no deleted markers when nuking invalid section, got ${data.deleted}`);
         TestHelpers.verify(data.deleted === 0, `Expected no deleted cached markers when nuking invalid section, got ${data.cacheDeleted}`);
         TestHelpers.verify(data.backupDeleted === 0, `Didn't expect any backup markers to be deleted, got ${data.backupDeleted}`);
+    }
+
+    /**
+     * Calling nuke_section with an invalid deleteType (0 = no marker types) should reject cleanly,
+     * not delete random markers. */
+    async deleteAllInvalidDeleteTypeIsClean() {
+        using _expectFailure = new ExpectLog(ConsoleLog.Level.Error);
+        const response = await this.send(PostCommands.Nuke, { sectionId : 1, deleteType : 0 }, true /*raw*/);
+        await TestHelpers.verifyError(response, 400, 'nuke_section with deleteType=0');
+
+        // All TV markers should remain intact.
+        this.#verifyShowMarkerCountPrecondition();
+    }
+
+    /**
+     * Calling nuke_section on one section must not affect the other library section. */
+    async deleteAllPreservesUnseededSectionTest() {
+        // Nuke section 2 (Movies) and verify section 1 (TV) is untouched.
+        await this.send(PostCommands.Nuke, { sectionId : 2, deleteType : MarkerEnum.All });
+        this.#verifyShowMarkerCountPrecondition();
     }
 
     /**

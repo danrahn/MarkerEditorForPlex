@@ -1,4 +1,5 @@
 import { existsSync, readFileSync } from 'fs';
+import { randomBytes, timingSafeEqual } from 'crypto';
 import { join } from 'path';
 
 import { AssetRoot } from './Config/MarkerEditorConfig.js';
@@ -23,6 +24,43 @@ let IsTest = false;
  * Returns whether the server is running in test mode.
  * @returns {boolean} */
 export function isTestRun() { return IsTest; }
+
+/** Request header the test harness uses to identify itself. */
+export const TestHarnessHeader = 'x-marker-editor-test-harness';
+
+/**
+ * Random per-process token that identifies requests from the test harness. It's only ever
+ * generated in-process by the harness itself (via getTestHarnessToken), so simply launching
+ * a server with --test isn't enough to bypass authentication or rate limiting.
+ * @type {string?} */
+let TestHarnessToken = null;
+
+/**
+ * Retrieve (generating if needed) the token the test harness must send via TestHarnessHeader.
+ * Only meaningful during test runs, and only accessible to in-process callers.
+ * @returns {string} */
+export function getTestHarnessToken() {
+    TestHarnessToken ??= randomBytes(32).toString('hex');
+    return TestHarnessToken;
+}
+
+/**
+ * Returns whether the given request came from the in-process test harness, which is allowed
+ * to bypass authentication for server lifecycle commands and ignore rate limits.
+ * @param {import('express').Request} request
+ * @returns {boolean} */
+export function isTestHarnessRequest(request) {
+    if (!IsTest || !TestHarnessToken) {
+        return false;
+    }
+
+    const provided = request?.headers?.[TestHarnessHeader];
+    if (typeof provided !== 'string' || provided.length !== TestHarnessToken.length) {
+        return false;
+    }
+
+    return timingSafeEqual(Buffer.from(provided), Buffer.from(TestHarnessToken));
+}
 
 /**
  * Parse command line arguments.

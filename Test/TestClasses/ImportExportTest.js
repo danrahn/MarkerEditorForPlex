@@ -1,8 +1,11 @@
-import TestBase from '../TestBase.js';
+import TestBase, { ExpectLog } from '../TestBase.js';
 import TestHelpers from '../TestHelpers.js';
 import { TestLog } from '../TestRunner.js';
 
-import { createReadStream, createWriteStream, existsSync, rmSync } from 'fs';
+import { ConsoleLog } from '../../Shared/ConsoleLog.js';
+import { PostCommands } from '../../Shared/PostCommands.js';
+
+import { createReadStream, createWriteStream, existsSync, rmSync, writeFileSync } from 'fs';
 import FormData from 'form-data';
 import { gunzipSync } from 'zlib';
 import { join } from 'path';
@@ -33,6 +36,13 @@ class ImportExportTest extends TestBase {
             this.ignoreImportTest,
             this.mergeImportTest,
             this.importMultiEpisodeGuid,
+            this.importNonSqliteFileRejected,
+            this.importTruncatedFileRejected,
+            this.importNewerSchemaVersionRejected,
+            this.importEmptyMarkersTableRejected,
+            this.exportMusicSectionReturnsZeroMarkers,
+            this.importDuplicateMarkerWithOverwriteUpdatesTimestamp,
+            this.importGuidNotInLiveDbIgnoredGracefully,
         ];
     }
 
@@ -106,7 +116,7 @@ class ImportExportTest extends TestBase {
         const episodeId = sd.Season2.Episode1.Id;
 
         /** @type {SerializedMarkerData} */
-        const markerMap = await this.send('query', { keys : episodeId });
+        const markerMap = await this.send(PostCommands.Query, { keys : episodeId });
         TestHelpers.verify(episodeId in markerMap);
         const markers = markerMap[episodeId];
         TestHelpers.verify(markers.length === 3, `Expected episode to have 3 markers after import, found ${markers.length}`);
@@ -205,7 +215,7 @@ class ImportExportTest extends TestBase {
 
         const e1 = TestBase.DefaultMetadata.Show1.Season1.Episode1;
         const e2 = TestBase.DefaultMetadata.Show1_1.Season1.Episode1;
-        const markerMap = await this.send('query', { keys : [e1.Id, e2.Id] });
+        const markerMap = await this.send(PostCommands.Query, { keys : [e1.Id, e2.Id] });
         TestHelpers.verify(e1.Id in markerMap && e2.Id in markerMap, `Unexpected query response`);
         const m1 = markerMap[e1.Id];
         const m2 = markerMap[e2.Id];
@@ -213,6 +223,160 @@ class ImportExportTest extends TestBase {
         TestHelpers.verify(m2.length === 1, `Expected episode2 to have 1 marker after import, found ${m1.length}`);
         TestHelpers.validateMarker(m1[0], MarkerType.Intro, e1.Id, null, null, 15000, 45000, 0, false, this.testDb);
         TestHelpers.validateMarker(m2[0], MarkerType.Intro, e2.Id, null, null, 15000, 45000, 0, false, this.testDb);
+    }
+
+    /**
+     * Importing a file that isn't a SQLite database at all should be rejected with 400. */
+    async importNonSqliteFileRejected() {
+        // Write JPEG magic bytes followed by random data - definitely not a SQLite file.
+        writeFileSync(this.#dbPath(), Buffer.from([0xFF, 0xD8, 0xFF, 0xE0, 0, 16, 'J', 'F', 'I', 'F', 0, 1, 1, 0, 0, 0]));
+
+        const response = await this.#submitImport(1 /*sectionId*/, MarkerConflictResolution.Overwrite);
+        await this.#verifyImportError(response, 400, 'non-sqlite file import');
+    }
+
+    /**
+     * Importing a truncated/empty file should be rejected with 400. */
+    async importTruncatedFileRejected() {
+        // Just write a few bytes - not enough to be a valid SQLite file.
+        writeFileSync(this.#dbPath(), Buffer.from('not a database'));
+
+        const response = await this.#submitImport(1 /*sectionId*/, MarkerConflictResolution.Overwrite);
+        await this.#verifyImportError(response, 400, 'truncated file import');
+    }
+
+    /**
+     * Importing a database with a schema_version greater than the application supports should be rejected. */
+    async importNewerSchemaVersionRejected() {
+        // Build a valid SQLite database with schema_version=999.
+        const db = SqliteDatabase.OpenDatabase(this.#dbPath(), true /*allowCreate*/);
+        const txn = new TransactionBuilder(db);
+        txn.addStatement(`
+            CREATE TABLE markers (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                marker_type TEXT NOT NULL,
+                start INTEGER NOT NULL,
+                end INTEGER NOT NULL,
+                modified_at INTEGER DEFAULT NULL,
+                created_at INTEGER NOT NULL,
+                extra TEXT NOT NULL,
+                guid TEXT NOT NULL
+            );`);
+        txn.addStatement(`CREATE TABLE schema_version (version INTEGER);`);
+        txn.addStatement(`INSERT INTO schema_version (version) VALUES (999);`);
+        // Include at least one marker so the import doesn't fail for a different reason first.
+        txn.addStatement(`
+            INSERT INTO markers (marker_type, start, end, created_at, extra, guid)
+            VALUES ('intro', 0, 5000, 1000, ?, '6');`, [ExtraData.Intro]);
+        txn.exec();
+        db.close();
+
+        const response = await this.#submitImport(1 /*sectionId*/, MarkerConflictResolution.Overwrite);
+        await this.#verifyImportError(response, 400, 'newer-schema-version import');
+    }
+
+    /**
+     * Importing a valid-schema database with zero markers should be rejected with a meaningful error. */
+    async importEmptyMarkersTableRejected() {
+        // Build a valid db with the right schema_version but no marker rows.
+        this.#writeImportDb([] /*no rows*/);
+
+        const response = await this.#submitImport(1 /*sectionId*/, MarkerConflictResolution.Overwrite);
+        await this.#verifyImportError(response, 400, 'empty-markers import');
+    }
+
+    /**
+     * Exporting the music section (or any unsupported section) should return a clean 400, not a crash. */
+    async exportMusicSectionReturnsZeroMarkers() {
+        // Section 3 is the seeded music section. Music doesn't support markers, so the export endpoint
+        // returns 400 - the contract is that it must not crash or return a malformed body.
+        const exported = await this.get(`export/3`);
+        TestHelpers.verify(exported.status === 400,
+            `Expected music section export to return 400, got ${exported.status}.`);
+    }
+
+    /**
+     * Importing a marker with the same guid+timestamps as an existing one should be reported as
+     * identical (not added a second time) when resolveType is Overwrite. */
+    async importDuplicateMarkerWithOverwriteUpdatesTimestamp() {
+        // Use an existing seeded marker (Show1.Season1.Episode2.Marker1, guid='3').
+        const ep = TestBase.DefaultMetadata.Show1.Season1.Episode2;
+        const importData = [
+            ['intro', ep.Marker1.Start, ep.Marker1.End, undefined, 1000, ExtraData.Intro, '3'],
+        ];
+
+        const result = await this.#importInternal(importData, 1 /*sectionId*/, MarkerConflictResolution.Overwrite);
+        // Identical marker should be flagged as identical, not added.
+        this.#verifyImportResultValues(result, {
+            added : 0,
+            identical : 1,
+            deleted : 0,
+            modified : 0,
+            ignored : 0,
+        });
+    }
+
+    /**
+     * Importing a marker with a guid that doesn't match any live media should be ignored, not added or errored. */
+    async importGuidNotInLiveDbIgnoredGracefully() {
+        // Use a totally unknown guid that no metadata_item references.
+        const importData = [
+            ['intro', 1000, 5000, undefined, 1000, ExtraData.Intro, 'unknown-guid-zzz'],
+        ];
+
+        const result = await this.#importInternal(importData, 1 /*sectionId*/, MarkerConflictResolution.Overwrite);
+        TestHelpers.verify(result.added === 0,
+            `Expected 0 markers added for unknown guid, found ${result.added}.`);
+        TestHelpers.verify(typeof result.ignored === 'number',
+            `Expected ignored count to be a number, found ${typeof result.ignored}.`);
+    }
+
+    /**
+     * Submit the current #dbPath() file as an import request and return the raw response.
+     * @param {number} sectionId
+     * @param {number} resolveType
+     * @returns {Promise<import('http').IncomingMessage>} */
+    #submitImport(sectionId, resolveType) {
+        const form = new FormData();
+        form.append('sectionId', sectionId);
+        form.append('resolveType', resolveType);
+        form.append('database', createReadStream(this.#dbPath()));
+        return new Promise((resolve, _) => {
+            form.submit('http://localhost:3233/import_db', (err, res) => {
+                if (err) throw err;
+                resolve(res);
+            });
+        });
+    }
+
+    /**
+     * Verify that an import response represents a failure with the expected status code and an Error payload.
+     * @param {import('http').IncomingMessage} response
+     * @param {number} expectedStatus
+     * @param {string} testCase */
+    async #verifyImportError(response, expectedStatus, testCase) {
+        using _expectFailure = new ExpectLog(ConsoleLog.Level.Error);
+        TestHelpers.verify(response.statusCode === expectedStatus,
+            `Expected ${testCase} to return ${expectedStatus}, found ${response.statusCode}.`);
+
+        /** @type {Buffer} */
+        const data = await new Promise((resolve, _) => {
+            const chunks = [];
+            response.on('data', chunk => chunks.push(chunk));
+            response.on('end', () => {
+                const buf = Buffer.concat(chunks);
+                // The server compresses error responses too.
+                try {
+                    resolve(gunzipSync(buf));
+                } catch (_e) {
+                    resolve(buf);
+                }
+            });
+        });
+
+        const payload = JSON.parse(data.toString());
+        TestHelpers.verify(typeof payload.Error === 'string' && payload.Error.length > 0,
+            `Expected ${testCase} response to include an Error string, found ${JSON.stringify(payload)}.`);
     }
 
     /**
@@ -262,7 +426,7 @@ class ImportExportTest extends TestBase {
     async #validateS1S1E2(expectedStart, expectedEnd) {
         const show = TestBase.DefaultMetadata.Show1;
         const episodeId = TestBase.DefaultMetadata.Show1.Season1.Episode2.Id;
-        const markerMap = await this.send('query', { keys : episodeId });
+        const markerMap = await this.send(PostCommands.Query, { keys : episodeId });
         TestHelpers.verify(episodeId in markerMap, `Expected id ${episodeId} in marker query results`);
         const markers = markerMap[episodeId];
         TestHelpers.verify(markers.length === 1, `Expected episode to have 1 marker after import, found ${markers.length}`);

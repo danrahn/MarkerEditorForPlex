@@ -1,9 +1,9 @@
 /** External dependencies */
 import { createServer as createHttpServer } from 'http';
 import { createServer as createHttpsServer } from 'https';
-import { default as express } from 'express';
+import express from 'express';
 import { randomBytes } from 'crypto';
-import { default as session } from 'express-session';
+import session from 'express-session';
 
 import Open from 'open';
 import rateLimit from 'express-rate-limit';
@@ -19,12 +19,13 @@ import { isBinary, resetAutoSuspendTimeout, sendJsonError } from './ServerHelper
 import { PostCommands, SuspendedWhitelist } from '../Shared/PostCommands.js';
 import { Config } from './Config/MarkerEditorConfig.js';
 import { ContextualLog } from '../Shared/ConsoleLog.js';
+import { isTestHarnessRequest } from './CLIHandler.js';
 import { runPostCommand } from './PostCommands.js';
 import { User } from './Authentication/Authentication.js';
 
 import GETHandler from './GETHandler.js';
 import ServerError from './ServerError.js';
-import { default as Sqlite3Store } from './Authentication/SqliteSessionStore.js';
+import Sqlite3Store from './Authentication/SqliteSessionStore.js';
 
 const Log = ContextualLog.Create('ServerCore');
 
@@ -74,11 +75,14 @@ function createServer(host, port, ssl, resolve) {
             validate : rateLimitValidate,
         };
 
-        app.use(new RegExp(`.*/${PostCommands.Login}`), rateLimit(strictRateLimit));
-        app.use(new RegExp(`.*/${PostCommands.NeedsPassword}`), rateLimit(strictRateLimit));
+        app.use(new RegExp(`.*/${PostCommands.Login}`), rateLimit({ ...strictRateLimit, skip : isTestHarnessRequest }));
+        app.use(new RegExp(`.*/${PostCommands.NeedsPassword}`), rateLimit({ ...strictRateLimit, skip : isTestHarnessRequest }));
 
         // Strict limit for other POST commands as well, but no limit for authenticated users.
-        app.post(/.*/, rateLimit({ skip : (req, _res) => req.session?.authenticated, ...strictRateLimit }), serverPost);
+        app.post(/.*/, rateLimit({
+            ...strictRateLimit,
+            skip : (req, _res) => isTestHarnessRequest(req) || req.session?.authenticated,
+        }), serverPost);
 
         // Pretty high limits for all GET requests. This should only affect loading everything
         // required for login.html, as the main page is only available after logging in.
@@ -86,7 +90,7 @@ function createServer(host, port, ssl, resolve) {
         app.get(/.*/, rateLimit({
             windowMs : 10000,
             limit : isBinary() ? 25 : 200, // Binary bundles JS into a single file, source gets raw JS (>40 files)
-            skip : (req, _res) => req.session?.authenticated,
+            skip : (req, _res) => isTestHarnessRequest(req) || req.session?.authenticated,
             validate : rateLimitValidate,
         }), serverGet);
     } else {
@@ -232,7 +236,7 @@ async function handlePost(req, res) {
     try {
         if (Object.prototype.hasOwnProperty.call(ServerActionMap, endpoint)
             && typeof ServerActionMap[endpoint] === 'function') {
-            if (!Config?.useAuth() || User.signedIn(req)) {
+            if (!Config?.useAuth() || User.signedIn(req) || isTestHarnessRequest(req)) {
                 await ServerActionMap[endpoint](res);
             } else {
                 sendJsonError(res, new ServerError('Not authorized', 401));

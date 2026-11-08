@@ -238,7 +238,7 @@ function getMarkerBreakdownTree(metadataId, includeSeasons) {
     } else {
         const mainData = MarkerCache.getTopLevelStats(metadataId);
         if (mainData) {
-            data = { mainData : data, seasonData : {} };
+            data = { mainData : mainData, seasonData : {} };
         }
     }
 

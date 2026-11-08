@@ -86,7 +86,7 @@ export class TableElements {
 
     /** Returns a spanning table row indicating an episode has no existing markers. */
     static noMarkerRow() {
-        return TableElements.spanningTableRow('No markers found');
+        return TableElements.spanningTableRow('No markers found', { class : 'noMarkerRow' });
     }
 
     /**

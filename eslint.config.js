@@ -77,6 +77,7 @@ export default [{
             argsIgnorePattern : '^_',
             varsIgnorePattern : '^_',
             caughtErrorsIgnorePattern : '^(_|e(rr|x)?)',
+            ignoreUsingDeclarations : true
         }],
         'no-use-before-define' : 'off',
 

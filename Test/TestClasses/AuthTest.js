@@ -1,0 +1,452 @@
+import TestBase, { ExpectLog } from '../TestBase.js';
+import TestHelpers from '../TestHelpers.js';
+
+import { getTestHarnessToken, TestHarnessHeader } from '../../Server/CLIHandler.js';
+import { ConsoleLog } from '../../Shared/ConsoleLog.js';
+
+import { PostCommands } from '../../Shared/PostCommands.js';
+
+/**
+ * Integration tests for authentication and session handling.
+ */
+class AuthTest extends TestBase {
+    static #username = 'AuthUser';
+    static #initialPassword = 'Password123!';
+    static #nextPassword = 'Password456!';
+
+    constructor() {
+        super();
+        this.testMethods = [
+            this.needsPasswordBeforeSetup,
+            this.firstPasswordSetAuthenticatesSession,
+            this.unauthenticatedCommandFails,
+            this.lifecycleCommandsRequireHarnessToken,
+            this.loginLogoutCycle,
+            this.changePasswordRequiresAuthentication,
+            this.changePasswordValidation,
+            this.changePasswordRotatesCredentials,
+            this.tamperedSessionCookieRejected,
+            this.emptyCredentialsRejected,
+            this.veryLongPasswordHandledSafely,
+            this.loginUsernameIsCaseInsensitive,
+            this.loginWithMismatchedUsernameRejected,
+            this.loginAllowedWhileServerSuspended,
+            this.coreCommandsBlockedWhileSuspendedEvenWhenAuthenticated,
+            this.multipleConcurrentSessionsAreValidTest,
+            this.expiredOrInvalidSessionDoesNotAffectOtherSessionsTest,
+        ];
+    }
+
+    className() { return 'AuthTest'; }
+
+    setupConfig() {
+        this.createConfig({
+            authentication : {
+                enabled : true,
+                sessionTimeout : 3600,
+                trustProxy : false,
+            }
+        });
+    }
+
+    /**
+     * When auth is enabled without a password, the server should require initial setup. */
+    async needsPasswordBeforeSetup() {
+        const result = await this.send(PostCommands.NeedsPassword);
+        TestHelpers.verify(result?.value === true,
+            `Expected check_password to report setup needed, found ${JSON.stringify(result)}.`);
+
+        const response = await this.sendBody(PostCommands.Login, {
+            username : AuthTest.#username,
+            password : AuthTest.#initialPassword,
+        }, true /*raw*/);
+        await TestHelpers.verifyError(response, 400, 'login before initial password setup');
+    }
+
+    /**
+     * Setting the first password should also authenticate the current session. */
+    async firstPasswordSetAuthenticatesSession() {
+        await this.#setInitialPassword();
+
+        const needsPassword = await this.send(PostCommands.NeedsPassword);
+        TestHelpers.verify(needsPassword?.value === false,
+            `Expected check_password to return false after setup, found ${JSON.stringify(needsPassword)}.`);
+
+        this.#verifySuccess(await this.send(PostCommands.Logout), 'logout after initial password setup');
+    }
+
+    /**
+     * Endpoints outside the auth whitelist should reject unauthenticated requests. */
+    async unauthenticatedCommandFails() {
+        await this.#setInitialPassword();
+        this.#verifySuccess(await this.send(PostCommands.Logout), 'logout before unauthorized access check');
+
+        using _expectFailure = new ExpectLog(ConsoleLog.Level.Error);
+        const response = await this.send(PostCommands.GetLibraries, {}, true /*raw*/);
+        await TestHelpers.verifyError(response, 401, 'authenticated command without login');
+    }
+
+    /**
+     * Server lifecycle commands are only allowed without authentication when the request carries the
+     * in-process test harness token, not just because the server was launched with --test. */
+    async lifecycleCommandsRequireHarnessToken() {
+        await this.#setInitialPassword();
+        this.#verifySuccess(await this.send(PostCommands.Logout), 'logout before lifecycle auth check');
+
+        for (const [description, token] of [['no harness token', undefined], ['bad harness token', 'a'.repeat(64)]]) {
+            using _expectFailure = new ExpectLog(ConsoleLog.Level.Error);
+            const headers = { accept : 'application/json' };
+            if (token) {
+                headers[TestHarnessHeader] = token;
+            }
+
+            const response = await fetch(`http://localhost:3233/${PostCommands.ServerSuspend}`, { method : 'POST', headers : headers });
+            await TestHelpers.verifyError(response, 401, `unauthenticated suspend with ${description}`);
+        }
+    }
+
+    /**
+     * Verify a normal login/logout flow, including incorrect credentials. */
+    async loginLogoutCycle() {
+        await this.#setInitialPassword();
+        this.#verifySuccess(await this.send(PostCommands.Logout), 'logout before login test');
+
+        let response;
+        {
+            using _expectFailure = new ExpectLog(ConsoleLog.Level.Error);
+            response = await this.sendBody(PostCommands.Login, {
+                username : AuthTest.#username,
+                password : 'WrongPassword!',
+            }, true /*raw*/);
+        }
+
+        await TestHelpers.verifyError(response, 401, 'login with incorrect password');
+
+        this.#verifySuccess(await this.sendBody(PostCommands.Login, {
+            username : AuthTest.#username.toLowerCase(),
+            password : AuthTest.#initialPassword,
+        }), 'login with correct credentials');
+
+        this.#verifySuccess(await this.send(PostCommands.Logout), 'logout after successful login');
+
+        {
+            using _expectFailure = new ExpectLog(ConsoleLog.Level.Error);
+            response = await this.send(PostCommands.Logout, {}, true /*raw*/);
+        }
+
+        await TestHelpers.verifyError(response, 401, 'logout while already signed out');
+    }
+
+    /**
+     * Changing the password after setup should require an authenticated session. */
+    async changePasswordRequiresAuthentication() {
+        await this.#setInitialPassword();
+        this.#verifySuccess(await this.send(PostCommands.Logout), 'logout before password change auth check');
+
+        using _expectFailure = new ExpectLog(ConsoleLog.Level.Error);
+        const response = await this.sendBody(PostCommands.ChangePassword, {
+            username : AuthTest.#username,
+            oldPass : AuthTest.#initialPassword,
+            newPass : AuthTest.#nextPassword,
+        }, true /*raw*/);
+        await TestHelpers.verifyError(response, 401, 'change password without authentication');
+    }
+
+    /**
+     * Password changes should reject empty and unchanged new passwords. */
+    async changePasswordValidation() {
+        await this.#setInitialPassword();
+
+        using _expectFailure = new ExpectLog(ConsoleLog.Level.Error);
+        let response = await this.sendBody(PostCommands.ChangePassword, {
+            username : AuthTest.#username,
+            oldPass : AuthTest.#initialPassword,
+            newPass : '',
+        }, true /*raw*/);
+        await TestHelpers.verifyError(response, 400, 'change password with empty new password');
+
+        response = await this.sendBody(PostCommands.ChangePassword, {
+            username : AuthTest.#username,
+            oldPass : AuthTest.#initialPassword,
+            newPass : AuthTest.#initialPassword,
+        }, true /*raw*/);
+        await TestHelpers.verifyError(response, 400, 'change password with unchanged password');
+    }
+
+    /**
+     * A successful password change should invalidate the old password and accept the new one. */
+    async changePasswordRotatesCredentials() {
+        await this.#setInitialPassword();
+
+        this.#verifySuccess(await this.sendBody(PostCommands.ChangePassword, {
+            username : AuthTest.#username,
+            oldPass : AuthTest.#initialPassword,
+            newPass : AuthTest.#nextPassword,
+        }), 'change password while authenticated');
+
+        this.#verifySuccess(await this.send(PostCommands.Logout), 'logout after password change');
+
+        {
+            using _expectFailure = new ExpectLog(ConsoleLog.Level.Error);
+            const response = await this.sendBody(PostCommands.Login, {
+                username : AuthTest.#username,
+                password : AuthTest.#initialPassword,
+            }, true /*raw*/);
+            await TestHelpers.verifyError(response, 401, 'login with old password after change');
+        }
+
+        this.#verifySuccess(await this.sendBody(PostCommands.Login, {
+            username : AuthTest.#username,
+            password : AuthTest.#nextPassword,
+        }), 'login with updated password');
+    }
+
+    /**
+     * A tampered session cookie should be rejected. The server uses a signed session id, so
+     * any modification invalidates the signature. */
+    async tamperedSessionCookieRejected() {
+        await this.#setInitialPassword();
+
+        // We're authenticated post-setInitialPassword; a query should succeed with the real cookie.
+        const ok = await this.send(PostCommands.GetLibraries);
+        TestHelpers.verify(ok instanceof Array,
+            `Precondition failed: get_sections with valid session should return an array.`);
+
+        // Tamper with the cookie. Use a syntactically-valid but signature-broken cookie value.
+        let response;
+        {
+            using _expectFailure = new ExpectLog(ConsoleLog.Level.Error);
+            response = await fetch(`http://localhost:3233/${PostCommands.GetLibraries}`, {
+                method : 'POST',
+                headers : {
+                    ...AuthTest.#harnessHeaders(),
+                    accept : 'application/json',
+                    cookie : 'markereditor.sid=s%3AnotARealSessionId.fakeSignatureValue',
+                },
+            });
+        }
+
+        await TestHelpers.verifyError(response, 401, 'request with tampered session cookie');
+    }
+
+    /**
+     * Empty username and empty password should both fail login with 401 (not crash, not 500). */
+    async emptyCredentialsRejected() {
+        await this.#setInitialPassword();
+        this.#verifySuccess(await this.send(PostCommands.Logout), 'logout before empty-credentials test');
+
+        let response;
+        {
+            using _expectFailure = new ExpectLog(ConsoleLog.Level.Error);
+            response = await this.sendBody(PostCommands.Login, {
+                username : '',
+                password : AuthTest.#initialPassword,
+            }, true /*raw*/);
+        }
+
+        await TestHelpers.verifyError(response, 401, 'login with empty username');
+
+        {
+            using _expectFailure = new ExpectLog(ConsoleLog.Level.Error);
+            response = await this.sendBody(PostCommands.Login, {
+                username : AuthTest.#username,
+                password : '',
+            }, true /*raw*/);
+        }
+
+        await TestHelpers.verifyError(response, 401, 'login with empty password');
+    }
+
+    /**
+     * A very long password should fail safely without crashing the server. */
+    async veryLongPasswordHandledSafely() {
+        await this.#setInitialPassword();
+        this.#verifySuccess(await this.send(PostCommands.Logout), 'logout before long-password test');
+
+        // 10K-character password - vastly exceeds anything reasonable.
+        const massivePassword = 'a'.repeat(10000);
+
+        using _expectFailure = new ExpectLog(ConsoleLog.Level.Error);
+        const response = await this.sendBody(PostCommands.Login, {
+            username : AuthTest.#username,
+            password : massivePassword,
+        }, true /*raw*/);
+        await TestHelpers.verifyError(response, 401, 'login with 10K-character password');
+
+        // Server should still be responsive afterwards (no crash).
+        this.#verifySuccess(await this.sendBody(PostCommands.Login, {
+            username : AuthTest.#username,
+            password : AuthTest.#initialPassword,
+        }), 'login after long-password attempt');
+    }
+
+    /**
+     * Usernames should be case-insensitive on login. */
+    async loginUsernameIsCaseInsensitive() {
+        await this.#setInitialPassword();
+        this.#verifySuccess(await this.send(PostCommands.Logout), 'logout before case-insensitive test');
+
+        // Mixed casing - should still log in.
+        this.#verifySuccess(await this.sendBody(PostCommands.Login, {
+            username : AuthTest.#username.toUpperCase(),
+            password : AuthTest.#initialPassword,
+        }), 'login with uppercased username');
+    }
+
+    /**
+     * Logging in with a username that doesn't match the configured user should be rejected. */
+    async loginWithMismatchedUsernameRejected() {
+        await this.#setInitialPassword();
+        this.#verifySuccess(await this.send(PostCommands.Logout), 'logout before mismatched-username test');
+
+        using _expectFailure = new ExpectLog(ConsoleLog.Level.Error);
+        const response = await this.sendBody(PostCommands.Login, {
+            username : 'NotTheRealUser',
+            password : AuthTest.#initialPassword,
+        }, true /*raw*/);
+        await TestHelpers.verifyError(response, 401, 'login with mismatched username');
+    }
+
+    /**
+     * Login should work even when the server is suspended AND auth is enabled - both whitelists allow it. */
+    async loginAllowedWhileServerSuspended() {
+        await this.#setInitialPassword();
+        this.#verifySuccess(await this.send(PostCommands.Logout), 'logout before suspend');
+
+        // Suspend the server. The suspend endpoint requires auth, but check_password and login don't.
+        // Since we're logged out, we can't suspend ourselves - log back in first.
+        this.#verifySuccess(await this.sendBody(PostCommands.Login, {
+            username : AuthTest.#username,
+            password : AuthTest.#initialPassword,
+        }), 'login before suspending');
+        await this.send(PostCommands.ServerSuspend);
+
+        this.#verifySuccess(await this.send(PostCommands.Logout), 'logout while suspended');
+
+        // Verify login is still possible while suspended.
+        this.#verifySuccess(await this.sendBody(PostCommands.Login, {
+            username : AuthTest.#username,
+            password : AuthTest.#initialPassword,
+        }), 'login while server suspended');
+
+        // Cleanup - resume the server.
+        await this.send(PostCommands.ServerResume);
+    }
+
+    /**
+     * Even an authenticated user can't run non-whitelisted commands while the server is suspended. */
+    async coreCommandsBlockedWhileSuspendedEvenWhenAuthenticated() {
+        await this.#setInitialPassword();
+
+        // We're authenticated at this point. Suspend, then try a non-whitelisted command.
+        await this.send(PostCommands.ServerSuspend);
+
+        const response = await this.send(PostCommands.GetLibraries, {}, true /*raw*/);
+        await TestHelpers.verifyError(response, 503, 'get_sections while authenticated but suspended');
+
+        // Cleanup.
+        await this.send(PostCommands.ServerResume);
+    }
+
+    /**
+     * Two sessions for the same user (e.g. different browser tabs) should both be valid concurrently.
+     * Verifies the session store doesn't invalidate prior sessions on new login. */
+    async multipleConcurrentSessionsAreValidTest() {
+        await this.#setInitialPassword();
+        // We're already authenticated from setInitialPassword.
+
+        // First session: make a regular request to confirm we're authenticated.
+        const sessionACookie = await this.#sessionCookieFromLogin();
+        TestHelpers.verify(!!sessionACookie, `Expected session A to have a cookie.`);
+
+        // Second session: log in again as the same user with a fresh "client" (no cookie).
+        const sessionBCookie = await this.#sessionCookieFromLogin();
+        TestHelpers.verify(!!sessionBCookie, `Expected session B to have a cookie.`);
+        TestHelpers.verify(sessionACookie !== sessionBCookie,
+            `Expected the two sessions to have different cookies.`);
+
+        // Both should be valid - hit get_sections with each.
+        const aResponse = await this.#fetchWithCookie(PostCommands.GetLibraries, sessionACookie);
+        TestHelpers.verify(aResponse.status === 200,
+            `Expected session A to remain valid (200), found ${aResponse.status}.`);
+
+        const bResponse = await this.#fetchWithCookie(PostCommands.GetLibraries, sessionBCookie);
+        TestHelpers.verify(bResponse.status === 200,
+            `Expected session B to remain valid (200), found ${bResponse.status}.`);
+    }
+
+    /**
+     * Logging out one session should NOT invalidate other concurrent sessions. */
+    async expiredOrInvalidSessionDoesNotAffectOtherSessionsTest() {
+        await this.#setInitialPassword();
+
+        const sessionA = await this.#sessionCookieFromLogin();
+        const sessionB = await this.#sessionCookieFromLogin();
+
+        // Log out session A explicitly.
+        const logoutResp = await fetch(`http://localhost:3233/${PostCommands.Logout}`, {
+            method : 'POST',
+            headers : { ...AuthTest.#harnessHeaders(), accept : 'application/json', cookie : sessionA },
+        });
+        TestHelpers.verify(logoutResp.status === 200, `Expected logout of session A to succeed, found ${logoutResp.status}.`);
+
+        // Session A should now be rejected.
+        {
+            using _expectFailure = new ExpectLog(ConsoleLog.Level.Error);
+            const aAfter = await this.#fetchWithCookie(PostCommands.GetLibraries, sessionA);
+            await TestHelpers.verifyError(aAfter, 401, 'session A after logout');
+        }
+
+        // Session B should still work.
+        const bAfter = await this.#fetchWithCookie(PostCommands.GetLibraries, sessionB);
+        TestHelpers.verify(bAfter.status === 200,
+            `Expected session B to remain valid after A logged out, found ${bAfter.status}.`);
+    }
+
+    /** Log in and return just the resulting session cookie (without affecting the test's #sessionCookie). */
+    async #sessionCookieFromLogin() {
+        // The server's POST handler parses multipart/form-data; use FormData to mirror the wire protocol.
+        const form = new FormData();
+        form.append('username', AuthTest.#username);
+        form.append('password', AuthTest.#initialPassword);
+        const response = await fetch(`http://localhost:3233/${PostCommands.Login}`, {
+            method : 'POST',
+            headers : AuthTest.#harnessHeaders(),
+            body : form,
+        });
+        const setCookie = response.headers.get('set-cookie');
+        const match = /markereditor\.sid=(?<sessionId>[^;]*)/.exec(setCookie || '');
+        return match?.groups?.sessionId ? `markereditor.sid=${match.groups.sessionId}` : '';
+    }
+
+    /** Make a raw request with the given cookie, bypassing the test's #sessionCookie. */
+    #fetchWithCookie(endpoint, cookie) {
+        return fetch(`http://localhost:3233/${endpoint}`, {
+            method : 'POST',
+            headers : { ...AuthTest.#harnessHeaders(), accept : 'application/json', cookie : cookie },
+        });
+    }
+
+    /**
+     * Headers that identify raw requests as coming from the test harness. This only exempts them from
+     * rate limiting, as these tests don't target server lifecycle commands (the only auth bypass). */
+    static #harnessHeaders() {
+        return { [TestHarnessHeader] : getTestHarnessToken() };
+    }
+
+    async #setInitialPassword() {
+        this.#verifySuccess(await this.sendBody(PostCommands.ChangePassword, {
+            username : AuthTest.#username,
+            oldPass : '',
+            newPass : AuthTest.#initialPassword,
+        }), 'initial password setup');
+    }
+
+    #verifySuccess(result, action) {
+        TestHelpers.verify(result?.success === true,
+            `Expected ${action} to succeed, found ${JSON.stringify(result)}.`);
+    }
+
+}
+
+export default AuthTest;

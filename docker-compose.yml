@@ -1,0 +1,77 @@
+# Example Docker Compose configuration for Marker Editor for Plex.
+#
+# Copy this file and adjust the host-side paths (the left side of each "host:container" mapping) for your
+# environment. Environment-specific copies can be named docker-compose.local.yml, which git ignores:
+#
+#     docker compose -f docker-compose.local.yml up -d
+#
+# IMPORTANT: It's strongly recommended to stop Plex Media Server and back up its database before editing markers.
+
+services:
+  marker-editor:
+    image: danrahn/intro-editor-for-plex:latest
+    container_name: marker-editor
+    restart: unless-stopped
+
+    # The first launch (when /Data/config.json doesn't exist yet) walks through an interactive setup. Keeping
+    # stdin/tty open lets you complete it by attaching to the container:
+    #
+    #     docker attach marker-editor    (detach afterwards with Ctrl+P, Ctrl+Q)
+    #
+    # Alternatively, create config.json in your /Data directory ahead of time (see config.example.json).
+    stdin_open: true
+    tty: true
+
+    ports:
+      # "<host port>:<container port>". The app listens on 3232 inside the container; change the left
+      # side to expose it on a different port on the host, e.g. "8080:3232" -> http://<host>:8080
+      - "3232:3232"
+
+    volumes:
+      # Required: where Marker Editor stores its own data (config.json, marker backup database, logs).
+      # Any empty directory on the host works.
+      - /path/to/marker-editor-data:/Data
+
+      # Required: the Plex Media Server data directory, i.e. the folder that contains "Plug-in Support",
+      # "Media", "Metadata", etc. The container always expects it at /PlexDataDirectory. Common locations:
+      #   Linux (native):        /var/lib/plexmediaserver/Library/Application Support/Plex Media Server
+      #   Plex in Docker:        <plex config volume>/Library/Application Support/Plex Media Server
+      #   Windows:               %LOCALAPPDATA%/Plex Media Server   (e.g. C:/Users/<you>/AppData/Local/Plex Media Server)
+      #   macOS:                 ~/Library/Application Support/Plex Media Server
+      # This must be writable, since marker edits are written directly to Plex's database.
+      - /path/to/Plex Media Server:/PlexDataDirectory
+
+      # Optional: your media files. Only needed if you want FFmpeg-generated thumbnails (as opposed to
+      # Plex's preview thumbnails), which requires reading the actual video files. Read-only is sufficient.
+      #
+      # Plex's database stores file paths as *Plex* sees them, which likely won't match where they're mounted
+      # here. Add a path mapping in Server Settings (or "pathMappings" in /Data/config.json) to translate them.
+      # For example, if Plex sees a file at "D:\TV\Show\S01E01.mkv" (Windows) or "/data/tv/Show/S01E01.mkv"
+      # (Plex in Docker), and that same directory is mounted below at /media/tv, use:
+      #
+      #     "pathMappings": [ { "from": "D:\\TV", "to": "/media/tv" } ]
+      #     "pathMappings": [ { "from": "/data/tv", "to": "/media/tv" } ]
+      #
+      # - /path/to/media:/media:ro
+
+      # Optional: media on a network share (SMB/CIFS), using the named volume defined at the bottom of this file.
+      # - type: volume
+      #   source: media-share
+      #   target: /media
+      #   read_only: true
+      #   volume:
+      #     nocopy: true
+
+# Optional: define an SMB/CIFS network share as a named volume (see "media-share" above). Credentials are read
+# from environment variables, or from a .env file next to this compose file (also ignored by git), e.g.:
+#
+#     NAS_USER=myuser
+#     NAS_PASSWORD=mypassword
+#
+# volumes:
+#   media-share:
+#     driver: local
+#     driver_opts:
+#       type: cifs
+#       device: "//<nas-host-or-ip>/<share>"
+#       o: "username=${NAS_USER},password=${NAS_PASSWORD},uid=1000,gid=1000,file_mode=0770,dir_mode=0770"

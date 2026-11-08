@@ -2,8 +2,12 @@ import FormData from 'form-data';
 import { gunzipSync } from 'zlib';
 
 import { BulkMarkerResolveType } from '../../Shared/PlexTypes.js';
-import TestBase from '../TestBase.js';
+import { PostCommands } from '../../Shared/PostCommands.js';
+
+import TestBase, { ExpectLog } from '../TestBase.js';
 import TestHelpers from '../TestHelpers.js';
+
+import { ConsoleLog } from '../../Shared/ConsoleLog.js';
 
 /** @typedef {!import('../../Shared/PlexTypes').SerializedBulkAddResult} SerializedBulkAddResult */
 /** @typedef {!import('../../Shared/PlexTypes').SerializedMarkerData} SerializedMarkerData */
@@ -35,6 +39,13 @@ class BulkAddTest extends TestBase {
             this.bulkAddTruncatedTest,
             this.bulkAddCustomTest,
             this.bulkAddCustomImplicitIgnoreTest,
+            this.bulkAddOnMovieRejectedTest,
+            this.bulkAddWithStartEqualsEndRejectedTest,
+            this.bulkAddWithStartGreaterThanEndRejectedTest,
+            this.bulkAddCustomWithInvalidEntryRejectedTest,
+            this.bulkAddInvalidMarkerTypeRejectedTest,
+            this.bulkAddIdenticalMarkerTimingsReportedAsConflictTest,
+            this.bulkAddAllEpisodesIgnoredAppliesZeroMarkersTest,
         ];
     }
 
@@ -481,6 +492,157 @@ class BulkAddTest extends TestBase {
     }
 
     /**
+     * Bulk add on a movie metadata id should be rejected (movies aren't supported by bulk operations). */
+    async bulkAddOnMovieRejectedTest() {
+        const movieId = TestBase.DefaultMetadata.Movie1.Id;
+        using _expectFailure = new ExpectLog(ConsoleLog.Level.Error);
+        const response = await this.send(PostCommands.BulkAdd, {
+            id : movieId,
+            start : 0,
+            end : 10000,
+            type : 'intro',
+            final : 0,
+            resolveType : BulkMarkerResolveType.Fail,
+            ignored : '',
+        }, true /*raw*/);
+        await TestHelpers.verifyError(response, 400, 'bulk_add on a movie');
+    }
+
+    /**
+     * Bulk add with start === end should be rejected (zero-duration markers are invalid). */
+    async bulkAddWithStartEqualsEndRejectedTest() {
+        const episode = TestBase.DefaultMetadata.Show3.Season1.Episode1;
+        using _expectFailure = new ExpectLog(ConsoleLog.Level.Error);
+        const response = await this.send(PostCommands.BulkAdd, {
+            id : episode.Id,
+            start : 5000,
+            end : 5000,
+            type : 'intro',
+            final : 0,
+            resolveType : BulkMarkerResolveType.Fail,
+            ignored : '',
+        }, true /*raw*/);
+        await TestHelpers.verifyError(response, 400, 'bulk_add with start===end');
+    }
+
+    /**
+     * Bulk add with start > end (both positive) should be rejected. */
+    async bulkAddWithStartGreaterThanEndRejectedTest() {
+        const episode = TestBase.DefaultMetadata.Show3.Season1.Episode1;
+        using _expectFailure = new ExpectLog(ConsoleLog.Level.Error);
+        const response = await this.send(PostCommands.BulkAdd, {
+            id : episode.Id,
+            start : 10000,
+            end : 5000,
+            type : 'intro',
+            final : 0,
+            resolveType : BulkMarkerResolveType.Fail,
+            ignored : '',
+        }, true /*raw*/);
+        await TestHelpers.verifyError(response, 400, 'bulk_add with start>end');
+    }
+
+    /**
+     * BulkAddCustom with at least one invalid entry (negative start) should reject the whole request. */
+    async bulkAddCustomWithInvalidEntryRejectedTest() {
+        const season = TestBase.DefaultMetadata.Show1.Season1;
+        const form = new FormData();
+        form.append('id', season.Id);
+        form.append('type', 'intro');
+        form.append('resolveType', BulkMarkerResolveType.Fail);
+        // Mix of valid + invalid (negative start)
+        form.append('markers', JSON.stringify({
+            [season.Episode1.Id] : { start : 0, end : 5000 },
+            [season.Episode3.Id] : { start : -1, end : 5000 }, // invalid
+        }));
+
+        using _expectFailure = new ExpectLog(ConsoleLog.Level.Error);
+        const response = await new Promise(resolve => {
+            form.submit('http://localhost:3233/add_custom', (err, res) => {
+                if (err) throw err;
+                resolve(res);
+            });
+        });
+        TestHelpers.verify(response.statusCode === 400,
+            `Expected add_custom with mixed valid+invalid entries to return 400, found ${response.statusCode}.`);
+
+        // Verify no marker was added to either episode (whole-batch atomicity).
+        const markerMap = await this.send(PostCommands.Query, { keys : [season.Episode1.Id, season.Episode3.Id].join(',') });
+        const ep1Markers = (markerMap[season.Episode1.Id] || []).filter(m => m.start === 0 && m.end === 5000);
+        TestHelpers.verify(ep1Markers.length === 0,
+            `Expected the valid Episode1 entry to be rolled back, found ${ep1Markers.length} matching markers.`);
+    }
+
+    /**
+     * Bulk add with an unknown marker type should be rejected. */
+    async bulkAddInvalidMarkerTypeRejectedTest() {
+        const episode = TestBase.DefaultMetadata.Show3.Season1.Episode1;
+        using _expectFailure = new ExpectLog(ConsoleLog.Level.Error);
+        const response = await this.send(PostCommands.BulkAdd, {
+            id : episode.Id,
+            start : 0,
+            end : 10000,
+            type : 'NotAMarkerType',
+            final : 0,
+            resolveType : BulkMarkerResolveType.Fail,
+            ignored : '',
+        }, true /*raw*/);
+        await TestHelpers.verifyError(response, 400, 'bulk_add with unknown marker type');
+    }
+
+    /**
+     * Bulk-adding markers at the EXACT same timestamps as an existing marker should be flagged as a conflict
+     * under BulkMarkerResolveType.Fail - the existing marker remains untouched. */
+    async bulkAddIdenticalMarkerTimingsReportedAsConflictTest() {
+        const episode = TestBase.DefaultMetadata.Show3.Season1.Episode1;
+        const existing = episode.Marker1;
+
+        // Try to bulk-add an intro at the EXACT same range as the existing marker.
+        const result = await this.send(PostCommands.BulkAdd, {
+            id : episode.Id,
+            start : existing.Start,
+            end : existing.End,
+            type : 'intro',
+            final : 0,
+            resolveType : BulkMarkerResolveType.Fail,
+            ignored : '',
+        });
+
+        TestHelpers.verify(result.applied === false,
+            `Expected bulk_add to be rejected for identical timings under Fail resolve, found ${JSON.stringify(result)}.`);
+
+        // Verify the existing marker is untouched.
+        const markerMap = await this.send(PostCommands.Query, { keys : episode.Id });
+        const markers = markerMap[episode.Id] || [];
+        TestHelpers.verify(markers.length === 1,
+            `Expected exactly 1 marker after failed bulk add, found ${markers.length}.`);
+        TestHelpers.verify(markers[0].start === existing.Start && markers[0].end === existing.End,
+            `Expected existing marker timings preserved, found ${JSON.stringify(markers[0])}.`);
+    }
+
+    /**
+     * Bulk-adding with every episode in the ignored list should apply zero markers cleanly. */
+    async bulkAddAllEpisodesIgnoredAppliesZeroMarkersTest() {
+        const season = TestBase.DefaultMetadata.Show3.Season1;
+        const allEpisodes = [season.Episode1.Id, season.Episode2.Id];
+
+        const result = await this.send(PostCommands.BulkAdd, {
+            id : season.Id,
+            start : 0,
+            end : 1000,
+            type : 'intro',
+            final : 0,
+            resolveType : BulkMarkerResolveType.Fail,
+            ignored : allEpisodes.join(','),
+        });
+
+        // With every episode ignored, the bulk add should still complete successfully but add nothing.
+        const addedCount = Object.values(result.episodeMap || {}).filter(e => e.isAdd && e.changedMarker).length;
+        TestHelpers.verify(addedCount === 0,
+            `Expected 0 markers added when all episodes are ignored, found ${addedCount}.`);
+    }
+
+    /**
      * Returns minimal marker data from a DefaultMetadata marker.
      * @param {{Id : number, Start : number, End : number, Index : number}} marker
      * @param {number} newIndex
@@ -508,7 +670,7 @@ class BulkAddTest extends TestBase {
      * @param {{[episodeId: number]: any[]}} expectedDeletes */
     async #verifyBulkAdd(metadataId, start, end, resolveType, ignored, expectApply, expectConflict, markersToCheck, expectedDeletes={}) {
         /** @type {SerializedBulkAddResult} */ // TODO: credits
-        const result = await this.send('bulk_add', {
+        const result = await this.send(PostCommands.BulkAdd, {
             id : metadataId,
             start : start,
             end : end,

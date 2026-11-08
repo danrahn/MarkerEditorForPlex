@@ -26,3 +26,7 @@ cache/*
 
 # Ignore non-minified/FILL_COLOR-hacked icons
 SVG/Raw/*
+
+# Local/environment-specific Docker Compose files and secrets.
+docker-compose.local.yml
+.env

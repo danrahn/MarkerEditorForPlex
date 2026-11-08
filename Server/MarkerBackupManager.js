@@ -1234,7 +1234,7 @@ ORDER BY id DESC;`;
 
         // Ignore disconnected markers all at once
         for (const [sectionId, markerIds] of Object.entries(disconnected)) {
-            this.ignorePurgedMarkers(markerIds, parseInt(sectionId));
+            this.ignorePurgedMarkers(markerIds, [] /*readdedIds*/, parseInt(sectionId));
         }
 
         // If no purged markers were found, initialize an empty cache to indicate that.
@@ -1656,7 +1656,7 @@ ORDER BY id DESC;`;
 
         // Finally, ignore anything that we decided to ignore based on the resolution type/overlapping status.
         if (markerData.ignoredActions.length > 0) {
-            this.ignorePurgedMarkers(markerData.ignoredActions.map(a => a.marker_id), sectionId);
+            this.ignorePurgedMarkers(markerData.ignoredActions.map(a => a.marker_id), [] /*readdedIds*/, sectionId);
         }
 
         // Return everything that might require a client-side update: restored, deleted existing, and modifiedExisting.
@@ -1763,6 +1763,10 @@ ORDER BY id DESC;`;
      * @param {Set<number>} markerIds
      * @param {number} sectionId */
     #removeFromPurgeCache(markerIds, sectionId) {
+        if (!this.#purgeCache[sectionId]) {
+            return;
+        }
+
         // Inefficient, but I'm lazy
         if (this.#sectionTypes[sectionId] === MetadataType.Movie) {
             for (const movie of Object.values(this.#purgeCache[sectionId])) {

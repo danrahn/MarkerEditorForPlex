@@ -40,7 +40,7 @@ async function run() {
 
     // Initialize auth database before everything else, as it doesn't rely on Config, and
     // FirstRunConfig might need access to it.
-    AuthDatabase.Initialize(dataRoot);
+    AuthDatabase.Initialize(isTestRun() ? join(dataRoot, 'Test') : dataRoot);
     UserAuthentication.Initialize();
 
     // Set up the detached session manager, and set the global database path before we load the config,

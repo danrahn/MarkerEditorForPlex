@@ -1,5 +1,8 @@
-import TestBase from '../TestBase.js';
+import TestBase, { ExpectLog } from '../TestBase.js';
 import TestHelpers from '../TestHelpers.js';
+
+import { ConsoleLog } from '../../Shared/ConsoleLog.js';
+import { PostCommands } from '../../Shared/PostCommands.js';
 
 /** @typedef {!import('../../Shared/PlexTypes').MarkerData} MarkerData */
 
@@ -42,7 +45,7 @@ class MultipleMarkers extends TestBase {
         );
 
         /** @type {MarkerData[]} */
-        let newMarkers = await this.send('query', { keys : eid });
+        let newMarkers = await this.send(PostCommands.Query, { keys : eid });
         TestHelpers.checkError(newMarkers);
 
         // Single entry for the one episode queried
@@ -84,7 +87,7 @@ class MultipleMarkers extends TestBase {
         );
 
         /** @type {MarkerData[]} */
-        let newMarkers = await this.send('query', { keys : eid });
+        let newMarkers = await this.send(PostCommands.Query, { keys : eid });
         TestHelpers.checkError(newMarkers);
 
         // Single entry for the one episode queried
@@ -107,8 +110,7 @@ class MultipleMarkers extends TestBase {
     /**
      * Ensure that attempting to add a marker that overlaps with an existing one fails */
     async testAddOverlapFails() {
-        // We know this will error out, don't pollute the console
-        this.expectFailure();
+        using _expectFailure = new ExpectLog(ConsoleLog.Level.Error);
 
         // End overlaps existing beginning
         await this.#failOverlap(0, 15000);
@@ -137,7 +139,7 @@ class MultipleMarkers extends TestBase {
                 id : episode.Marker2.Id,
                 index : episode.Marker2.Index
             }, null, null, null, null, null, null, 1, null, this.testDb);
-        const response = await this.send('delete', { id : episode.Marker1.Id });
+        const response = await this.send(PostCommands.DeleteMarker, { id : episode.Marker1.Id });
         TestHelpers.verify(response && response.id === episode.Marker1.Id, `Expected marker delete to return the marker we deleted.`);
 
         // Verify the index of the second marker is now 0
@@ -158,7 +160,7 @@ class MultipleMarkers extends TestBase {
     /**
      * Ensure we complain about adding a 'final' marker before the last marker. */
     async testCreditsBeforeFinalMarker() {
-        this.expectFailure();
+        using _expectFailure = new ExpectLog(ConsoleLog.Level.Error);
         const baseItem = TestBase.DefaultMetadata.Movie3;
         TestHelpers.verifyBadRequest(await this.addMarkerRaw(baseItem.Id, 5000, 10000, 'credits', true /*final*/));
     }

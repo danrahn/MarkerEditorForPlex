@@ -17,3 +17,5 @@ cache
 SVG/Raw
 npm-debug.log
 config.json
+docker-compose*.yml
+.env

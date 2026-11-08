@@ -117,18 +117,33 @@ class TestHelpers {
     }
 
     /**
+     * Check whether the given response has the expected HTTP status code and an Error field in the
+     * JSON payload, throwing if either condition is not met.
+     * @param {Response} response The response from the server
+     * @param {number} expectedStatus The expected HTTP status code
+     * @param {string} testCase Description of the test case that is expected to fail */
+    static async verifyError(response, expectedStatus, testCase) {
+        TestHelpers.verify(response.status === expectedStatus,
+            `Expected ${testCase} to return ${expectedStatus}, got ${response.status}.`);
+        TestHelpers.verify(response.headers.get('Content-Type')?.includes('application/json'),
+            `Expected ${testCase} to return JSON content, got "${response.headers.get('Content-Type')}".`);
+        const payload = await response.json();
+        TestHelpers.verify(!!payload.Error, `Expected an Error payload for ${testCase}.`);
+    }
+
+    /**
      * Check whether the given response is a bad request (400), and container an Error field in the payload,
      * throwing if it's not the case.
      * @param {Response} response The response from the server
      * @param {string} testCase The test case that we expect to fail */
     static async verifyBadRequest(response, testCase, json=true) {
-        TestHelpers.verify(response.status === 400, `Expected ${testCase} to return 400, got ${response.status}.`);
-
         // No JSON response for GET requests, the status code itself is enough
-        if (!json) { return; }
+        if (!json) {
+            TestHelpers.verify(response.status === 400, `Expected ${testCase} to return 400, got ${response.status}.`);
+            return;
+        }
 
-        const message = await response.json();
-        TestHelpers.verify(message.Error, `Expected an error message for ${testCase}, found nothing.`);
+        await TestHelpers.verifyError(response, 400, testCase);
     }
 
     /**

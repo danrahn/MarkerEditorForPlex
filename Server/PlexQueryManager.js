@@ -483,7 +483,7 @@ ORDER BY seasons.\`index\` ASC;`;
             case MetadataType.Show:
                 break;
             case MetadataType.Season:
-                showId = this.#database.get(`SELECT parent_id FROM metadata_items WHERE id=?;`, [metadataId]);
+                showId = this.#database.get(`SELECT parent_id FROM metadata_items WHERE id=?;`, [metadataId]).parent_id;
                 break;
             case MetadataType.Episode:
                 showId = (this.#database.get(

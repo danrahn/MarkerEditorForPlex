@@ -281,8 +281,9 @@ WHERE t.tag_id=$tagId`;
      * @param {number} sectionId Section ID to apply markers to. -1 to apply server-wide
      * @param {number} resolveType The MarkerConflictResolution type */
     static #doImport(importedFile, sectionId, resolveType) {
-        const db = SqliteDatabase.OpenDatabase(importedFile, false /*allowCreate*/);
+        let db;
         try {
+            db = SqliteDatabase.OpenDatabase(importedFile, false /*allowCreate*/);
             let row = db.get('SELECT version FROM schema_version;');
             if (row.version > CurrentSchemaVersion) {
                 throw new ServerError('Database was created with a newer version of this application, cannot continue.', 400);
@@ -294,7 +295,7 @@ WHERE t.tag_id=$tagId`;
             }
         } catch (err) {
             Log.error(err);
-            if (err instanceof ServerError) {
+            if (err instanceof ServerError && err.code >= 400 && err.code < 500) {
                 throw err;
             }
 

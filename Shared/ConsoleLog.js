@@ -1,5 +1,10 @@
 import WindowProxy from './WindowProxy.js';
 
+
+const isTest = (() => {
+    try { return process.argv.map(x => x.toLowerCase()).includes('--test'); } catch { return false; }
+})();
+
 /**
  * Console logging class. Allows easy timestamped logging with various log levels.
  *
@@ -417,6 +422,35 @@ class ConsoleLog {
 
 
 /**
+ * A test-only log class that doesn't emit any logs, but keeps track of how many times each log level was hit.
+ */
+class TestLog extends ConsoleLog {
+    static #logCounts = {};
+
+    constructor() {
+        super();
+        Object.values(ConsoleLog.Level).forEach(level => TestLog.#logCounts[level] = 0);
+    }
+
+    tmi(_obj, _description, _freeze) { ++TestLog.#logCounts[ConsoleLog.Level.TMI]; }
+    verbose(_obj, _description, _freeze) { ++TestLog.#logCounts[ConsoleLog.Level.Verbose]; }
+    info(_obj, _description, _freeze) { ++TestLog.#logCounts[ConsoleLog.Level.Info]; }
+    warn(_obj, _description, _freeze) { ++TestLog.#logCounts[ConsoleLog.Level.Warn]; }
+    error(_obj, _description, _freeze) { ++TestLog.#logCounts[ConsoleLog.Level.Error]; }
+    critical(_obj, _description, _freeze) { ++TestLog.#logCounts[ConsoleLog.Level.Critical]; }
+    formattedText(level, _text, ..._format) { ++TestLog.#logCounts[level]; }
+    assert(condition, _text) {
+        if (!condition) {
+            ++TestLog.#logCounts[ConsoleLog.Level.Warn];
+        }
+    }
+
+    reset() { Object.keys(TestLog.#logCounts).forEach(key => TestLog.#logCounts[key] = 0); }
+    getHitCount(level) { return TestLog.#logCounts[level] ?? 0; }
+}
+
+
+/**
  * An extension of ConsoleLog that prefixes each call with a given string, used to
  * better categorize log messages. */
 class ContextualLog extends ConsoleLog {
@@ -428,7 +462,16 @@ class ContextualLog extends ConsoleLog {
     #prefix = '';
     #formattedPrefix = '';
 
+    /**
+     * Create a new ContextualLog with the given prefix.
+     *
+     * Note: In tests, this will return a minimal TestLog, but override intellisense with ContextualLog to make our lives easier.
+     * @returns {ContextualLog} */
     static Create(prefix) {
+        if (isTest) {
+            return BaseLog;
+        }
+
         const existing = ContextualLog.#logs[prefix];
         if (existing) {
             return ContextualLog.#logs[prefix];
@@ -570,12 +613,12 @@ class ContextualLog extends ConsoleLog {
     }
 }
 
-
 const isDOM = typeof window !== 'undefined';
 ConsoleLog.BaseSetup();
-const BaseLog = new ConsoleLog();
+
+const BaseLog = isTest ? new TestLog() : new ConsoleLog();
 if (isDOM) {
     BaseLog.info('Welcome to the console! For debugging help, call Log.consoleHelp()');
 }
 
-export { BaseLog, ConsoleLog, ContextualLog };
+export { BaseLog, ConsoleLog, ContextualLog, TestLog };

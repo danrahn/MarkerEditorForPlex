@@ -1,5 +1,8 @@
-import TestBase from '../TestBase.js';
+import TestBase, { ExpectLog } from '../TestBase.js';
 import TestHelpers from '../TestHelpers.js';
+
+import { ConsoleLog } from '../../Shared/ConsoleLog.js';
+import { PostCommands } from '../../Shared/PostCommands.js';
 
 /** @typedef {!import('../../Shared/PlexTypes.js').ChapterData} ChapterData */
 /** @typedef {!import('../../Shared/PlexTypes.js').ChapterMap} ChapterMap */
@@ -17,6 +20,8 @@ class ChapterTest extends TestBase {
             this.testMultipleParts,
             this.testSeasonChapters,
             this.testShowChapters,
+            this.testCorruptedExtraDataDoesNotCrashTest,
+            this.testItemWithNoMediaPartsRowTest,
         ];
     }
 
@@ -26,7 +31,7 @@ class ChapterTest extends TestBase {
         // Show2, S01E01 has no chapters (see setupPlexDbTestTables)
         const id = TestBase.DefaultMetadata.Show2.Season1.Episode1.Id;
         /** @type {ChapterMap} */
-        const data = await this.send('get_chapters', { id });
+        const data = await this.send(PostCommands.GetChapters, { id });
         this.#verifyResultKeys(data, [id]);
         TestHelpers.verify(data[id].length === 0, `Expected an empty chapter array, found ${data[id].length}.`);
     }
@@ -34,7 +39,7 @@ class ChapterTest extends TestBase {
     async testNamedChapters() {
         const id = TestBase.DefaultMetadata.Show1.Season2.Episode1.Id;
         /** @type {ChapterMap} */
-        const data = await this.send('get_chapters', { id });
+        const data = await this.send(PostCommands.GetChapters, { id });
         this.#verifyResultKeys(data, [id]);
 
         // Based on setupPlexDbTestTables's testChapters
@@ -45,7 +50,7 @@ class ChapterTest extends TestBase {
     async testUnnamedChapters() {
         const id = TestBase.DefaultMetadata.Show1.Season1.Episode3.Id;
         /** @type {ChapterMap} */
-        const data = await this.send('get_chapters', { id });
+        const data = await this.send(PostCommands.GetChapters, { id });
         this.#verifyResultKeys(data, [id]);
         this.#verifyChapters(data[id], 6);
     }
@@ -56,12 +61,12 @@ class ChapterTest extends TestBase {
         // we pick up the item with chapters.
         let id = TestBase.DefaultMetadata.Show1.Season1.Episode1.Id;
         /** @type {ChapterMap} */
-        let data = await this.send('get_chapters', { id });
+        let data = await this.send(PostCommands.GetChapters, { id });
         this.#verifyResultKeys(data, [id]);
         this.#verifyChapters(data[id], 4, 'ch');
 
         id = TestBase.DefaultMetadata.Show1.Season1.Episode2.Id;
-        data = await this.send('get_chapters', { id });
+        data = await this.send(PostCommands.GetChapters, { id });
         this.#verifyResultKeys(data, [id]);
         this.#verifyChapters(data[id], 5, 'part');
     }
@@ -70,7 +75,7 @@ class ChapterTest extends TestBase {
         const season = TestBase.DefaultMetadata.Show1.Season1;
         const id = season.Id;
         /** @type {ChapterMap} */
-        const data = await this.send('get_chapters', { id });
+        const data = await this.send(PostCommands.GetChapters, { id });
         this.#verifyResultKeys(data, [season.Episode1.Id, season.Episode2.Id, season.Episode3.Id]);
         this.#verifyChapters(data[season.Episode1.Id], 4, 'ch');
         this.#verifyChapters(data[season.Episode2.Id], 5, 'part');
@@ -81,7 +86,7 @@ class ChapterTest extends TestBase {
         const show = TestBase.DefaultMetadata.Show1;
         const id = show.Id;
         /** @type {ChapterMap} */
-        const data = await this.send('get_chapters', { id });
+        const data = await this.send(PostCommands.GetChapters, { id });
         this.#verifyResultKeys(data, [
             show.Season1.Episode1.Id,
             show.Season1.Episode2.Id,
@@ -93,6 +98,45 @@ class ChapterTest extends TestBase {
         this.#verifyChapters(data[show.Season1.Episode2.Id], 5, 'part');
         this.#verifyChapters(data[show.Season1.Episode3.Id], 6);
         this.#verifyChapters(data[show.Season2.Episode1.Id], 7, 'PART');
+    }
+
+    /**
+     * Malformed extra_data should produce a clean ServerError (HTTP 500), not an uncaught crash.
+     * Verifies the error path is wrapped, not a server kill. */
+    async testCorruptedExtraDataDoesNotCrashTest() {
+        const id = TestBase.DefaultMetadata.Show1.Season1.Episode2.Id;
+
+        // Overwrite extra_data with malformed content for this episode's media_parts row.
+        this.testDb.run(`
+            UPDATE media_parts SET extra_data='pv%3Achapters=NotValidUriEncodedJson{{{'
+            WHERE media_item_id IN (SELECT id FROM media_items WHERE metadata_item_id=?);`, [id]);
+
+        using _expectFailure = new ExpectLog(ConsoleLog.Level.Error);
+        const response = await this.send(PostCommands.GetChapters, { id }, true /*raw*/);
+        await TestHelpers.verifyError(response, 500, 'corrupted chapter data');
+
+        // Subsequent valid request should still work - the corrupted item didn't kill the server.
+        const okId = TestBase.DefaultMetadata.Show1.Season1.Episode1.Id;
+        const data = await this.send(PostCommands.GetChapters, { id : okId });
+        TestHelpers.verify(data[okId] instanceof Array,
+            `Expected server to remain functional after corrupted-data request, found ${typeof data?.[okId]}.`);
+    }
+
+    /**
+     * An item with no associated media_parts row should return cleanly - either an empty array or
+     * an absent key. The server must NOT crash or return a malformed response. */
+    async testItemWithNoMediaPartsRowTest() {
+        // Show3.Season1.Episode2 (id=14) has a media_item row but no media_parts row in the seeded test data.
+        const id = TestBase.DefaultMetadata.Show3.Season1.Episode2.Id;
+
+        /** @type {ChapterMap} */
+        const data = await this.send(PostCommands.GetChapters, { id });
+        TestHelpers.verify(!!data, `Expected get_chapters to return a response for an item with no media_parts.`);
+        // Two acceptable contracts: key absent, OR key present with an empty array.
+        const value = data[id];
+        const acceptable = value === undefined || (value instanceof Array && value.length === 0);
+        TestHelpers.verify(acceptable,
+            `Expected data[${id}] to be empty or absent, found ${JSON.stringify(value)}.`);
     }
 
     /**

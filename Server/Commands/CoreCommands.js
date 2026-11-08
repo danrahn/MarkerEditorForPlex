@@ -327,6 +327,18 @@ function shiftMarkers(metadataId, startShift, endShift, applyTo, applyType, igno
     }
 
     const episodeIds = Object.keys(seen).map(k => parseInt(k));
+
+    // Nothing to shift - return a clean no-op rather than risking a database call with an empty id list.
+    if (episodeIds.length === 0) {
+        return {
+            applied : applyType !== ShiftApplyType.DontApply,
+            conflict : false,
+            overflow : false,
+            allMarkers : [],
+            episodeData : {},
+        };
+    }
+
     const rawEpisodeData = PlexQueries.getEpisodesFromList(episodeIds);
     const foundOverflow = checkOverflow(seen, rawEpisodeData, startShift, endShift);
 
@@ -481,7 +493,7 @@ function bulkDelete(metadataId, dryRun, applyTo, ignoredMarkerIds) {
 function bulkAdd(markerType, metadataId, start, end, resolveType, ignored=[]) {
     const knownInvalid = start < 0 ? end <= start : (end > 0 && end <= start);
     if (resolveType !== BulkMarkerResolveType.DryRun && knownInvalid) {
-        throw new ServerError(`Start cannot be negative or greater than end, found (start: ${start} end: ${end})`, 500);
+        throw new ServerError(`Start cannot be negative or greater than end, found (start: ${start} end: ${end})`, 400);
     }
 
     if (Object.values(MarkerType).indexOf(markerType) === -1) {

@@ -64,7 +64,9 @@ export class StickySettingsBase {
                 continue;
             }
 
-            StickySettingsBase.#sessionSettings[key].settings = setting.instance.defaultData();
+            const defaultData = setting.instance.defaultData();
+            StickySettingsBase.#sessionSettings[key].settings = defaultData;
+            setting.instance.#data = defaultData;
         }
     }
 
@@ -214,7 +216,7 @@ export class StickySettingsBase {
                 continue;
             }
 
-            if (!this.validateStorageKey(key, value)) {
+            if (!this.validateStorageKey(key, storedData[key])) {
                 Log.warn(`Custom validation for ${this.#key}'s "${key}" failed. Setting to default.`);
                 storedData[key] = defaultData[key];
                 needsResave = true;

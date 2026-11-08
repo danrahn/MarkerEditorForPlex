@@ -1,7 +1,11 @@
 /* eslint-disable max-len */
 import { MarkerEnum } from '../../Shared/MarkerType.js';
-import TestBase from '../TestBase.js';
+import { PostCommands } from '../../Shared/PostCommands.js';
+
+import TestBase, { ExpectLog } from '../TestBase.js';
 import TestHelpers from '../TestHelpers.js';
+
+import { ConsoleLog } from '../../Shared/ConsoleLog.js';
 /** @typedef {!import('../../Shared/PlexTypes').ShiftResult} ShiftResult */
 
 /**
@@ -28,6 +32,9 @@ class ShiftTest extends TestBase {
             this.splitShiftSeasonTest,
             this.shiftIntroTest,
             this.shiftCreditsTest,
+            this.zeroShiftIsNoOpTest,
+            this.shiftEpisodeWithNoMarkersTest,
+            this.shiftMovieRejectedTest,
         ];
     }
 
@@ -91,7 +98,6 @@ class ShiftTest extends TestBase {
      * Ensure we fail to offset a marker that would put it beyond the bounds of the
      * episode, or the shift results in the start time being greater than the end time. */
     async shiftSingleEpisodeTooMuchTest() {
-        this.expectFailure();
         const episode = TestBase.DefaultMetadata.Show1.Season1.Episode2;
 
         // Shift too early
@@ -109,7 +115,7 @@ class ShiftTest extends TestBase {
 
     async #verifyBadShift(episode, startShift, endShift) {
         /** @type {ShiftResult} */
-        const result = await this.send('shift', {
+        const result = await this.send(PostCommands.ShiftMarkers, {
             id : episode.Id,
             startShift : startShift,
             endShift : endShift,
@@ -277,6 +283,66 @@ class ShiftTest extends TestBase {
     }
 
     /**
+     * Shifting by zero ms should be a successful no-op - markers remain at their original timings. */
+    async zeroShiftIsNoOpTest() {
+        const episode = TestBase.DefaultMetadata.Show1.Season1.Episode2;
+        const marker = episode.Marker1;
+
+        const result = await this.send(PostCommands.ShiftMarkers, {
+            id : episode.Id,
+            startShift : 0,
+            endShift : 0,
+            applyTo : MarkerEnum.All,
+            force : 0,
+        });
+
+        TestHelpers.verify(result.applied === true,
+            `Expected zero-shift to apply successfully, found ${JSON.stringify(result)}.`);
+
+        // Verify the marker is unchanged.
+        const markerMap = await this.send(PostCommands.Query, { keys : episode.Id });
+        const markers = markerMap[episode.Id] || [];
+        const same = markers.find(m => m.id === marker.Id);
+        TestHelpers.verify(same && same.start === marker.Start && same.end === marker.End,
+            `Expected zero-shift to leave marker unchanged, found ${JSON.stringify(same)}.`);
+    }
+
+    /**
+     * Shifting an episode with zero markers should succeed with no changes. */
+    async shiftEpisodeWithNoMarkersTest() {
+        const episode = TestBase.DefaultMetadata.Show1.Season1.Episode1; // No seeded markers.
+
+        const result = await this.send(PostCommands.ShiftMarkers, {
+            id : episode.Id,
+            startShift : 1000,
+            endShift : 1000,
+            applyTo : MarkerEnum.All,
+            force : 0,
+        });
+
+        TestHelpers.verify(result.applied === true,
+            `Expected shift on marker-less episode to succeed (no-op), found ${JSON.stringify(result)}.`);
+        TestHelpers.verify(result.allMarkers instanceof Array && result.allMarkers.length === 0,
+            `Expected 0 shifted markers, found ${result.allMarkers?.length}.`);
+    }
+
+    /**
+     * Shifting on a movie metadata id should be rejected (movies aren't supported by bulk shift). */
+    async shiftMovieRejectedTest() {
+        const movieId = TestBase.DefaultMetadata.Movie2.Id;
+        using _expectFailure = new ExpectLog(ConsoleLog.Level.Error);
+        const response = await this.send(PostCommands.ShiftMarkers, {
+            id : movieId,
+            startShift : 1000,
+            endShift : 1000,
+            applyTo : MarkerEnum.All,
+            force : 0,
+        }, true /*raw*/);
+
+        await TestHelpers.verifyError(response, 400, 'shift on a movie');
+    }
+
+    /**
      * Returns minimal marker data from a DefaultMetadata marker.
      * @param {{Id : number, Start : number, End : number, Index : number, Type : string, Final : boolean}} marker
      * @returns {{id : number, start : number, end : number, index : number}} */
@@ -328,7 +394,7 @@ class ShiftTest extends TestBase {
         }
 
         /** @type {ShiftResult} */
-        const result = await this.send('shift', params);
+        const result = await this.send(PostCommands.ShiftMarkers, params);
 
         TestHelpers.verify(result, `Expected successful 'shift' to return an object, found nothing.`);
         TestHelpers.verify(result.applied === true, `Expected successful 'shift' to return applied=true, found ${result.applied}.`);
@@ -354,9 +420,9 @@ class ShiftTest extends TestBase {
          * @readonly */ // readonly after assign
         let result;
         if (checkOnly) {
-            result = await this.send('check_shift', { id : metadataId, applyTo : MarkerEnum.All });
+            result = await this.send(PostCommands.CheckShift, { id : metadataId, applyTo : MarkerEnum.All });
         } else {
-            result = await this.send('shift', { id : metadataId, startShift : 3000, endShift : 3000, applyTo : MarkerEnum.All, force : 0 });
+            result = await this.send(PostCommands.ShiftMarkers, { id : metadataId, startShift : 3000, endShift : 3000, applyTo : MarkerEnum.All, force : 0 });
         }
 
         TestHelpers.verify(result, `Expected shift to return a valid object, found nothing.`);

@@ -1,7 +1,11 @@
 /* eslint-disable max-len */
 import { MarkerEnum, MarkerType } from '../../Shared/MarkerType.js';
-import TestBase from '../TestBase.js';
+import { PostCommands } from '../../Shared/PostCommands.js';
+
+import TestBase, { ExpectLog } from '../TestBase.js';
 import TestHelpers from '../TestHelpers.js';
+
+import { ConsoleLog } from '../../Shared/ConsoleLog.js';
 
 /** @typedef {!import('../../Shared/PlexTypes').SerializedEpisodeData} SerializedEpisodeData */
 /** @typedef {!import('../../Shared/PlexTypes').SerializedMarkerData} SerializedMarkerData */
@@ -25,6 +29,11 @@ class BulkDeleteTest extends TestBase {
             this.bulkDeleteShowWithIgnoreTest,
             this.bulkDeleteIntroTest,
             this.bulkDeleteCreditsTest,
+            this.bulkDeleteOnMovieRejectedTest,
+            this.bulkDeleteWithEmptyIgnoreNoOpTest,
+            this.bulkDeleteAdMarkersDoesNotTouchIntroOrCreditsTest,
+            this.bulkDeleteDryRunDoesNotModifyDbTest,
+            this.bulkDeleteEpisodeWithNoMarkersIsNoOpTest,
         ];
     }
 
@@ -97,7 +106,7 @@ class BulkDeleteTest extends TestBase {
     }
 
     async dryRunMovieTest() {
-        this.expectFailure();
+        using _expectFailure = new ExpectLog(ConsoleLog.Level.Error);
         const response = await this.#bulkDelete(100, true, MarkerEnum.All, [], true /*raw*/);
         TestHelpers.verifyBadRequest(response);
     }
@@ -264,6 +273,97 @@ class BulkDeleteTest extends TestBase {
     }
 
     /**
+     * Bulk delete on a movie metadata id should be rejected (movies aren't supported by bulk operations). */
+    async bulkDeleteOnMovieRejectedTest() {
+        const movieId = TestBase.DefaultMetadata.Movie2.Id;
+        using _expectFailure = new ExpectLog(ConsoleLog.Level.Error);
+        const response = await this.#bulkDelete(movieId, false /*dryRun*/, MarkerEnum.All, [], true /*raw*/);
+        await TestHelpers.verifyError(response, 400, 'bulk_delete on a movie');
+
+        // The movie's markers should remain intact.
+        const markerMap = await this.send(PostCommands.Query, { keys : movieId });
+        const markers = markerMap[movieId] || [];
+        TestHelpers.verify(markers.length === 4,
+            `Expected all 4 Movie2 markers to remain intact after rejected bulk_delete, found ${markers.length}.`);
+    }
+
+    /**
+     * Bulk delete with an ignore list that covers every marker should result in no deletes. */
+    async bulkDeleteWithEmptyIgnoreNoOpTest() {
+        const show = TestBase.DefaultMetadata.Show3;
+        const ignored = [
+            show.Season1.Episode1.Marker1.Id,
+            show.Season1.Episode2.Marker1.Id,
+            show.Season1.Episode2.Marker2.Id,
+            show.Season1.Episode2.Marker3.Id,
+            show.Season2.Episode1.Marker1.Id,
+        ];
+
+        const response = await this.#bulkDelete(show.Id, false /*dryRun*/, MarkerEnum.All, ignored);
+        const deletedLength = response.deletedMarkers ? response.deletedMarkers.length : undefined;
+        TestHelpers.verify(deletedLength === 0,
+            `Expected 0 deletions when all markers are in the ignore list, found ${deletedLength}.`);
+
+        // Verify every marker still exists.
+        for (const testMarker of ignored) {
+            TestHelpers.validateMarker({ id : testMarker }, null, null, null, null, null, null, null, null, this.testDb, false /*isDeleted*/);
+        }
+    }
+
+    /**
+     * Bulk delete of ad markers (commercial type): none exist in seeded TV data, so the operation
+     * should be a no-op even with TV metadata. */
+    async bulkDeleteAdMarkersDoesNotTouchIntroOrCreditsTest() {
+        const show = TestBase.DefaultMetadata.Show3;
+        const response = await this.#bulkDelete(show.Id, false /*dryRun*/, MarkerEnum.Ad);
+        const deletedLength = response.deletedMarkers ? response.deletedMarkers.length : undefined;
+        TestHelpers.verify(deletedLength === 0,
+            `Expected 0 ad-marker deletions (no ads seeded in TV data), found ${deletedLength}.`);
+
+        // Verify all intro/credits markers remain.
+        for (const testMarker of [
+            show.Season1.Episode1.Marker1,
+            show.Season1.Episode2.Marker1,
+            show.Season1.Episode2.Marker2,
+            show.Season1.Episode2.Marker3,
+            show.Season2.Episode1.Marker1,
+        ]) {
+            TestHelpers.validateMarker({ id : testMarker.Id }, null, null, null, null, null, null, null, null, this.testDb, false /*isDeleted*/);
+        }
+    }
+
+    /**
+     * Dry-run bulk_delete should not actually delete any markers. Verifies via direct DB query. */
+    async bulkDeleteDryRunDoesNotModifyDbTest() {
+        const show = TestBase.DefaultMetadata.Show3;
+
+        const beforeRows = this.testDb.all(`SELECT id FROM taggings WHERE tag_id=1;`);
+        const beforeIds = new Set(beforeRows.map(r => r.id));
+
+        await this.#bulkDelete(show.Id, true /*dryRun*/);
+
+        const afterRows = this.testDb.all(`SELECT id FROM taggings WHERE tag_id=1;`);
+        const afterIds = new Set(afterRows.map(r => r.id));
+
+        TestHelpers.verify(beforeIds.size === afterIds.size,
+            `Expected dry-run to not change marker count (before=${beforeIds.size}, after=${afterIds.size}).`);
+        for (const id of beforeIds) {
+            TestHelpers.verify(afterIds.has(id),
+                `Expected marker ${id} to remain after dry-run.`);
+        }
+    }
+
+    /**
+     * Bulk delete on an episode with no markers should be a clean no-op (no error, 0 deletions). */
+    async bulkDeleteEpisodeWithNoMarkersIsNoOpTest() {
+        const episode = TestBase.DefaultMetadata.Show1.Season1.Episode1; // No seeded markers
+        const response = await this.#bulkDelete(episode.Id, false /*dryRun*/);
+        const deletedLength = response.deletedMarkers ? response.deletedMarkers.length : undefined;
+        TestHelpers.verify(deletedLength === 0,
+            `Expected 0 deletions for marker-less episode, found ${deletedLength}.`);
+    }
+
+    /**
      * @param {number} id
      * @param {boolean} dryRun
      * @param {number} applyTo
@@ -275,7 +375,7 @@ class BulkDeleteTest extends TestBase {
      *               episodeData?: SerializedEpisodeData[]}>}
      */
     #bulkDelete(id, dryRun, applyTo=MarkerEnum.All, ignored=[], raw=false) {
-        return this.send('bulk_delete', {
+        return this.send(PostCommands.BulkDelete, {
             id : id,
             dryRun : dryRun ? 1 : 0,
             applyTo : applyTo,

@@ -78,7 +78,8 @@ export default class Sqlite3Store extends Store {
         };
 
         if (this.#options.clear) {
-            setInterval(this.#clearExpiredSessions.bind(this), this.#options.clearIntervalMs);
+            const clearTimer = setInterval(this.#clearExpiredSessions.bind(this), this.#options.clearIntervalMs);
+            clearTimer.unref?.(); // Don't keep the process alive just for this timer
         }
     }
 
