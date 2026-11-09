@@ -1,5 +1,6 @@
 import { createReadStream, existsSync, mkdirSync, rmSync, statSync, writeFileSync } from 'fs';
 import { join } from 'path';
+import { randomUUID } from 'crypto';
 
 import { ContextualLog } from '../Shared/ConsoleLog.js';
 
@@ -254,16 +255,21 @@ WHERE t.tag_id=$tagId`;
         const backupDir = join(ProjectRoot(), 'Backup', 'MarkerExports');
         mkdirSync(backupDir, { recursive : true });
         const dbData = Buffer.from(database.data, 'binary');
-        const fullPath = join(backupDir, `Import-${database.filename}`);
+
+        // Never use the client-provided filename when writing to disk, as it could contain path traversal sequences.
+        const fullPath = join(backupDir, `Import-${randomUUID()}.db`);
         writeFileSync(fullPath, dbData);
 
-        const stats = DatabaseImportExport.#doImport(fullPath, sectionId, resolveType);
-
-        // Try to delete the temporarily uploaded file. Not a big deal if we can't though
+        let stats;
         try {
-            rmSync(fullPath);
-        } catch (err) {
-            Log.warn(err.message, `Unable to clean up uploaded database file`);
+            stats = DatabaseImportExport.#doImport(fullPath, sectionId, resolveType);
+        } finally {
+            // Try to delete the temporarily uploaded file, even if the import failed. Not a big deal if we can't though
+            try {
+                rmSync(fullPath);
+            } catch (err) {
+                Log.warn(err.message, `Unable to clean up uploaded database file`);
+            }
         }
 
         // Success. Instead of trying to properly adjust everything, rebuild necessary caches from
@@ -295,6 +301,14 @@ WHERE t.tag_id=$tagId`;
             }
         } catch (err) {
             Log.error(err);
+
+            // Make sure we don't hold on to the file, otherwise it can't be cleaned up (at least on Windows).
+            try {
+                db?.close();
+            } catch (closeErr) {
+                Log.warn(closeErr.message, 'Unable to close invalid import database');
+            }
+
             if (err instanceof ServerError && err.code >= 400 && err.code < 500) {
                 throw err;
             }

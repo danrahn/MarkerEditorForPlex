@@ -1,5 +1,6 @@
 import { join } from 'path';
 import { readdirSync } from 'fs';
+import { request } from 'http';
 
 import { ProjectRoot } from '../../Server/Config/MarkerEditorConfig.js';
 
@@ -14,6 +15,7 @@ class ImageTest extends TestBase {
         this.testMethods = [
             this.test200OnAllSVGs,
             this.testMissingSVG,
+            this.testSVGPathTraversalRejected,
         ];
     }
 
@@ -45,6 +47,23 @@ class ImageTest extends TestBase {
         const endpoint = `i/_BADIMAGE.svg`;
         const result = await this.get(endpoint);
         TestHelpers.verify(result.status === 404, `Expected request for "${endpoint}" to return 404, found ${result.status}`);
+    }
+
+    /**
+     * Icon names must not be able to escape the SVG directory. Backslashes are path separators on Windows,
+     * and aren't normalized by the server, so send the raw path (fetch would convert them to forward slashes). */
+    async testSVGPathTraversalRejected() {
+        for (const icon of ['..\\package.json', '..\\..\\package.json', '..\\..\\Client\\Script\\index.js', '..%5C..%5Cpackage.json']) {
+            using _expectFailure = new ExpectLog(ConsoleLog.Level.Error);
+            const status = await new Promise((resolve, reject) => {
+                request({ host : 'localhost', port : 3233, path : `/i/${icon}` }, res => {
+                    res.resume();
+                    resolve(res.statusCode);
+                }).on('error', reject).end();
+            });
+
+            TestHelpers.verify(status === 400, `Expected request for icon "${icon}" to return 400, found ${status}`);
+        }
     }
 
     /**

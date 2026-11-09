@@ -5,7 +5,7 @@ import { TestLog } from '../TestRunner.js';
 import { ConsoleLog } from '../../Shared/ConsoleLog.js';
 import { PostCommands } from '../../Shared/PostCommands.js';
 
-import { createReadStream, createWriteStream, existsSync, rmSync, writeFileSync } from 'fs';
+import { createReadStream, createWriteStream, existsSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'fs';
 import FormData from 'form-data';
 import { gunzipSync } from 'zlib';
 import { join } from 'path';
@@ -13,6 +13,7 @@ import { join } from 'path';
 import { ExtraData } from '../../Server/PlexQueryManager.js';
 import { MarkerConflictResolution } from '../../Shared/PlexTypes.js';
 import { MarkerType } from '../../Shared/MarkerType.js';
+import { ProjectRoot } from '../../Server/Config/MarkerEditorConfig.js';
 import { Readable } from 'stream';
 import SqliteDatabase from '../../Server/SqliteDatabase.js';
 import TransactionBuilder from '../../Server/TransactionBuilder.js';
@@ -37,6 +38,7 @@ class ImportExportTest extends TestBase {
             this.mergeImportTest,
             this.importMultiEpisodeGuid,
             this.importNonSqliteFileRejected,
+            this.importFilenameCannotEscapeBackupDirectory,
             this.importTruncatedFileRejected,
             this.importNewerSchemaVersionRejected,
             this.importEmptyMarkersTableRejected,
@@ -236,6 +238,37 @@ class ImportExportTest extends TestBase {
     }
 
     /**
+     * The uploaded filename is client-controlled, so it must never be used to build the on-disk path.
+     * A traversal sequence should not write outside of the backup directory, and the temporary
+     * upload should be cleaned up even when the import fails. */
+    async importFilenameCannotEscapeBackupDirectory() {
+        const probeName = 'importTraversalProbe.txt';
+        const probePath = join(TestBase.root, probeName);
+        const probeContents = 'original contents';
+
+        // Pre-create the target, as a traversal could otherwise overwrite (and then clean up) an existing file.
+        writeFileSync(probePath, probeContents);
+
+        writeFileSync(this.#dbPath(), Buffer.from('not a database'));
+
+        // Relative to <root>/Backup/MarkerExports/Import-, this resolves to <root>/Test/importTraversalProbe.txt
+        const response = await this.#submitImport(
+            1 /*sectionId*/, MarkerConflictResolution.Overwrite, `../../../../Test/${probeName}`);
+        await this.#verifyImportError(response, 400, 'traversal filename import');
+
+        const probeAfter = existsSync(probePath) ? readFileSync(probePath, 'utf-8') : null;
+        rmSync(probePath, { force : true });
+        TestHelpers.verify(probeAfter === probeContents,
+            `Expected import filename to not escape the backup directory, but ${probePath} was ` +
+            `${probeAfter === null ? 'deleted' : 'overwritten'}.`);
+
+        const exportDir = join(ProjectRoot(), 'Backup', 'MarkerExports');
+        const leftovers = existsSync(exportDir) ? readdirSync(exportDir).filter(file => file.startsWith('Import-')) : [];
+        TestHelpers.verify(leftovers.length === 0,
+            `Expected failed import to clean up its temporary file, found ${leftovers.join(', ')}.`);
+    }
+
+    /**
      * Importing a truncated/empty file should be rejected with 400. */
     async importTruncatedFileRejected() {
         // Just write a few bytes - not enough to be a valid SQLite file.
@@ -336,11 +369,11 @@ class ImportExportTest extends TestBase {
      * @param {number} sectionId
      * @param {number} resolveType
      * @returns {Promise<import('http').IncomingMessage>} */
-    #submitImport(sectionId, resolveType) {
+    #submitImport(sectionId, resolveType, filepath=undefined) {
         const form = new FormData();
         form.append('sectionId', sectionId);
         form.append('resolveType', resolveType);
-        form.append('database', createReadStream(this.#dbPath()));
+        form.append('database', createReadStream(this.#dbPath()), filepath ? { filepath } : undefined);
         return new Promise((resolve, _) => {
             form.submit('http://localhost:3233/import_db', (err, res) => {
                 if (err) throw err;

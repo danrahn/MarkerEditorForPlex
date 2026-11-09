@@ -223,7 +223,13 @@ class ImageHandler {
             headers['Cache-Control'] = `max-age=${StaticCacheAge}, immutable`;
         }
 
+        // Only allow plain icon names (with an optional cache-busting hash). This is especially important
+        // on Windows, where a backslash is a path separator and would otherwise allow path traversal.
         const icon = parts[2];
+        if (!/^[a-z0-9_-]+(?:\.[a-f0-9]+)?\.svg$/i.test(icon)) {
+            return badRequest('Invalid icon name');
+        }
+
         const iconReadPath = cacheable ?
             join(AssetRoot(), 'dist', 'SVG', icon) :
             join(AssetRoot(), 'SVG', icon);
