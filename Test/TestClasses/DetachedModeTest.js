@@ -1,4 +1,4 @@
-import { readFileSync, writeFileSync } from 'fs';
+import { existsSync, readFileSync, writeFileSync } from 'fs';
 import { join } from 'path';
 
 import TestBase, { ExpectLog } from '../TestBase.js';
@@ -6,10 +6,13 @@ import TestHelpers from '../TestHelpers.js';
 
 import { ConsoleLog } from '../../Shared/ConsoleLog.js';
 
+import { DetachedConflictResolution, MarkerConflictResolution } from '../../Shared/PlexTypes.js';
 import { GetServerState, ServerState } from '../../Server/ServerState.js';
 import { ServerEvents, waitForServerEvent } from '../../Server/ServerEvents.js';
 import { BackupManager } from '../../Server/MarkerBackupManager.js';
+import { ExtraData } from '../../Server/PlexQueryManager.js';
 import { PostCommands } from '../../Shared/PostCommands.js';
+import SqliteDatabase from '../../Server/SqliteDatabase.js';
 
 /**
  * @typedef {!import('../../Shared/PlexTypes').DetachedCommitPreviewResult} DetachedCommitPreviewResult
@@ -54,6 +57,17 @@ class DetachedModeTest extends TestBase {
             this.detachedCommitInvolvingTwoSectionsTest,
             this.detachedPurgeCheckIsolatedFromForkChangesTest,
             this.detachedConcurrentPreviewRequestsAreSafeTest,
+            this.detachedNukeIsStagedAndCommittedTest,
+            this.detachedDiscardAfterNukeRestoresBackupHistoryTest,
+            this.detachedDiscardAfterPurgeRestoreKeepsMarkerPurgedTest,
+            this.detachedUndoOfPurgeRestoreMakesMarkerPurgedAgainTest,
+            this.detachedUndoKeepsMarkerStatsInSyncTest,
+            this.detachedCommitMergesWithLiveChangesTest,
+            this.detachedCommitOverwriteReplacesLiveChangesTest,
+            this.detachedCommitRemapsCollidingMarkerIdsTest,
+            this.detachedCommitWritesExtraDataTest,
+            this.detachedDatabasePathChangeRejectedTest,
+            this.detachedStartCreatesBaselineAndBackupSnapshotTest,
         ];
     }
 
@@ -971,6 +985,232 @@ INSERT INTO actions (
             `Expected concurrent previews to return same touched count, found ${len1} vs ${len2}.`);
     }
 
+
+    /**
+     * Deleting all markers in a library while detached should be staged like any other change, and applied on commit. */
+    async detachedNukeIsStagedAndCommittedTest() {
+        const liveBefore = this.#liveSectionMarkerCount(1);
+        TestHelpers.verify(liveBefore > 0, 'Expected test library 1 to have markers.');
+
+        await this.send(PostCommands.DetachedStart);
+        await this.send(PostCommands.Nuke, { sectionId : 1, deleteType : 7 /*MarkerEnum.All*/ });
+        TestHelpers.verify(this.#liveSectionMarkerCount(1) === liveBefore,
+            'Expected nuke during detached mode to leave the live database untouched.');
+
+        const preview = await this.#getPreview();
+        const rows = this.#pendingRows(preview);
+        TestHelpers.verify(rows.length === liveBefore && rows.every(row => row.operation === 'delete'),
+            `Expected ${liveBefore} pending deletes after nuke, found ${JSON.stringify(rows.map(row => row.operation))}.`);
+
+        await this.send(PostCommands.DetachedCommit);
+        TestHelpers.verify(this.#liveSectionMarkerCount(1) === 0,
+            `Expected all library 1 markers to be deleted after commit, found ${this.#liveSectionMarkerCount(1)}.`);
+    }
+
+    /**
+     * Deleting all markers removes the section's backup history. Discarding needs to bring it back. */
+    async detachedDiscardAfterNukeRestoresBackupHistoryTest() {
+        const episodeId = TestBase.DefaultMetadata.Show1.Season1.Episode1.Id;
+        await this.addMarker(episodeId, 100, 200, 'intro');
+        const historyBefore = this.#backupActionCount();
+        const liveBefore = this.#liveSectionMarkerCount(1);
+
+        await this.send(PostCommands.DetachedStart);
+        await this.send(PostCommands.Nuke, { sectionId : 1, deleteType : 7 /*MarkerEnum.All*/ });
+        TestHelpers.verify(this.#backupActionCount() < historyBefore,
+            'Expected nuke to remove backup history (otherwise this test is not testing anything).');
+
+        await this.send(PostCommands.DetachedDiscard);
+        TestHelpers.verify(this.#backupActionCount() === historyBefore,
+            `Expected discard to restore ${historyBefore} backup actions, found ${this.#backupActionCount()}.`);
+        TestHelpers.verify(this.#liveSectionMarkerCount(1) === liveBefore,
+            'Expected live markers to be untouched after discard.');
+    }
+
+    /**
+     * Restoring a purged marker modifies existing backup rows. Discarding should undo that, so the
+     * marker is still reported as purged. */
+    async detachedDiscardAfterPurgeRestoreKeepsMarkerPurgedTest() {
+        const episodeId = TestBase.DefaultMetadata.Show1.Season1.Episode1.Id;
+        const purged = await this.#createPurgedMarker(episodeId, 42000, 52000);
+
+        await this.send(PostCommands.DetachedStart);
+        await this.#restorePurgedMarker(purged.id);
+        let purges = await this.send(PostCommands.PurgeCheck, { id : episodeId });
+        TestHelpers.verify(purges.length === 0, `Expected no purges after restoring, found ${purges.length}.`);
+
+        await this.send(PostCommands.DetachedDiscard);
+        purges = await this.send(PostCommands.PurgeCheck, { id : episodeId });
+        TestHelpers.verify(purges.length === 1 && purges[0].marker_id === purged.id,
+            `Expected marker ${purged.id} to be purged again after discard, found ${JSON.stringify(purges.map(p => p.marker_id))}.`);
+    }
+
+    /**
+     * Undoing the restoration of a purged marker should make it show up as purged again. */
+    async detachedUndoOfPurgeRestoreMakesMarkerPurgedAgainTest() {
+        const episodeId = TestBase.DefaultMetadata.Show1.Season1.Episode1.Id;
+        const purged = await this.#createPurgedMarker(episodeId, 42000, 52000);
+
+        await this.send(PostCommands.DetachedStart);
+        const restored = await this.#restorePurgedMarker(purged.id);
+        const restoredId = restored.newMarkers[episodeId][0].id;
+
+        await this.send(PostCommands.DetachedUndoChange, { markerId : restoredId });
+        const purges = await this.send(PostCommands.PurgeCheck, { id : episodeId });
+        TestHelpers.verify(purges.length === 1 && purges[0].marker_id === purged.id,
+            `Expected marker ${purged.id} to be purged again after undo, found ${JSON.stringify(purges.map(p => p.marker_id))}.`);
+        TestHelpers.verify(this.#pendingRows(await this.#getPreview()).length === 0, 'Expected no pending changes after undo.');
+    }
+
+    /**
+     * Undo modifies the fork directly, so make sure marker statistics are updated too. */
+    async detachedUndoKeepsMarkerStatsInSyncTest() {
+        const episodeId = TestBase.DefaultMetadata.Show1.Season1.Episode1.Id;
+        await this.send(PostCommands.DetachedStart);
+        const statsBefore = JSON.stringify(await this.send(PostCommands.GetStats, { id : 1 }));
+
+        const marker = await this.addMarker(episodeId, 1000, 5000, 'intro');
+        const statsDuring = JSON.stringify(await this.send(PostCommands.GetStats, { id : 1 }));
+        TestHelpers.verify(statsDuring !== statsBefore, 'Expected stats to change after adding a marker.');
+
+        await this.send(PostCommands.DetachedUndoChange, { markerId : marker.id });
+        const statsAfter = JSON.stringify(await this.send(PostCommands.GetStats, { id : 1 }));
+        TestHelpers.verify(statsAfter === statsBefore,
+            `Expected stats to match pre-add stats after undo. Before: ${statsBefore}, after: ${statsAfter}`);
+    }
+
+    /**
+     * If Plex adds a marker to an item while the session is active, the default commit should keep it. */
+    async detachedCommitMergesWithLiveChangesTest() {
+        const episodeId = TestBase.DefaultMetadata.Show1.Season1.Episode1.Id;
+        await this.send(PostCommands.DetachedStart);
+        await this.addMarker(episodeId, 1000, 5000, 'intro');
+        this.#insertLiveMarker(episodeId, 'credits', 500000, 590000);
+
+        const preview = await this.#getPreview();
+        TestHelpers.verify(preview.commit.conflicts.length === 1 && preview.commit.conflicts[0].parentId === episodeId,
+            `Expected one conflict for ${episodeId}, found ${JSON.stringify(preview.commit.conflicts)}.`);
+
+        await this.send(PostCommands.DetachedCommit);
+        const live = this.#liveMarkers(episodeId);
+        TestHelpers.verify(live.length === 2, `Expected 2 live markers after merge, found ${JSON.stringify(live)}.`);
+        TestHelpers.verify(live.some(m => m.text === 'intro' && m.start === 1000 && m.end === 5000),
+            'Expected staged intro to be committed.');
+        TestHelpers.verify(live.some(m => m.text === 'credits' && m.start === 500000 && m.end === 590000),
+            'Expected marker added to live during the session to be kept.');
+    }
+
+    /**
+     * Committing with the overwrite resolution should replace live changes with the detached copy. */
+    async detachedCommitOverwriteReplacesLiveChangesTest() {
+        const episodeId = TestBase.DefaultMetadata.Show1.Season1.Episode1.Id;
+        await this.send(PostCommands.DetachedStart);
+        await this.addMarker(episodeId, 1000, 5000, 'intro');
+        this.#insertLiveMarker(episodeId, 'credits', 500000, 590000);
+
+        await this.send(PostCommands.DetachedCommit, { resolution : DetachedConflictResolution.Overwrite });
+        const live = this.#liveMarkers(episodeId);
+        TestHelpers.verify(live.length === 1 && live[0].text === 'intro' && live[0].start === 1000,
+            `Expected only the staged intro after overwrite, found ${JSON.stringify(live)}.`);
+    }
+
+    /**
+     * taggings ids are shared with every other tag type, so Plex can take the id a new fork marker
+     * has while the session is active. The marker should get a new id, and backup actions should follow it. */
+    async detachedCommitRemapsCollidingMarkerIdsTest() {
+        const episodeId = TestBase.DefaultMetadata.Show1.Season1.Episode1.Id;
+        const status = await this.send(PostCommands.DetachedStart);
+        const checkpoint = status.detached?.actionCheckpoint ?? (await this.send(PostCommands.DetachedStatus)).actionCheckpoint;
+
+        // Simulate Plex using the next few taggings ids for something other than markers.
+        const maxId = this.testDb.get('SELECT MAX(id) AS id FROM taggings;').id;
+        for (let id = maxId + 1; id <= maxId + 5; ++id) {
+            this.testDb.run(`INSERT INTO taggings (id, metadata_item_id, tag_id, \`index\`, text, created_at)
+                VALUES (?, ?, 2, 0, 'not a marker', (strftime('%s','now')));`, [id, episodeId]);
+        }
+
+        const forkMarker = await this.addMarker(episodeId, 1000, 5000, 'intro');
+        TestHelpers.verify(forkMarker.id <= maxId + 5, `Expected fork marker id to collide, found ${forkMarker.id}.`);
+
+        await this.send(PostCommands.DetachedCommit);
+        const live = this.#liveMarkers(episodeId);
+        TestHelpers.verify(live.length === 1 && live[0].start === 1000 && live[0].id > maxId + 5,
+            `Expected committed marker with a new id, found ${JSON.stringify(live)}.`);
+
+        const sessionActions = this.backupDb.all('SELECT marker_id FROM actions WHERE id>?;', [checkpoint]);
+        TestHelpers.verify(sessionActions.length > 0 && sessionActions.every(action => action.marker_id === live[0].id),
+            `Expected backup actions to be remapped to ${live[0].id}, found ${JSON.stringify(sessionActions)}.`);
+    }
+
+    /**
+     * With writeExtraData enabled, committing should also update media_parts.extra_data in live. */
+    async detachedCommitWritesExtraDataTest() {
+        const episodeId = TestBase.DefaultMetadata.Show1.Season1.Episode1.Id;
+        const partIds = this.testDb.all(`SELECT mp.id FROM media_parts mp INNER JOIN media_items mi ON mp.media_item_id=mi.id
+            WHERE mi.metadata_item_id=?;`, [episodeId]).map(row => row.id);
+        TestHelpers.verify(partIds.length > 0, 'Expected test episode to have media parts.');
+        const restoreLegacyExtraData = this.useModernExtraData();
+
+        const config = await this.send(PostCommands.GetConfig);
+        const originalValue = config.writeExtraData.value;
+        config.writeExtraData.value = true;
+        const setResult = await this.sendBody(PostCommands.SetConfig, { config : JSON.stringify(config) });
+        try {
+            TestHelpers.verify(setResult.success && setResult.config.writeExtraData.value === true,
+                `Expected writeExtraData to be enabled, found ${JSON.stringify(setResult.config?.writeExtraData)}.`);
+
+            await this.send(PostCommands.DetachedStart);
+            await this.addMarker(episodeId, 1000, 5000, 'intro');
+            const liveDuring = this.testDb.get('SELECT extra_data FROM media_parts WHERE id=?;', [partIds[0]]).extra_data;
+            TestHelpers.verify(!liveDuring.includes('pv:intros'), 'Expected live extra_data to be untouched before commit.');
+
+            await this.send(PostCommands.DetachedCommit);
+            for (const partId of partIds) {
+                const extraData = JSON.parse(this.testDb.get('SELECT extra_data FROM media_parts WHERE id=?;', [partId]).extra_data);
+                // Each pv: attribute is itself a JSON string.
+                const intros = JSON.parse(extraData['pv:intros'] || '{}').MediaPartMarkersArray?.MediaPartMarker;
+                TestHelpers.verify(intros?.length === 1 && intros[0].startTimeOffset === 1000 && intros[0].endTimeOffset === 5000,
+                    `Expected committed extra_data to include the new intro, found ${JSON.stringify(extraData)}.`);
+            }
+        } finally {
+            const resetConfig = await this.send(PostCommands.GetConfig);
+            resetConfig.writeExtraData.value = originalValue;
+            await this.sendBody(PostCommands.SetConfig, { config : JSON.stringify(resetConfig) });
+            restoreLegacyExtraData();
+        }
+    }
+
+    /**
+     * Commits go to the database the session was forked from, so changing the database path mid-session is rejected. */
+    async detachedDatabasePathChangeRejectedTest() {
+        await this.send(PostCommands.DetachedStart);
+        const config = await this.send(PostCommands.GetConfig);
+        config.database.value = join(TestBase.root, 'someOtherDatabase.db');
+
+        using _expectFailure = new ExpectLog(ConsoleLog.Level.Error);
+        const response = await this.sendBody(PostCommands.SetConfig, { config : JSON.stringify(config) }, true /*raw*/);
+        await TestHelpers.verifyError(response, 409, 'database path change while detached');
+    }
+
+    /**
+     * Starting a session should snapshot all markers into the fork, and snapshot the backup database. */
+    async detachedStartCreatesBaselineAndBackupSnapshotTest() {
+        await this.send(PostCommands.DetachedStart);
+        const status = await this.send(PostCommands.DetachedStatus);
+        const forkPath = status.forkDatabasePath;
+        TestHelpers.verify(existsSync(`${forkPath}.actions.db`), 'Expected a backup database snapshot next to the fork.');
+
+        const liveMarkerCount = this.testDb.get('SELECT COUNT(*) AS count FROM taggings WHERE tag_id=1;').count;
+        const fork = SqliteDatabase.OpenDatabase(forkPath, false /*allowCreate*/, { readonly : true });
+        try {
+            const baselineCount = fork.get('SELECT COUNT(*) AS count FROM marker_editor_detached_baseline;').count;
+            TestHelpers.verify(baselineCount === liveMarkerCount,
+                `Expected ${liveMarkerCount} baseline markers, found ${baselineCount}.`);
+        } finally {
+            fork.close();
+        }
+    }
+
     /**
      * Ensure no detached session remains active after a test, even on failures. */
     async #ensureLiveMode() {
@@ -1036,6 +1276,65 @@ INSERT INTO actions (
     /** @returns {Promise<DetachedCommitPreviewResult>} */
     #getPreview(raw=false) {
         return this.send(PostCommands.DetachedCommitPreview, { includeLive : 1 }, raw);
+    }
+
+    /**
+     * @param {number} sectionId */
+    #liveSectionMarkerCount(sectionId) {
+        return this.testDb.get(`SELECT COUNT(*) AS count FROM taggings t INNER JOIN metadata_items m ON m.id=t.metadata_item_id
+            WHERE t.tag_id=1 AND m.library_section_id=?;`, [sectionId]).count;
+    }
+
+    #backupActionCount() {
+        return this.backupDb.get('SELECT COUNT(*) AS count FROM actions;').count;
+    }
+
+    /**
+     * @param {number} parentId
+     * @returns {{ id: number, text: string, start: number, end: number }[]} */
+    #liveMarkers(parentId) {
+        return this.testDb.all(`SELECT id, text, time_offset AS start, end_time_offset AS end FROM taggings
+            WHERE metadata_item_id=? AND tag_id=1 ORDER BY time_offset;`, [parentId]);
+    }
+
+    /**
+     * Add a marker directly to the live database, simulating Plex creating one while detached.
+     * @param {number} parentId
+     * @param {string} markerType
+     * @param {number} start
+     * @param {number} end */
+    #insertLiveMarker(parentId, markerType, start, end) {
+        this.testDb.run(`INSERT INTO taggings
+            (metadata_item_id, tag_id, \`index\`, text, time_offset, end_time_offset, thumb_url, created_at, extra_data)
+            VALUES (?, 1, 99, ?, ?, ?, '', (strftime('%s','now')), ?);`, [parentId, markerType, start, end, ExtraData.get(markerType, 0)]);
+    }
+
+    /**
+     * Create a marker the backup database knows about, then remove it from the Plex database.
+     * @param {number} metadataId
+     * @param {number} startMs
+     * @param {number} endMs */
+    async #createPurgedMarker(metadataId, startMs, endMs) {
+        const marker = await this.addMarker(metadataId, startMs, endMs, 'intro');
+        this.testDb.run('DELETE FROM taggings WHERE id=?;', [marker.id]);
+        await this.send(PostCommands.ServerReload);
+        return marker;
+    }
+
+    /**
+     * @param {number} purgedMarkerId */
+    #restorePurgedMarker(purgedMarkerId) {
+        return this.sendBody(PostCommands.RestorePurges, {
+            restoreInfo : JSON.stringify({ restoreIds : [purgedMarkerId], redeleteIds : [] }),
+            sectionId : 1,
+            resolveType : MarkerConflictResolution.Overwrite,
+        });
+    }
+
+    /**
+     * @param {DetachedCommitPreviewResult} preview */
+    #pendingRows(preview) {
+        return preview.pendingChanges.flatMap(section => section.media.flatMap(media => media.rows));
     }
 }
 

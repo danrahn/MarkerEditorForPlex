@@ -340,19 +340,22 @@ export const ServerCommands = {
     /**
      * Undo a single pending detached mode change by marker id.
      * @param {number} markerId
-     * @returns {Promise<{ markerId: number, operation: string }>} */
+     * @returns {Promise<{ markerId: number, operation: string, parentIds: number[] }>} */
     detachedUndoChange : (markerId) => jsonRequest(PostCommands.DetachedUndoChange, { markerId }),
     /**
      * Commit detached mode changes to the live database.
+     * @param {string} [resolution] How to handle items whose live markers changed during the session
+     *                              (a DetachedConflictResolution value). The server defaults to merging.
      * @returns {Promise<void>} */
-    detachedCommit : () => jsonRequest(PostCommands.DetachedCommit),
+    detachedCommit : (resolution) => jsonRequest(PostCommands.DetachedCommit, resolution ? { resolution } : {}),
     /**
      * Preview the impact of committing detached mode changes without writing.
      * @param {boolean} [includeLiveImpact=true] Whether to query live DB for impact estimation.
+     * @param {string} [resolution] The DetachedConflictResolution to estimate the impact of.
      * @returns {Promise<DetachedCommitPreviewResult>} */
-    detachedCommitPreview : (includeLiveImpact=true) => jsonRequest(
+    detachedCommitPreview : (includeLiveImpact=true, resolution=undefined) => jsonRequest(
         PostCommands.DetachedCommitPreview,
-        { includeLive : includeLiveImpact ? 1 : 0 }),
+        { includeLive : includeLiveImpact ? 1 : 0, ...(resolution ? { resolution } : {}) }),
     /**
      * Discard detached mode changes.
      * @returns {Promise<void>} */

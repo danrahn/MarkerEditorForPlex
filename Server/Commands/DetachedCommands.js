@@ -1,10 +1,14 @@
 import { Config, MarkerEditorConfig } from '../Config/MarkerEditorConfig.js';
+import { DetachedBaselineTable, DetachedSession } from '../DetachedSession.js';
 import { GetServerState, ServerState } from '../ServerState.js';
 import { ServerEvents, waitForServerEvent } from '../ServerEvents.js';
 
-import { BackupManager, MarkerOp } from '../MarkerBackupManager.js';
+import { BackupManager } from '../MarkerBackupManager.js';
 import { ContextualLog } from '../../Shared/ConsoleLog.js';
-import { DetachedSession } from '../DetachedSession.js';
+import { DetachedConflictResolution } from '../../Shared/PlexTypes.js';
+import LegacyMarkerBreakdown from '../LegacyMarkerBreakdown.js';
+import { MarkerCache } from '../MarkerCacheManager.js';
+import { MediaAnalysisWriter } from '../MediaAnalysisWriter.js';
 import { PlexQueries } from '../PlexQueryManager.js';
 import { PostCommands } from '../../Shared/PostCommands.js';
 import { registerCommand } from './PostCommand.js';
@@ -13,79 +17,62 @@ import ServerError from '../ServerError.js';
 import SqliteDatabase from '../SqliteDatabase.js';
 
 /** @typedef {!import('express').Response} ExpressResponse */
-/** @typedef {!import('../DetachedSession').PendingActionSnapshot} PendingActionSnapshot */
+/** @typedef {!import('../../Shared/PlexTypes').DetachedCommitConflict} DetachedCommitConflict */
 /** @typedef {!import('../../Shared/PlexTypes').DetachedPendingChange} DetachedPendingChange */
 /** @typedef {!import('../../Shared/PlexTypes').DetachedPendingSectionGroup} DetachedPendingSectionGroup */
-/** @typedef {!import('../../Shared/PlexTypes').MarkerAction} MarkerAction */
+
+/**
+ * A marker row, from either the taggings table or the detached baseline table.
+ * @typedef {{
+ *  id: number,
+ *  parentId: number,
+ *  index: number,
+ *  markerType: string,
+ *  start: number,
+ *  end: number,
+ *  thumbUrl: string,
+ *  createdAt: number,
+ *  extraData: string,
+ * }} MarkerRow
+ *
+ * A single marker that differs between the session-start baseline and the fork.
+ * @typedef {{
+ *  markerId: number,
+ *  operation: 'add'|'edit'|'delete',
+ *  baseline: MarkerRow|null,
+ *  fork: MarkerRow|null,
+ *  parentId: number,
+ * }} MarkerChange
+ *
+ * The set of live database operations required to commit a single item.
+ * @typedef {{
+ *  parentId: number,
+ *  conflict: boolean,
+ *  alreadyApplied: boolean,
+ *  deletes: number[],
+ *  updates: MarkerRow[],
+ *  inserts: MarkerRow[],
+ * }} ParentCommitPlan
+ */
 
 const Log = ContextualLog.Create('DetachedCommands');
 
-const SelectForkMarkersForParent = `
-SELECT id,
-       \`index\` AS marker_index,
-       text,
-       time_offset,
-       end_time_offset,
-       thumb_url,
-       created_at,
-       extra_data
-FROM taggings
-WHERE metadata_item_id=? AND tag_id=?
-ORDER BY \`index\`, time_offset, id;`;
+/**
+ * Select the columns that make up a MarkerRow from the given table alias.
+ * @param {string} alias */
+const markerColumns = alias =>
+    `${alias}.id AS id, ${alias}.metadata_item_id AS parent_id, ${alias}.\`index\` AS marker_index, ${alias}.text AS text, ` +
+    `${alias}.time_offset AS time_offset, ${alias}.end_time_offset AS end_time_offset, ${alias}.thumb_url AS thumb_url, ` +
+    `${alias}.created_at AS created_at, ${alias}.extra_data AS extra_data`;
 
-const SelectMarkersForParent = `
-SELECT id,
-       \`index\` AS marker_index,
-       text,
-       time_offset,
-       end_time_offset,
-       thumb_url,
-       created_at,
-       extra_data
-FROM taggings
-WHERE metadata_item_id=? AND tag_id=?
-ORDER BY id;`;
-
-const DeleteLiveMarkersForParent = `
-DELETE FROM taggings
-WHERE metadata_item_id=? AND tag_id=?;`;
-
-const InsertLiveMarkerWithId = `
-INSERT INTO taggings
-    (id, metadata_item_id, tag_id, \`index\`, text, time_offset, end_time_offset, thumb_url, created_at, extra_data)
-VALUES
-    (?, ?, ?, ?, ?, ?, ?, ?, ?, ?);`;
-
-const InsertLiveMarkerWithoutId = `
-INSERT INTO taggings
-    (metadata_item_id, tag_id, \`index\`, text, time_offset, end_time_offset, thumb_url, created_at, extra_data)
-VALUES
-    (?, ?, ?, ?, ?, ?, ?, ?, ?);`;
-
-const SelectLiveMarkerOwnerById = `
-SELECT metadata_item_id,
-       tag_id
-FROM taggings
-WHERE id=?;`;
-
-const DeleteForkMarkerById = `
-DELETE FROM taggings WHERE id=? AND tag_id=?;`;
-
-const UpdateForkMarkerTimings = `
-UPDATE taggings
-   SET time_offset=?, end_time_offset=?
- WHERE id=? AND tag_id=?;`;
-
-const UpdateForkMarkerFromBaseline = `
-UPDATE taggings
-   SET text=?, time_offset=?, end_time_offset=?, extra_data=?
- WHERE id=? AND tag_id=?;`;
-
-const SelectForkMarkerIdsByParent = `
-SELECT id
-  FROM taggings
- WHERE metadata_item_id=? AND tag_id=?
- ORDER BY time_offset, id;`;
+/** Condition that's true if the baseline row (b) and fork row (f) don't represent the same marker state. */
+const MarkerDiffCondition = `
+    f.id IS NULL
+    OR f.metadata_item_id<>b.metadata_item_id
+    OR f.text IS NOT b.text
+    OR f.time_offset IS NOT b.time_offset
+    OR f.end_time_offset IS NOT b.end_time_offset
+    OR IFNULL(f.extra_data, '')<>IFNULL(b.extra_data, '')`;
 
 const SelectPendingItemContextByParentId = `
 SELECT base.id AS parent_id,
@@ -106,6 +93,18 @@ LEFT JOIN metadata_items show ON season.parent_id=show.id
 LEFT JOIN library_sections section ON section.id=base.library_section_id
 WHERE base.id=?;`;
 
+const InsertMarkerWithId = `
+INSERT INTO taggings
+    (id, metadata_item_id, tag_id, \`index\`, text, time_offset, end_time_offset, thumb_url, created_at, extra_data)
+VALUES
+    (?, ?, ?, ?, ?, ?, ?, ?, ?, ?);`;
+
+const InsertMarkerWithoutId = `
+INSERT INTO taggings
+    (metadata_item_id, tag_id, \`index\`, text, time_offset, end_time_offset, thumb_url, created_at, extra_data)
+VALUES
+    (?, ?, ?, ?, ?, ?, ?, ?, ?);`;
+
 function assertRunningState(action) {
     if (GetServerState() !== ServerState.Running) {
         throw new ServerError(`Server must be running to ${action}.`, 400);
@@ -119,427 +118,606 @@ function assertDetachedActive(action) {
 }
 
 function isBusyError(err) {
-    return err?.code === 'SQLITE_BUSY' || err?.code === 'SQLITE_BUSY_SNAPSHOT';
-}
-
-function isUniqueMarkerIdError(err) {
-    return err?.code === 'SQLITE_CONSTRAINT_PRIMARYKEY' || err?.code === 'SQLITE_CONSTRAINT_UNIQUE';
+    const code = err?.sqliteCode ?? err?.code;
+    return code === 'SQLITE_BUSY' || code === 'SQLITE_BUSY_SNAPSHOT' || code === 'SQLITE_LOCKED';
 }
 
 /**
- * @param {MarkerAction|null} action */
-function pendingStateFromAction(action) {
-    if (!action || action.op === MarkerOp.Delete) {
-        return null;
-    }
-
+ * Convert a raw database row (see markerColumns) to a MarkerRow.
+ * @param {any} row
+ * @returns {MarkerRow} */
+function toMarkerRow(row) {
     return {
-        markerType : action.marker_type,
-        start : action.start,
-        end : action.end,
-        final : action.final,
-        parentId : action.parent_id,
-        seasonId : action.season_id,
-        showId : action.show_id,
+        id : row.id,
+        parentId : row.parent_id,
+        index : row.marker_index,
+        markerType : row.text,
+        start : row.time_offset,
+        end : row.end_time_offset,
+        thumbUrl : row.thumb_url || '',
+        createdAt : row.created_at,
+        extraData : row.extra_data || '',
     };
 }
 
-function pendingStatesEqual(left, right) {
-    return left.markerType === right.markerType
+/** @param {MarkerRow} marker */
+const isFinal = marker => marker.extraData.includes('final=1');
+
+/**
+ * Whether two markers have the same user-visible content (ignoring id, index, and timestamps).
+ * @param {MarkerRow} left
+ * @param {MarkerRow} right */
+function sameContent(left, right) {
+    return left.parentId === right.parentId
+        && left.markerType === right.markerType
         && left.start === right.start
         && left.end === right.end
-        && left.final === right.final
-        && left.parentId === right.parentId
-        && left.seasonId === right.seasonId
-        && left.showId === right.showId;
+        && left.extraData === right.extraData;
 }
 
 /**
- * Did the marker exist at the start of the detached session?
- * - With a non-delete baseline action: yes.
- * - With a delete baseline: no (it was already gone at checkpoint).
- * - Without any baseline action: infer from the first in-session action. An Add means the marker was
- *   created during the session; anything else (Edit/Delete) implies the marker existed prior - it was a
- *   Plex-generated marker that simply had no prior entry in the backup actions table.
- * @param {PendingActionSnapshot} snapshot */
-function markerExistedBeforeSession(snapshot) {
-    if (snapshot.baselineAction) {
-        return snapshot.baselineAction.op !== MarkerOp.Delete;
-    }
-
-    const firstSessionAction = snapshot.actions?.[0];
-    if (!firstSessionAction) {
+ * Whether two sets of markers are identical, including their ids.
+ * @param {MarkerRow[]} left
+ * @param {MarkerRow[]} right */
+function sameMarkerSet(left, right) {
+    if (left.length !== right.length) {
         return false;
     }
 
-    return firstSessionAction.op !== MarkerOp.Add && firstSessionAction.op !== MarkerOp.Restore;
+    const rightById = new Map(right.map(marker => [marker.id, marker]));
+    return left.every(marker => rightById.has(marker.id) && sameContent(marker, rightById.get(marker.id)));
 }
 
 /**
- * Determine the pending operation for a marker based on its action history
- * during a detached session.
- * @param {PendingActionSnapshot} snapshot */
-function operationFromSnapshot(snapshot) {
-    const latest = snapshot.latestAction;
-    if (!latest) {
-        return null;
+ * Whether two sets of markers have the same content, ignoring ids.
+ * @param {MarkerRow[]} left
+ * @param {MarkerRow[]} right */
+function sameMarkerContent(left, right) {
+    if (left.length !== right.length) {
+        return false;
     }
 
-    const existedBefore = markerExistedBeforeSession(snapshot);
-    const existsNow = latest.op !== MarkerOp.Delete;
+    const remaining = [...right];
+    for (const marker of left) {
+        const match = remaining.findIndex(other => sameContent(marker, other));
+        if (match === -1) {
+            return false;
+        }
 
-    if (!existedBefore && !existsNow) {
-        // Created and removed in the same session - net no-op.
-        return null;
+        remaining.splice(match, 1);
     }
 
-    if (!existedBefore) {
-        return 'add';
-    }
-
-    if (!existsNow) {
-        return 'delete';
-    }
-
-    const baselineState = pendingStateFromAction(snapshot.baselineAction);
-    const currentState = pendingStateFromAction(latest);
-    if (!baselineState) {
-        // Marker existed before the session but has no recorded baseline (Plex-generated, untouched
-        // before this session). We don't have prior state to compare against, but we know the user
-        // adjusted it during the session, so call it an edit.
-        return 'edit';
-    }
-
-    return pendingStatesEqual(baselineState, currentState) ? null : 'edit';
+    return true;
 }
 
 /**
- * @param {{ [parentId: number]: any }} contextCache
- * @param {SqliteDatabase|null} contextDb
- * @param {number} parentId */
-function pendingContextForParent(contextCache, contextDb, parentId) {
-    if (!Object.prototype.hasOwnProperty.call(contextCache, parentId)) {
-        contextCache[parentId] = contextDb?.get(SelectPendingItemContextByParentId, [parentId]);
+ * Get the database connection for the fork. In detached mode, our main database connection is the fork.
+ * @returns {SqliteDatabase} */
+function forkDatabase() {
+    const db = PlexQueries.database();
+    if (!db) {
+        throw new ServerError('Detached database is not available.', 500);
     }
 
-    return contextCache[parentId];
+    return db;
 }
 
 /**
- * @param {MarkerAction} displayAction
- * @param {any} context
- * @returns {{sectionType: number, mediaId: number, mediaTitle: string, mediaYear: number|null, episodeTitle: string|null}} */
-function mediaFieldsForRow(displayAction, context) {
-    const sectionType = typeof context?.section_type === 'number' ?
-        context.section_type :
-        (displayAction.show_id === -1 ? 1 : 2);
-    const isTv = sectionType === 2;
-    if (isTv) {
-        return {
-            sectionType : sectionType,
-            mediaId : displayAction.show_id,
-            mediaTitle : context?.show_title || `Show ${displayAction.show_id}`,
-            mediaYear : null,
-            episodeTitle : context?.base_title || null,
-        };
+ * Make sure the fork has a baseline table. Sessions started before baselines existed don't have one,
+ * so build one from the live database. This is accurate as long as Plex hasn't modified any markers
+ * since the session started, and is the same assumption the previous commit logic made.
+ * @param {SqliteDatabase} forkDb
+ * @param {number} tagId */
+function ensureBaseline(forkDb, tagId) {
+    const exists = forkDb.get(`SELECT 1 AS found FROM sqlite_master WHERE type='table' AND name=?;`, [DetachedBaselineTable]);
+    if (exists) {
+        return;
     }
 
-    return {
-        sectionType : sectionType,
-        mediaId : displayAction.parent_id,
-        mediaTitle : context?.base_title || `Item ${displayAction.parent_id}`,
-        mediaYear : context?.movie_year ?? null,
-        episodeTitle : null,
-    };
-}
-
-/**
- * @param {PendingActionSnapshot} snapshot
- * @param {string} operation
- * @param {MarkerAction} displayAction
- * @param {any} context
- * @returns {DetachedPendingChange} */
-function pendingRowFromSnapshot(snapshot, operation, displayAction, context) {
-    const media = mediaFieldsForRow(displayAction, context);
-    return {
-        actionId : snapshot.latestAction.id,
-        markerId : snapshot.markerId,
-        operation : operation,
-        markerType : displayAction.marker_type,
-        start : displayAction.start,
-        end : displayAction.end,
-        createdAt : displayAction.created_at,
-        sectionId : displayAction.section_id,
-        sectionName : context?.section_name || `Library ${displayAction.section_id}`,
-        sectionType : media.sectionType,
-        mediaId : media.mediaId,
-        mediaTitle : media.mediaTitle,
-        mediaYear : media.mediaYear,
-        parentId : displayAction.parent_id,
-        episodeIndex : context?.episode_index ?? null,
-        seasonIndex : context?.season_index ?? null,
-        episodeTitle : media.episodeTitle,
-    };
-}
-
-/**
- * @param {DetachedPendingChange[]} rows */
-function groupPendingChangeRows(rows) {
-    /**
-     * @type {{
-     *      [sectionId: number]: {
-     *          sectionId: number,
-     *          sectionName: string,
-     *          sectionType: number,
-     *          media: { [mediaId: number]: {
-     *              mediaId: number,
-     *              mediaTitle: string,
-     *              mediaYear: number|null,
-     *              rows: DetachedPendingChange[]
-     *          } }
-     *      }
-     * }}
-     */
-    const sectionMap = {};
-
-    for (const row of rows) {
-        const section = sectionMap[row.sectionId] ??= {
-            sectionId : row.sectionId,
-            sectionName : row.sectionName,
-            sectionType : row.sectionType,
-            media : {},
-        };
-
-        const media = section.media[row.mediaId] ??= {
-            mediaId : row.mediaId,
-            mediaTitle : row.mediaTitle,
-            mediaYear : row.mediaYear,
-            rows : [],
-        };
-
-        media.rows.push(row);
-    }
-
-    return Object.values(sectionMap)
-        .sort((left, right) => left.sectionName.localeCompare(right.sectionName, 'en', { sensitivity : 'base' }))
-        .map(section => {
-            const media = Object.values(section.media)
-                .sort((left, right) => left.mediaTitle.localeCompare(right.mediaTitle, 'en', { sensitivity : 'base' }))
-                .map(group => {
-                    group.rows.sort((left, right) => left.actionId - right.actionId);
-                    return group;
-                });
-
-            return {
-                sectionId : section.sectionId,
-                sectionName : section.sectionName,
-                sectionType : section.sectionType,
-                media : media,
-            };
-        });
-}
-
-/**
- * @param {number} checkpointActionId
- * @param {boolean} [includeSections=true] */
-function pendingChangesForCheckpoint(checkpointActionId, includeSections=true) {
-    const snapshots = BackupManager.pendingActionSnapshotsSince(checkpointActionId);
-    if (snapshots.length === 0) {
-        return { sections : [], byMarkerId : {} };
-    }
-
-    // Pending context should be resolved from the detached fork to avoid touching live DB
-    // for status/undo flows while detached mode is active.
-    const forkPath = includeSections ? DetachedSession.forkDatabasePath() : null;
-    const contextDb = forkPath ? SqliteDatabase.OpenDatabase(forkPath, false /*allowCreate*/) : null;
-    /** @type {{ [parentId: number]: any }} */
-    const contextCache = {};
-
-    /** @type {DetachedPendingChange[]} */
-    const rows = [];
-    /**
-     * @type {{
-     *     [markerId: number]: {
-     *         operation: string,
-     *         sectionId: number,
-     *         baselineAction: MarkerAction|null,
-     *         latestAction: MarkerAction
-     *     }
-     * }}
-     */
-    const byMarkerId = {};
-
+    Log.warn('Detached session was started by an older version and has no marker baseline. Building one from the live database.');
+    const liveDb = SqliteDatabase.OpenDatabase(DetachedSession.liveDatabasePath(), false /*allowCreate*/, { readonly : true });
     try {
-        for (const snapshot of snapshots) {
-            const operation = operationFromSnapshot(snapshot);
-            if (!operation) {
-                continue;
+        const liveRows = liveDb.all(
+            `SELECT id, metadata_item_id, tag_id, \`index\`, text, time_offset, end_time_offset, thumb_url, created_at, extra_data
+             FROM taggings WHERE tag_id=?;`, [tagId]);
+        forkDb.exec('BEGIN IMMEDIATE TRANSACTION;');
+        try {
+            forkDb.exec(`CREATE TABLE ${DetachedBaselineTable} AS
+                SELECT id, metadata_item_id, tag_id, \`index\`, text, time_offset, end_time_offset, thumb_url, created_at, extra_data
+                FROM taggings WHERE 0;`);
+            const insert = forkDb.prepare(`INSERT INTO ${DetachedBaselineTable} VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?);`);
+            for (const row of liveRows) {
+                forkDb.runPrepared(insert, Object.values(row));
             }
 
-            byMarkerId[snapshot.markerId] = {
-                operation : operation,
-                sectionId : snapshot.sectionId,
-                baselineAction : snapshot.baselineAction,
-                latestAction : snapshot.latestAction,
-            };
-
-            if (!includeSections) {
-                continue;
-            }
-
-            // For deletes, the baseline carries the marker info to show; otherwise the latest action does.
-            const displayAction = (operation === 'delete' && snapshot.baselineAction) ?
-                snapshot.baselineAction :
-                snapshot.latestAction;
-            const context = pendingContextForParent(contextCache, contextDb, displayAction.parent_id);
-            rows.push(pendingRowFromSnapshot(snapshot, operation, displayAction, context));
+            forkDb.exec(`CREATE UNIQUE INDEX ${DetachedBaselineTable}_id ON ${DetachedBaselineTable} (id);`);
+            forkDb.exec(`CREATE INDEX ${DetachedBaselineTable}_parent ON ${DetachedBaselineTable} (metadata_item_id);`);
+            forkDb.exec('COMMIT TRANSACTION;');
+        } catch (err) {
+            forkDb.rollbackIfActive();
+            throw err;
         }
     } finally {
-        contextDb?.close();
+        liveDb.close();
+    }
+}
+
+/**
+ * Determine every marker that differs between the start of the session and now, by comparing the fork's
+ * markers against the baseline snapshot. Unlike replaying backup actions, this captures every change made
+ * to the fork, regardless of how it was made.
+ * @param {SqliteDatabase} forkDb
+ * @param {number} tagId
+ * @returns {MarkerChange[]} */
+function computeMarkerChanges(forkDb, tagId) {
+    ensureBaseline(forkDb, tagId);
+
+    // Baseline markers that were deleted or modified.
+    const changedRows = forkDb.all(`
+SELECT ${markerColumns('b')},
+       f.id AS f_id, f.metadata_item_id AS f_parent_id, f.\`index\` AS f_marker_index, f.text AS f_text,
+       f.time_offset AS f_time_offset, f.end_time_offset AS f_end_time_offset, f.thumb_url AS f_thumb_url,
+       f.created_at AS f_created_at, f.extra_data AS f_extra_data
+FROM ${DetachedBaselineTable} b
+LEFT JOIN taggings f ON f.id=b.id AND f.tag_id=b.tag_id
+WHERE ${MarkerDiffCondition};`);
+
+    // Markers that didn't exist at the start of the session.
+    const addedRows = forkDb.all(`
+SELECT ${markerColumns('f')}
+FROM taggings f
+WHERE f.tag_id=? AND NOT EXISTS (SELECT 1 FROM ${DetachedBaselineTable} b WHERE b.id=f.id);`, [tagId]);
+
+    /** @type {MarkerChange[]} */
+    const changes = [];
+    for (const row of changedRows) {
+        const baseline = toMarkerRow(row);
+        const fork = row.f_id !== null && toMarkerRow({
+            id : row.f_id,
+            parent_id : row.f_parent_id,
+            marker_index : row.f_marker_index,
+            text : row.f_text,
+            time_offset : row.f_time_offset,
+            end_time_offset : row.f_end_time_offset,
+            thumb_url : row.f_thumb_url,
+            created_at : row.f_created_at,
+            extra_data : row.f_extra_data,
+        });
+
+        if (fork && fork.parentId === baseline.parentId) {
+            changes.push(markerChange('edit', baseline, fork));
+        } else {
+            changes.push(markerChange('delete', baseline, null));
+            if (fork) {
+                // The id was reused for a marker on a different item. Treat as a separate delete and add.
+                changes.push(markerChange('add', null, fork));
+            }
+        }
     }
 
+    for (const row of addedRows) {
+        changes.push(markerChange('add', null, toMarkerRow(row)));
+    }
+
+    return changes;
+}
+
+/**
+ * @param {'add'|'edit'|'delete'} operation
+ * @param {MarkerRow|null} baseline
+ * @param {MarkerRow|null} fork
+ * @returns {MarkerChange} */
+function markerChange(operation, baseline, fork) {
+    const marker = fork || baseline;
+    return { markerId : marker.id, operation : operation, baseline : baseline, fork : fork, parentId : marker.parentId };
+}
+
+/**
+ * @param {MarkerChange[]} changes
+ * @returns {Map<number, MarkerChange[]>} */
+function groupChangesByParent(changes) {
+    /** @type {Map<number, MarkerChange[]>} */
+    const byParent = new Map();
+    for (const change of changes) {
+        if (!byParent.has(change.parentId)) {
+            byParent.set(change.parentId, []);
+        }
+
+        byParent.get(change.parentId).push(change);
+    }
+
+    return byParent;
+}
+
+/**
+ * @param {Map<number, any>} contextCache
+ * @param {SqliteDatabase} contextDb
+ * @param {number} parentId */
+function contextForParent(contextCache, contextDb, parentId) {
+    if (!contextCache.has(parentId)) {
+        contextCache.set(parentId, contextDb.get(SelectPendingItemContextByParentId, [parentId]));
+    }
+
+    return contextCache.get(parentId);
+}
+
+/**
+ * @param {MarkerChange} change
+ * @param {any} context
+ * @returns {DetachedPendingChange} */
+function pendingRowFromChange(change, context) {
+    // For deletes, show what was deleted. Otherwise, show the marker's current state.
+    const display = change.fork ?? change.baseline;
+    const previous = change.operation === 'edit' ? change.baseline : null;
     return {
-        sections : includeSections ? groupPendingChangeRows(rows) : [],
-        byMarkerId : byMarkerId,
+        markerId : change.markerId,
+        operation : change.operation,
+        markerType : display.markerType,
+        start : display.start,
+        end : display.end,
+        final : isFinal(display),
+        oldMarkerType : previous?.markerType ?? null,
+        oldStart : previous?.start ?? null,
+        oldEnd : previous?.end ?? null,
+        createdAt : display.createdAt,
+        parentId : change.parentId,
+        ...mediaFields(change.parentId, context),
     };
 }
 
 /**
- * Open the fork database for direct manipulation. Used by undo so we can rewrite the fork
- * without going through PlexQueries (which would either auto-increment ids or record new
- * backup actions - both of which we want to avoid here).
- *
- * Intentionally does NOT open the live database: detached mode's contract is that we only
- * touch the live Plex DB when the user explicitly opts in (e.g. via "Refresh Preview"), and
- * undo should be a fork-local operation.
- *
- * @template T
- * @param {string} unavailableMessage
- * @param {string} busyMessage
- * @param {(forkDb: SqliteDatabase, tagId: number) => T} operation */
-function withForkDatabase(unavailableMessage, busyMessage, operation) {
-    const forkPath = DetachedSession.forkDatabasePath();
-    if (!forkPath) {
-        throw new ServerError(unavailableMessage, 500);
+ * Library/show/movie/episode fields used to group and label a pending change or conflict.
+ * @param {number} parentId
+ * @param {any} context Result of SelectPendingItemContextByParentId, if available. */
+function mediaFields(parentId, context) {
+    // The item might not exist in the fork anymore, in which case we don't have any context.
+    const item = {
+        section_type : context?.show_id ? 2 : 1,
+        section_id : -1,
+        section_name : 'Unknown Library',
+        base_title : `Item ${parentId}`,
+        show_title : `Item ${parentId}`,
+        show_id : parentId,
+        movie_year : null,
+        episode_index : null,
+        season_index : null,
+        ...Object.fromEntries(Object.entries(context || {}).filter(([_, value]) => value !== null && value !== undefined)),
+    };
+
+    const isTv = item.section_type === 2;
+    return {
+        sectionId : item.section_id,
+        sectionName : item.section_name,
+        sectionType : item.section_type,
+        mediaId : isTv ? item.show_id : parentId,
+        mediaTitle : isTv ? item.show_title : item.base_title,
+        mediaYear : isTv ? null : item.movie_year,
+        episodeIndex : isTv ? item.episode_index : null,
+        seasonIndex : isTv ? item.season_index : null,
+        episodeTitle : isTv ? (context?.base_title || null) : null,
+    };
+}
+
+/**
+ * Group pending change rows by library section and show/movie, sorted for display.
+ * @param {DetachedPendingChange[]} rows
+ * @returns {DetachedPendingSectionGroup[]} */
+function groupPendingChangeRows(rows) {
+    const sectionMap = new Map();
+    for (const row of rows) {
+        if (!sectionMap.has(row.sectionId)) {
+            sectionMap.set(row.sectionId, {
+                sectionId : row.sectionId, sectionName : row.sectionName, sectionType : row.sectionType, media : new Map() });
+        }
+
+        const section = sectionMap.get(row.sectionId);
+        if (!section.media.has(row.mediaId)) {
+            section.media.set(row.mediaId, { mediaId : row.mediaId, mediaTitle : row.mediaTitle, mediaYear : row.mediaYear, rows : [] });
+        }
+
+        section.media.get(row.mediaId).rows.push(row);
     }
 
-    const forkDb = SqliteDatabase.OpenDatabase(forkPath, false /*allowCreate*/);
+    const byTitle = (left, right, key) => left[key].localeCompare(right[key], 'en', { sensitivity : 'base' });
+    const byEpisodeThenStart = (left, right) =>
+        ((left.seasonIndex ?? 0) - (right.seasonIndex ?? 0))
+        || ((left.episodeIndex ?? 0) - (right.episodeIndex ?? 0))
+        || (left.start - right.start)
+        || (left.markerId - right.markerId);
 
+    return [...sectionMap.values()]
+        .sort((left, right) => byTitle(left, right, 'sectionName'))
+        .map(section => ({
+            sectionId : section.sectionId,
+            sectionName : section.sectionName,
+            sectionType : section.sectionType,
+            media : [...section.media.values()]
+                .sort((left, right) => byTitle(left, right, 'mediaTitle'))
+                .map(media => ({ ...media, rows : media.rows.sort(byEpisodeThenStart) })),
+        }));
+}
+
+/**
+ * Renumber marker `index` values for the given item so they're contiguous and ordered by
+ * start time, mirroring PlexQueries.reindex, but for an arbitrary database connection.
+ * @param {SqliteDatabase} db
+ * @param {number} tagId
+ * @param {number} parentId */
+function reindexMarkers(db, tagId, parentId) {
+    const rows = db.all('SELECT id, `index` AS marker_index FROM taggings WHERE metadata_item_id=? AND tag_id=? ORDER BY time_offset, id;',
+        [parentId, tagId]);
+    rows.forEach((row, index) => {
+        if (row.marker_index !== index) {
+            db.run('UPDATE taggings SET `index`=? WHERE id=?;', [index, row.id]);
+        }
+    });
+}
+
+/**
+ * Rewrite media_parts.extra_data for the given item to match its current markers, if enabled.
+ * Mirrors what PlexQueries does when markers are edited normally.
+ * @param {SqliteDatabase} db
+ * @param {number} tagId
+ * @param {number} parentId */
+function rewriteExtraData(db, tagId, parentId) {
+    if (!PlexQueries.shouldWriteExtraData()) {
+        return;
+    }
+
+    const markers = db.all(`SELECT ${markerColumns('t')} FROM taggings t WHERE t.metadata_item_id=? AND t.tag_id=?;`, [parentId, tagId])
+        .map(toMarkerRow)
+        .map(marker => ({ marker_type : marker.markerType, start : marker.start, end : marker.end, final : isFinal(marker) ? 1 : 0 }));
+
+    for (const extraData of new MediaAnalysisWriter(parentId, db).getExtraData(markers)) {
+        db.run(extraData.query, extraData.parameters);
+    }
+}
+
+/**
+ * @param {SqliteDatabase} db
+ * @param {number} tagId
+ * @param {number} parentId
+ * @param {string} [table='taggings']
+ * @returns {MarkerRow[]} */
+function markersForParent(db, tagId, parentId, table='taggings') {
+    return db.all(`SELECT ${markerColumns('t')} FROM ${table} t WHERE t.metadata_item_id=? AND t.tag_id=?;`, [parentId, tagId])
+        .map(toMarkerRow);
+}
+
+/**
+ * Determine what needs to happen in the live database to commit the given item.
+ *
+ * If live still matches the session-start baseline, the live markers are replaced with the fork's.
+ * Otherwise something else (most likely Plex) changed this item's markers during the session, which
+ * is a conflict, and is resolved based on `resolution`:
+ *  * Overwrite: replace live markers with the fork's, same as the non-conflicting case.
+ *  * Merge: apply each individual staged change on top of what's currently in live, so changes made
+ *           in live (e.g. newly detected credits) are kept.
+ * @param {SqliteDatabase} liveDb
+ * @param {SqliteDatabase} forkDb
+ * @param {number} tagId
+ * @param {number} parentId
+ * @param {MarkerChange[]} parentChanges
+ * @param {string} resolution
+ * @returns {ParentCommitPlan} */
+function planParentCommit(liveDb, forkDb, tagId, parentId, parentChanges, resolution) {
+    const liveRows = markersForParent(liveDb, tagId, parentId);
+    const forkRows = markersForParent(forkDb, tagId, parentId);
+    const baselineRows = markersForParent(forkDb, tagId, parentId, DetachedBaselineTable);
+
+    /** @type {ParentCommitPlan} */
+    const plan = { parentId : parentId, conflict : false, alreadyApplied : false, deletes : [], updates : [], inserts : [] };
+
+    // Live already has exactly what we want (e.g. we're retrying a commit that was interrupted), nothing to do.
+    if (sameMarkerContent(liveRows, forkRows)) {
+        plan.alreadyApplied = true;
+        return plan;
+    }
+
+    plan.conflict = !sameMarkerSet(liveRows, baselineRows);
+    const liveById = new Map(liveRows.map(row => [row.id, row]));
+    if (plan.conflict && resolution === DetachedConflictResolution.Overwrite) {
+        // Make live look exactly like the fork, touching as few rows as possible.
+        const forkIds = new Set(forkRows.map(row => row.id));
+        plan.deletes = liveRows.filter(row => !forkIds.has(row.id)).map(row => row.id);
+        for (const row of forkRows) {
+            const liveRow = liveById.get(row.id);
+            if (!liveRow) {
+                plan.inserts.push(row);
+            } else if (!sameContent(liveRow, row)) {
+                plan.updates.push(row);
+            }
+        }
+
+        return plan;
+    }
+
+    // No conflict (live still matches the baseline, so this is equivalent to copying the fork), or merging
+    // with changes made in live: apply each staged change individually.
+    for (const change of parentChanges) {
+        switch (change.operation) {
+            case 'delete':
+                if (liveById.has(change.markerId)) {
+                    plan.deletes.push(change.markerId);
+                }
+                break;
+            case 'edit':
+                if (liveById.has(change.markerId)) {
+                    plan.updates.push(change.fork);
+                } else {
+                    // The marker we edited no longer exists in live, so add our version of it.
+                    plan.inserts.push(change.fork);
+                }
+                break;
+            case 'add':
+                // Skip if an identical marker is already there, so retrying an interrupted commit doesn't add duplicates.
+                if (!liveRows.some(row => sameContent(row, change.fork))) {
+                    plan.inserts.push(change.fork);
+                }
+                break;
+        }
+    }
+
+    return plan;
+}
+
+/**
+ * Apply a commit plan to the live database. Must be called inside a transaction.
+ * @param {SqliteDatabase} liveDb
+ * @param {number} tagId
+ * @param {ParentCommitPlan} plan
+ * @param {{[oldId: number]: number}} markerIdMap Populated with any markers that couldn't keep their id. */
+function applyParentCommit(liveDb, tagId, plan, markerIdMap) {
+    for (const id of plan.deletes) {
+        liveDb.run('DELETE FROM taggings WHERE id=? AND tag_id=?;', [id, tagId]);
+    }
+
+    for (const marker of plan.updates) {
+        liveDb.run('UPDATE taggings SET text=?, time_offset=?, end_time_offset=?, extra_data=? WHERE id=? AND tag_id=?;',
+            [marker.markerType, marker.start, marker.end, marker.extraData, marker.id, tagId]);
+    }
+
+    for (const marker of plan.inserts) {
+        const values = [plan.parentId, tagId, marker.index, marker.markerType, marker.start, marker.end,
+            marker.thumbUrl, marker.createdAt, marker.extraData];
+
+        // Keep the marker's id if we can, since backup actions reference it. If something else in live is
+        // using it (taggings ids are shared with all other tags), let SQLite pick a new one and remap it.
+        if (liveDb.get('SELECT 1 AS found FROM taggings WHERE id=?;', [marker.id])) {
+            liveDb.run(InsertMarkerWithoutId, values);
+            markerIdMap[marker.id] = liveDb.get('SELECT last_insert_rowid() AS id;').id;
+        } else {
+            liveDb.run(InsertMarkerWithId, [marker.id, ...values]);
+        }
+    }
+
+    reindexMarkers(liveDb, tagId, plan.parentId);
+    rewriteExtraData(liveDb, tagId, plan.parentId);
+}
+
+/**
+ * Open the live database and run the given operation, translating busy errors into something actionable.
+ * @template T
+ * @param {boolean} readonly
+ * @param {(liveDb: SqliteDatabase) => T} operation
+ * @returns {T} */
+function withLiveDatabase(readonly, operation) {
+    const livePath = DetachedSession.liveDatabasePath();
+    if (!livePath) {
+        throw new ServerError('Detached mode state is invalid, cannot access the live database.', 500);
+    }
+
+    const liveDb = SqliteDatabase.OpenDatabase(livePath, false /*allowCreate*/, { readonly });
     try {
-        const tagId = PlexQueries.markerTagId();
-        return operation(forkDb, tagId);
+        return operation(liveDb);
     } catch (err) {
         if (isBusyError(err)) {
-            throw new ServerError(busyMessage, 503);
+            throw new ServerError(
+                `Could not ${readonly ? 'read' : 'write to'} the Plex database. Ensure PMS is fully shut down and try again.`, 503);
         }
 
         throw err;
     } finally {
-        forkDb.close();
+        liveDb.close();
     }
 }
 
 /**
- * Renumber marker `index` values for the given parent so they're contiguous and ordered by
- * start time - mirrors what PlexQueries.reindex does, but on the fork DB connection.
+ * Build the list of conflicting items for display.
+ * @param {ParentCommitPlan[]} plans
  * @param {SqliteDatabase} forkDb
- * @param {number} tagId
- * @param {number} parentId */
-function reindexForkMarkersInParent(forkDb, tagId, parentId) {
-    const rows = forkDb.all(SelectForkMarkerIdsByParent, [parentId, tagId]);
-    for (let i = 0; i < rows.length; ++i) {
-        forkDb.run('UPDATE taggings SET `index`=? WHERE id=?;', [i, rows[i].id]);
+ * @returns {DetachedCommitConflict[]} */
+function conflictsFromPlans(plans, forkDb) {
+    const contextCache = new Map();
+    return plans.filter(plan => plan.conflict && !plan.alreadyApplied).map(plan => {
+        const media = mediaFields(plan.parentId, contextForParent(contextCache, forkDb, plan.parentId));
+        return {
+            parentId : plan.parentId,
+            mediaTitle : media.mediaTitle,
+            episodeTitle : media.episodeTitle,
+            seasonIndex : media.seasonIndex,
+            episodeIndex : media.episodeIndex,
+            sectionName : media.sectionName,
+        };
+    });
+}
+
+/**
+ * @param {string} resolution */
+function validateResolution(resolution) {
+    if (resolution === undefined || resolution === null || resolution === '') {
+        return DetachedConflictResolution.Merge;
     }
+
+    if (!Object.values(DetachedConflictResolution).includes(resolution)) {
+        throw new ServerError(`Invalid conflict resolution '${resolution}'.`, 400);
+    }
+
+    return resolution;
 }
 
 /**
- * Revert the fork DB so the marker matches its session-start state, using only the backup
- * action history. The live Plex DB is intentionally NOT consulted (see withForkDatabase).
- *
- * Trade-off forced by reading from backup actions alone:
- *  - For an `edit` undo without a baseline action, only `old_start`/`old_end` are recorded -
- *    not `old_marker_type` / `old_final`. We revert timings; any marker_type/final change made
- *    in the same session can't be reconstructed and stays at the edited value. The user can
- *    discard the session to get a full reset.
- *
- * @param {number} markerId
- * @param {{operation: string, sectionId: number, baselineAction: any, latestAction: any}} target */
-function revertForkMarkerFromActions(markerId, target) {
-    withForkDatabase(
-        'Detached mode state is invalid, cannot undo change.',
-        'Could not write to the detached database. Ensure no other process holds it open.',
-        (forkDb, tagId) => {
-            const op = target.operation;
-            const latest = target.latestAction;
+ * @param {boolean} includeLiveImpact Whether to compare against the live database to estimate the commit's impact.
+ * @param {string} [resolution] */
+function detachedCommitPreview(includeLiveImpact, resolution) {
+    assertRunningState('preview detached commit');
+    assertDetachedActive('preview detached commit');
+    resolution = validateResolution(resolution);
 
-            switch (op) {
-                case 'add':
-                    forkDb.run(DeleteForkMarkerById, [markerId, tagId]);
-                    reindexForkMarkersInParent(forkDb, tagId, latest.parent_id);
-                    break;
-                case 'delete':
-                    if (!latest || latest.op !== MarkerOp.Delete) {
-                        throw new ServerError(`Cannot undo: no delete action found for marker ${markerId}.`, 500);
-                    }
+    const forkDb = forkDatabase();
+    const tagId = PlexQueries.markerTagId();
+    const changes = computeMarkerChanges(forkDb, tagId);
+    const byParent = groupChangesByParent(changes);
 
-                    // Re-insert with the original id, reconstructed from the delete action's snapshot
-                    // of the marker's state at deletion (== its session-start state).
-                    forkDb.run(InsertLiveMarkerWithId, [
-                        markerId,
-                        latest.parent_id,
-                        tagId,
-                        0, /* index - fixed by reindex below */
-                        latest.marker_type,
-                        latest.start,
-                        latest.end,
-                        '', /* thumb_url: always blank for markers */
-                        latest.created_at,
-                        latest.extra_data || '',
-                    ]);
-                    reindexForkMarkersInParent(forkDb, tagId, latest.parent_id);
-                    break;
-                case 'edit': {
-                    if (!latest || latest.op !== MarkerOp.Edit) {
-                        throw new ServerError(`Cannot undo: no edit action found for marker ${markerId}.`, 500);
-                    }
+    const contextCache = new Map();
+    const rows = changes.map(change => pendingRowFromChange(change, contextForParent(contextCache, forkDb, change.parentId)));
 
-                    const baseline = target.baselineAction;
-                    if (baseline && baseline.op !== MarkerOp.Delete) {
-                        // We have a pre-session snapshot for this marker; fully revert to it.
-                        forkDb.run(UpdateForkMarkerFromBaseline, [
-                            baseline.marker_type,
-                            baseline.start,
-                            baseline.end,
-                            baseline.extra_data || '',
-                            markerId,
-                            tagId,
-                        ]);
-                    } else {
-                        if (latest.old_start === null || latest.old_end === null) {
-                            throw new ServerError(
-                                `Cannot undo edit: marker ${markerId} has no recorded pre-edit timings.`, 500);
-                        }
+    const commit = {
+        parentCount : 0,
+        deletedMarkers : 0,
+        insertedMarkers : 0,
+        updatedMarkers : 0,
+        potentialRemappedMarkerIds : 0,
+        conflicts : [],
+    };
 
-                        // No baseline - revert timings only; see header for the marker_type/caveat.
-                        forkDb.run(UpdateForkMarkerTimings, [
-                            latest.old_start,
-                            latest.old_end,
-                            markerId,
-                            tagId,
-                        ]);
-                    }
+    if (includeLiveImpact && byParent.size > 0) {
+        withLiveDatabase(true /*readonly*/, liveDb => {
+            const plans = [...byParent].map(([parentId, parentChanges]) =>
+                planParentCommit(liveDb, forkDb, tagId, parentId, parentChanges, resolution));
 
-                    reindexForkMarkersInParent(forkDb, tagId, latest.parent_id);
-                    break;
+            for (const plan of plans) {
+                if (plan.alreadyApplied) {
+                    continue;
                 }
-                default:
-                    throw new ServerError(`Unsupported pending operation '${op}' for marker ${markerId}.`, 500);
+
+                ++commit.parentCount;
+                commit.deletedMarkers += plan.deletes.length;
+                commit.updatedMarkers += plan.updates.length;
+                commit.insertedMarkers += plan.inserts.length;
+                const deleted = new Set(plan.deletes);
+                for (const marker of plan.inserts) {
+                    if (!deleted.has(marker.id) && liveDb.get('SELECT 1 AS found FROM taggings WHERE id=?;', [marker.id])) {
+                        ++commit.potentialRemappedMarkerIds;
+                    }
+                }
             }
-        }
-    );
+
+            commit.conflicts = conflictsFromPlans(plans, forkDb);
+        });
+    }
+
+    return {
+        checkpointActionId : DetachedSession.actionCheckpoint(),
+        touchedParentIds : [...byParent.keys()].sort((a, b) => a - b),
+        pendingChanges : groupPendingChangeRows(rows),
+        commit : commit,
+        detached : DetachedSession.status(),
+    };
 }
 
 /**
+ * Revert a single marker in the fork to its state at the start of the session.
  * @param {number} markerId */
 function detachedUndoChange(markerId) {
     assertRunningState('undo detached change');
@@ -549,283 +727,98 @@ function detachedUndoChange(markerId) {
         throw new ServerError(`Invalid marker id '${markerId}'.`, 400);
     }
 
-    const checkpoint = DetachedSession.actionCheckpoint();
-    const pending = pendingChangesForCheckpoint(checkpoint, false /*includeSections*/);
-    const target = pending.byMarkerId[markerId];
-    if (!target) {
+    const forkDb = forkDatabase();
+    const tagId = PlexQueries.markerTagId();
+    ensureBaseline(forkDb, tagId);
+
+    const baselineRow = forkDb.get(`SELECT ${markerColumns('b')} FROM ${DetachedBaselineTable} b WHERE b.id=?;`, [markerId]);
+    const forkRow = forkDb.get(`SELECT ${markerColumns('f')} FROM taggings f WHERE f.id=? AND f.tag_id=?;`, [markerId, tagId]);
+    const baseline = baselineRow ? toMarkerRow(baselineRow) : null;
+    const fork = forkRow ? toMarkerRow(forkRow) : null;
+    if ((!baseline && !fork) || (baseline && fork && sameContent(baseline, fork))) {
         throw new ServerError(`Marker ${markerId} is not a pending detached-mode change.`, 404);
     }
 
-    if (target.operation !== 'add' && target.operation !== 'delete' && target.operation !== 'edit') {
-        throw new ServerError(`Unsupported pending operation '${target.operation}' for marker ${markerId}.`, 500);
+    let operation = 'edit';
+    if (!baseline) {
+        operation = 'add';
+    } else if (!fork) {
+        operation = 'delete';
     }
 
-    revertForkMarkerFromActions(markerId, target);
-    // Wipe every in-session action for this marker so the pending list reflects the new state
-    // (the original 'add'/'edit'/'delete' row simply disappears, plus any sibling edits stacked
-    // on the same marker - e.g. add-then-edit collapses to nothing on undo).
-    BackupManager.clearSessionActionsForMarker(markerId, target.sectionId, checkpoint);
-
-    return {
-        markerId : markerId,
-        operation : target.operation,
-    };
+    const parentIds = [...new Set([baseline?.parentId, fork?.parentId].filter(id => id !== undefined))];
+    revertForkMarker(forkDb, tagId, baseline, fork, parentIds);
+    syncStateAfterUndo(forkDb, markerId, operation, baseline, fork, parentIds);
+    return { markerId, operation, parentIds };
 }
 
 /**
- * Compare marker rows for a parent between two databases.
- * Returns true when both databases have an identical set of marker rows (same ids and content).
- * @param {SqliteDatabase} liveDb
+ * Replace the fork's version of a marker with its baseline version (or remove it if it didn't exist).
  * @param {SqliteDatabase} forkDb
- * @param {number} parentId
  * @param {number} tagId
- * @returns {boolean} */
-function markersAreIdentical(liveDb, forkDb, parentId, tagId) {
-    const liveRows = liveDb.all(SelectMarkersForParent, [parentId, tagId]);
-    const forkRows = forkDb.all(SelectMarkersForParent, [parentId, tagId]);
-    if (liveRows.length !== forkRows.length) {
-        return false;
-    }
-
-    for (let i = 0; i < liveRows.length; ++i) {
-        const left = liveRows[i];
-        const right = forkRows[i];
-        if (left.id !== right.id
-            || left.marker_index !== right.marker_index
-            || left.text !== right.text
-            || left.time_offset !== right.time_offset
-            || left.end_time_offset !== right.end_time_offset
-            || (left.thumb_url || '') !== (right.thumb_url || '')
-            || left.created_at !== right.created_at
-            || (left.extra_data || '') !== (right.extra_data || '')) {
-            return false;
-        }
-    }
-
-    return true;
-}
-
-/**
- * @template T
- * @param {string} unavailableMessage
- * @param {string} busyMessage
- * @param {(liveDb: SqliteDatabase, forkDb: SqliteDatabase, tagId: number) => T} operation
- * @returns {T} */
-function withDetachedDatabases(unavailableMessage, busyMessage, operation) {
-    const livePath = DetachedSession.liveDatabasePath();
-    const forkPath = DetachedSession.forkDatabasePath();
-    if (!livePath || !forkPath) {
-        throw new ServerError(unavailableMessage, 500);
-    }
-
-    const forkDb = SqliteDatabase.OpenDatabase(forkPath, false /*allowCreate*/);
-    const liveDb = SqliteDatabase.OpenDatabase(livePath, false /*allowCreate*/);
-
+ * @param {MarkerRow|null} baseline
+ * @param {MarkerRow|null} fork
+ * @param {number[]} parentIds */
+function revertForkMarker(forkDb, tagId, baseline, fork, parentIds) {
+    forkDb.exec('BEGIN IMMEDIATE TRANSACTION;');
     try {
-        const tagId = PlexQueries.markerTagId();
-        return operation(liveDb, forkDb, tagId);
+        if (fork) {
+            forkDb.run('DELETE FROM taggings WHERE id=? AND tag_id=?;', [fork.id, tagId]);
+        }
+
+        if (baseline) {
+            forkDb.run(InsertMarkerWithId, [
+                baseline.id, baseline.parentId, tagId, baseline.index, baseline.markerType, baseline.start, baseline.end,
+                baseline.thumbUrl, baseline.createdAt, baseline.extraData]);
+        }
+
+        for (const parentId of parentIds) {
+            reindexMarkers(forkDb, tagId, parentId);
+            rewriteExtraData(forkDb, tagId, parentId);
+        }
+
+        forkDb.exec('COMMIT TRANSACTION;');
     } catch (err) {
+        forkDb.rollbackIfActive();
         if (isBusyError(err)) {
-            throw new ServerError(busyMessage, 503);
+            throw new ServerError('Could not write to the detached database. Please try again.', 503);
         }
 
         throw err;
-    } finally {
-        forkDb.close();
-        liveDb.close();
     }
 }
 
 /**
- * @param {number[]} parentIds
- * @param {SqliteDatabase} liveDb
+ * Update backup history and in-memory caches after a marker was reverted.
  * @param {SqliteDatabase} forkDb
- * @param {number} tagId
- * @param {(parentId: number) => void} onChangedParent
- * @returns {number} */
-function forEachChangedParent(parentIds, liveDb, forkDb, tagId, onChangedParent) {
-    let changedParentCount = 0;
-    for (const parentId of parentIds) {
-        if (markersAreIdentical(liveDb, forkDb, parentId, tagId)) {
-            continue;
-        }
+ * @param {number} markerId
+ * @param {string} operation
+ * @param {MarkerRow|null} baseline
+ * @param {MarkerRow|null} fork
+ * @param {number[]} parentIds */
+function syncStateAfterUndo(forkDb, markerId, operation, baseline, fork, parentIds) {
+    const sectionId = forkDb.get('SELECT library_section_id AS section_id FROM metadata_items WHERE id=?;', [parentIds[0]])?.section_id;
 
-        ++changedParentCount;
-        onChangedParent(parentId);
+    // Remove this session's history for the marker so it isn't reported as purged (for adds) and so
+    // edit/creation dates reflect the restored state.
+    BackupManager.clearSessionActionsForMarker(markerId, sectionId, DetachedSession.actionCheckpoint());
+    const purgesChanged = operation === 'add' && BackupManager.clearRestoredIdsPointingTo(markerId);
+    BackupManager.refreshMarkerEditData(markerId);
+
+    // Keep in-memory marker statistics in sync with the fork.
+    if (fork) {
+        MarkerCache?.removeMarkerFromCache(markerId);
     }
 
-    return changedParentCount;
-}
+    if (baseline) {
+        MarkerCache?.addMarkerToCache(PlexQueries.getSingleMarker(markerId));
+    }
 
-/**
- * Replace marker rows in the live database for the given parent ids using marker data from the fork database.
- * @param {number[]} parentIds
- * @returns {{
- *   parentCount: number,
- *   deletedMarkers: number,
- *   insertedMarkers: number,
- *   remappedMarkerIds: number,
- *   markerIdMap: {[oldId: number]: number}
- * }}
- */
-function commitForkToLive(parentIds) {
-    return withDetachedDatabases(
-        'Detached mode state is invalid, cannot commit.',
-        'Could not write to the Plex database. Ensure PMS is fully shut down and try again.',
-        (liveDb, forkDb, tagId) => {
-            /** @type {{[oldId: number]: number}} */
-            const markerIdMap = {};
-            let parentCount = 0;
-            let deletedMarkers = 0;
-            let insertedMarkers = 0;
-            let remappedMarkerIds = 0;
-
-            liveDb.exec('BEGIN TRANSACTION;');
-            try {
-                parentCount = forEachChangedParent(parentIds, liveDb, forkDb, tagId, parentId => {
-                    const forkMarkers = forkDb.all(SelectForkMarkersForParent, [parentId, tagId]);
-                    const beforeDelete = liveDb.all(SelectMarkersForParent, [parentId, tagId]);
-                    deletedMarkers += beforeDelete.length;
-
-                    liveDb.run(DeleteLiveMarkersForParent, [parentId, tagId]);
-
-                    for (const marker of forkMarkers) {
-                        const withIdParams = [
-                            marker.id,
-                            parentId,
-                            tagId,
-                            marker.marker_index,
-                            marker.text,
-                            marker.time_offset,
-                            marker.end_time_offset,
-                            marker.thumb_url || '',
-                            marker.created_at,
-                            marker.extra_data,
-                        ];
-
-                        try {
-                            liveDb.run(InsertLiveMarkerWithId, withIdParams);
-                        } catch (err) {
-                            if (!isUniqueMarkerIdError(err)) {
-                                throw err;
-                            }
-
-                            liveDb.run(InsertLiveMarkerWithoutId, withIdParams.slice(1));
-                            const inserted = liveDb.get('SELECT last_insert_rowid() AS id;');
-                            if (!inserted?.id) {
-                                throw new ServerError('Could not determine newly inserted marker id.', 500);
-                            }
-
-                            markerIdMap[marker.id] = inserted.id;
-                            ++remappedMarkerIds;
-                        }
-
-                        ++insertedMarkers;
-                    }
-                });
-
-                liveDb.exec('COMMIT TRANSACTION;');
-            } catch (err) {
-                liveDb.exec('ROLLBACK TRANSACTION;');
-                throw err;
-            }
-
-            return {
-                parentCount,
-                deletedMarkers,
-                insertedMarkers,
-                remappedMarkerIds,
-                markerIdMap,
-            };
-        });
-}
-
-/**
- * Preview marker rows that would be changed by committing detached mode.
- * @param {number[]} parentIds
- * @returns {{
- *   parentCount: number,
- *   deletedMarkers: number,
- *   insertedMarkers: number,
- *   potentialRemappedMarkerIds: number
- * }}
- */
-function previewCommitToLive(parentIds) {
-    return withDetachedDatabases(
-        'Detached mode state is invalid, cannot run commit preview.',
-        'Could not read the Plex database. Ensure PMS is fully shut down and try again.',
-        (liveDb, forkDb, tagId) => {
-            let parentCount = 0;
-            let deletedMarkers = 0;
-            let insertedMarkers = 0;
-            let potentialRemappedMarkerIds = 0;
-            const touchedParents = new Set(parentIds);
-
-            parentCount = forEachChangedParent(parentIds, liveDb, forkDb, tagId, parentId => {
-                const liveRows = liveDb.all(SelectMarkersForParent, [parentId, tagId]);
-                const forkRows = forkDb.all(SelectMarkersForParent, [parentId, tagId]);
-                const liveIds = new Set(liveRows.map(row => row.id));
-                const forkIds = new Set(forkRows.map(row => row.id));
-
-                for (const liveId of liveIds) {
-                    if (!forkIds.has(liveId)) {
-                        ++deletedMarkers;
-                    }
-                }
-
-                for (const forkId of forkIds) {
-                    if (liveIds.has(forkId)) {
-                        continue;
-                    }
-
-                    ++insertedMarkers;
-                    const owner = liveDb.get(SelectLiveMarkerOwnerById, [forkId]);
-                    if (!owner) {
-                        continue;
-                    }
-
-                    const replacedByCommitDelete = touchedParents.has(owner.metadata_item_id)
-                        && owner.tag_id === tagId;
-                    if (!replacedByCommitDelete) {
-                        ++potentialRemappedMarkerIds;
-                    }
-                }
-            });
-
-            return {
-                parentCount,
-                deletedMarkers,
-                insertedMarkers,
-                potentialRemappedMarkerIds,
-            };
-        });
-}
-
-/**
- * @param {boolean} [includeLiveImpact] */
-function detachedCommitPreview(includeLiveImpact) {
-    assertRunningState('preview detached commit');
-    assertDetachedActive('preview detached commit');
-
-    const checkpoint = DetachedSession.actionCheckpoint();
-    const touchedParentIds = BackupManager.touchedParentIdsSince(checkpoint);
-    const pendingChanges = pendingChangesForCheckpoint(checkpoint);
-    const commit = includeLiveImpact && touchedParentIds.length > 0 ?
-        previewCommitToLive(touchedParentIds) :
-        {
-            parentCount : 0,
-            deletedMarkers : 0,
-            insertedMarkers : 0,
-            potentialRemappedMarkerIds : 0,
-        };
-
-    return {
-        checkpointActionId : checkpoint,
-        touchedParentIds : touchedParentIds,
-        pendingChanges : pendingChanges.sections,
-        commit : commit,
-        detached : DetachedSession.status(),
-    };
+    LegacyMarkerBreakdown.Clear();
+    if (purgesChanged && MarkerCache) {
+        // We undid the restoration of a purged marker, so it should show up as purged again.
+        BackupManager.rebuildPurges();
+    }
 }
 
 /**
@@ -836,8 +829,14 @@ async function detachedStart(response) {
         throw new ServerError('Detached mode is already active.', 409);
     }
 
-    const checkpoint = BackupManager.latestActionId();
-    const status = DetachedSession.start(Config.liveDatabasePath(), checkpoint);
+    const status = await DetachedSession.start({
+        liveDatabase : PlexQueries.database(),
+        liveDatabasePath : Config.liveDatabasePath(),
+        markerTagId : PlexQueries.markerTagId(),
+        snapshotActions : path => BackupManager.snapshotTo(path),
+        latestActionId : () => BackupManager.latestActionId(),
+    });
+
     MarkerEditorConfig.SetRuntimeDatabasePath(DetachedSession.runtimeDatabasePath());
     await waitForServerEvent(ServerEvents.SoftRestart, response, {
         message : 'Detached mode started.',
@@ -851,11 +850,15 @@ async function detachedDiscard(response) {
     assertRunningState('discard detached mode');
     assertDetachedActive('discard detached mode');
 
-    // Read the checkpoint before finish() - finish resets it to 0. We need it to scope
-    // the backup-action cleanup to rows added during this detached session, so the
-    // discarded fork-only marker ids don't resurface as purged markers later.
-    const checkpoint = DetachedSession.actionCheckpoint();
-    BackupManager.clearActionsSince(checkpoint);
+    // Roll the backup database back to the start of the session. Just deleting new actions isn't enough,
+    // since some operations modify existing rows in place (e.g. restoring purged markers).
+    const snapshot = DetachedSession.actionsSnapshotPath();
+    if (snapshot) {
+        BackupManager.restoreFromSnapshot(snapshot);
+    } else {
+        Log.warn('No backup snapshot for this detached session (started by an older version), only removing new actions.');
+        BackupManager.clearActionsSince(DetachedSession.actionCheckpoint());
+    }
 
     const status = DetachedSession.finish();
     MarkerEditorConfig.SetRuntimeDatabasePath(null);
@@ -866,28 +869,49 @@ async function detachedDiscard(response) {
 }
 
 /**
- * @param {ExpressResponse} response */
-async function detachedCommit(response) {
+ * @param {ExpressResponse} response
+ * @param {string} [resolution] */
+async function detachedCommit(response, resolution) {
     assertRunningState('commit detached mode');
     assertDetachedActive('commit detached mode');
+    resolution = validateResolution(resolution);
 
+    const forkDb = forkDatabase();
+    const tagId = PlexQueries.markerTagId();
     const checkpoint = DetachedSession.actionCheckpoint();
-    const touchedParentIds = BackupManager.touchedParentIdsSince(checkpoint);
-    Log.info(`Committing detached mode changes for ${touchedParentIds.length} item(s).`);
+    const byParent = groupChangesByParent(computeMarkerChanges(forkDb, tagId));
+    Log.info(`Committing detached mode changes for ${byParent.size} item(s) (conflict resolution: ${resolution}).`);
 
-    let commitResult = {
-        parentCount : 0,
-        deletedMarkers : 0,
-        insertedMarkers : 0,
-        remappedMarkerIds : 0,
-        markerIdMap : {},
-    };
+    const result = { parentCount : 0, deletedMarkers : 0, insertedMarkers : 0, updatedMarkers : 0, conflicts : 0, remappedMarkerIds : 0 };
+    if (byParent.size > 0) {
+        /** @type {{[oldId: number]: number}} */
+        const markerIdMap = {};
+        withLiveDatabase(false /*readonly*/, liveDb => {
+            // Grab the write lock up front, so we fail fast if PMS is using the database.
+            liveDb.exec('BEGIN IMMEDIATE TRANSACTION;');
+            try {
+                for (const [parentId, parentChanges] of byParent) {
+                    const plan = planParentCommit(liveDb, forkDb, tagId, parentId, parentChanges, resolution);
+                    if (plan.alreadyApplied) {
+                        continue;
+                    }
 
-    if (touchedParentIds.length > 0) {
-        commitResult = commitForkToLive(touchedParentIds);
-        if (Object.keys(commitResult.markerIdMap).length > 0) {
-            BackupManager.remapMarkerIdsSince(checkpoint, commitResult.markerIdMap);
-        }
+                    applyParentCommit(liveDb, tagId, plan, markerIdMap);
+                    ++result.parentCount;
+                    result.conflicts += plan.conflict ? 1 : 0;
+                    result.deletedMarkers += plan.deletes.length;
+                    result.updatedMarkers += plan.updates.length;
+                    result.insertedMarkers += plan.inserts.length;
+                }
+
+                liveDb.exec('COMMIT TRANSACTION;');
+            } catch (err) {
+                liveDb.rollbackIfActive();
+                throw err;
+            }
+        });
+
+        result.remappedMarkerIds = BackupManager.remapMarkerIdsSince(checkpoint, markerIdMap);
     }
 
     const status = DetachedSession.finish();
@@ -895,12 +919,7 @@ async function detachedCommit(response) {
     await waitForServerEvent(ServerEvents.SoftRestart, response, {
         message : 'Detached mode committed.',
         detached : status,
-        commit : {
-            parentCount : commitResult.parentCount,
-            deletedMarkers : commitResult.deletedMarkers,
-            insertedMarkers : commitResult.insertedMarkers,
-            remappedMarkerIds : commitResult.remappedMarkerIds,
-        },
+        commit : result,
     });
 }
 
@@ -909,6 +928,8 @@ export function registerDetachedCommands() {
     registerCommand(PostCommands.DetachedStart, q => detachedStart(q.response()), true /*ownsResponse*/);
     registerCommand(PostCommands.DetachedUndoChange, q => detachedUndoChange(q.i('markerId')));
     registerCommand(PostCommands.DetachedDiscard, q => detachedDiscard(q.response()), true /*ownsResponse*/);
-    registerCommand(PostCommands.DetachedCommit, q => detachedCommit(q.response()), true /*ownsResponse*/);
-    registerCommand(PostCommands.DetachedCommitPreview, q => detachedCommitPreview(q.i('includeLive') === 1));
+    registerCommand(PostCommands.DetachedCommit,
+        q => detachedCommit(q.response(), q.os('resolution')), true /*ownsResponse*/);
+    registerCommand(PostCommands.DetachedCommitPreview,
+        q => detachedCommitPreview(q.i('includeLive') === 1, q.os('resolution')));
 }

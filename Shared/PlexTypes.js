@@ -48,19 +48,33 @@ import { MarkerType } from './MarkerType.js';
  * }} DetachedStatus
  *
  * @typedef {{
+ *      parentId: number,
+ *      mediaTitle: string,
+ *      episodeTitle: string|null,
+ *      seasonIndex: number|null,
+ *      episodeIndex: number|null,
+ *      sectionName: string,
+ * }} DetachedCommitConflict An item whose live markers were changed (e.g. by Plex) since the session started.
+ *
+ * @typedef {{
  *      parentCount: number,
  *      deletedMarkers: number,
  *      insertedMarkers: number,
- *      potentialRemappedMarkerIds: number
+ *      updatedMarkers: number,
+ *      potentialRemappedMarkerIds: number,
+ *      conflicts: DetachedCommitConflict[]
  * }} DetachedCommitImpact
  *
  * @typedef {{
- *      actionId: number,
  *      markerId: number,
- *      operation: string,
+ *      operation: 'add'|'edit'|'delete',
  *      markerType: string,
  *      start: number,
  *      end: number,
+ *      final: boolean,
+ *      oldMarkerType: string|null,
+ *      oldStart: number|null,
+ *      oldEnd: number|null,
  *      createdAt: number,
  *      sectionId: number,
  *      sectionName: string,
@@ -696,6 +710,16 @@ const SectionType = {
 };
 
 /**
+ * How to commit detached mode changes for an item whose live markers changed during the session.
+ * @enum */
+const DetachedConflictResolution = {
+    /** Apply each staged marker change on top of the current live markers, keeping any other changes made in live. */
+    Merge : 'merge',
+    /** Replace the item's live markers with the detached copy, discarding any changes made in live. */
+    Overwrite : 'overwrite',
+};
+
+/**
  * Ways to resolve restoring purged markers.
  * @enum */
 const MarkerConflictResolution = {
@@ -709,6 +733,7 @@ const MarkerConflictResolution = {
 
 export {
     BulkMarkerResolveType,
+    DetachedConflictResolution,
     PlexData,
     TopLevelData,
     ShowData,

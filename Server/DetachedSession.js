@@ -1,21 +1,35 @@
-import { copyFileSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'fs';
-import { join } from 'path';
+import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, statfsSync, statSync, writeFileSync } from 'fs';
+import { join, resolve, sep } from 'path';
 
 import { ContextualLog } from '../Shared/ConsoleLog.js';
 
 import { isTestRun } from './CLIHandler.js';
 import { ProjectRoot } from './Config/MarkerEditorConfig.js';
 import ServerError from './ServerError.js';
-
-/**@typedef {!import('./MarkerBackupManager').MarkerAction} MarkerAction */
+import SqliteDatabase from './SqliteDatabase.js';
 
 const Log = ContextualLog.Create('DetachedSession');
 
 /**
+ * Name of the table inside the fork database that holds a copy of all markers as they were when
+ * the session started. Pending changes, undo, and conflict detection are all based on comparing
+ * against this snapshot. The fork is never seen by Plex, so adding a table to it is safe.
+ * @readonly */
+export const DetachedBaselineTable = 'marker_editor_detached_baseline';
+
+/**
+ * Current version of the session state. Version 2 sessions have a marker baseline table in the fork
+ * and a backup database snapshot. Version 1 sessions (or a missing version) were created before either existed.
+ * @readonly */
+const CurrentSessionVersion = 2;
+
+/**
  * @typedef {{
+ *  version: number,
  *  mode: 'live'|'detached',
  *  liveDatabasePath: string|null,
  *  forkDatabasePath: string|null,
+ *  actionsSnapshotPath: string|null,
  *  actionCheckpoint: number,
  *  startedAt: number,
  *  staleForks: string[],
@@ -25,13 +39,12 @@ const Log = ContextualLog.Create('DetachedSession');
  * }} DetachedSessionState
  *
  * @typedef {{
- *  markerId: number,
- *  sectionId: number,
- *  sectionUuid: string,
- *  baselineAction: MarkerAction|null,
- *  latestAction: MarkerAction|null,
- *  actions: MarkerAction[],
- * }} PendingActionSnapshot
+ *  liveDatabase: SqliteDatabase,
+ *  liveDatabasePath: string,
+ *  markerTagId: number,
+ *  snapshotActions: (destinationPath: string) => void,
+ *  latestActionId: () => number,
+ * }} DetachedStartParameters
  */
 
 /** @type {DetachedSessionManager} */
@@ -42,9 +55,11 @@ let Instance;
 class DetachedSessionManager {
     static #defaultState() {
         return {
+            version : CurrentSessionVersion,
             mode : 'live',
             liveDatabasePath : null,
             forkDatabasePath : null,
+            actionsSnapshotPath : null,
             actionCheckpoint : 0,
             startedAt : 0,
             staleForks : [],
@@ -65,6 +80,9 @@ class DetachedSessionManager {
 
     /** Path to the persisted session state file. */
     #sessionFile;
+
+    /** Whether a session is currently being started, to reject concurrent start requests. */
+    #starting = false;
 
     /**
      * Create (or recreate) the singleton, reading persisted state from disk. Safe to call on
@@ -115,10 +133,20 @@ class DetachedSessionManager {
     }
 
     active() { return this.#state.mode === 'detached'; }
+    starting() { return this.#starting; }
     runtimeDatabasePath() { return this.active() ? this.#state.forkDatabasePath : null; }
     actionCheckpoint() { return this.active() ? this.#state.actionCheckpoint : 0; }
     liveDatabasePath() { return this.active() ? this.#state.liveDatabasePath : null; }
     forkDatabasePath() { return this.active() ? this.#state.forkDatabasePath : null; }
+
+    /**
+     * Path to the snapshot of the backup database taken when the session started, if it exists.
+     * Sessions started by older versions don't have one.
+     * @returns {string|null} */
+    actionsSnapshotPath() {
+        const path = this.active() ? this.#state.actionsSnapshotPath : null;
+        return path && existsSync(path) ? path : null;
+    }
 
     /**
      * Recovery window covering actions taken during a previous detached session that was abandoned,
@@ -150,27 +178,52 @@ class DetachedSessionManager {
 
     /**
      * Start detached mode and persist the resulting state.
-     * @param {string} liveDatabasePath
-     * @param {number} actionCheckpoint */
-    start(liveDatabasePath, actionCheckpoint) {
-        if (this.active()) {
+     *
+     * The order here matters:
+     * 1. Fork the live database with the backup API. Edits made through the same connection while the
+     *    backup is running are reflected in the fork, so the fork is always consistent with live.
+     * 2. Snapshot all markers in the fork. This is the baseline everything else is compared against.
+     * 3. Snapshot the backup database and record the action checkpoint (both synchronous, so nothing can
+     *    sneak in between them). Any action before the checkpoint is reflected in the fork's baseline.
+     * @param {DetachedStartParameters} params */
+    async start(params) {
+        if (this.active() || this.#starting) {
             throw new ServerError('Detached mode is already active.', 409);
         }
 
-        const checkpoint = Number.isInteger(actionCheckpoint) && actionCheckpoint >= 0 ? actionCheckpoint : 0;
-        const forkDatabasePath = this.#createForkDatabase(liveDatabasePath);
-        this.#state = {
-            ...DetachedSessionManager.#defaultState(),
-            mode : 'detached',
-            liveDatabasePath : liveDatabasePath,
-            forkDatabasePath : forkDatabasePath,
-            actionCheckpoint : checkpoint,
-            startedAt : Math.floor(Date.now() / 1000),
-            staleForks : this.#state.staleForks,
-        };
+        this.#starting = true;
+        const forkDatabasePath = join(this.#detachedRoot, this.#newForkFilename());
+        const actionsSnapshotPath = DetachedSessionManager.#actionsSnapshotPathFor(forkDatabasePath);
+        try {
+            await this.#createForkDatabase(params.liveDatabase, params.liveDatabasePath, forkDatabasePath);
+            this.#createBaseline(forkDatabasePath, params.markerTagId);
+            params.snapshotActions(actionsSnapshotPath);
+            const checkpoint = params.latestActionId();
 
-        this.#writeToDisk();
-        return this.status();
+            this.#state = {
+                ...DetachedSessionManager.#defaultState(),
+                mode : 'detached',
+                liveDatabasePath : params.liveDatabasePath,
+                forkDatabasePath : forkDatabasePath,
+                actionsSnapshotPath : actionsSnapshotPath,
+                actionCheckpoint : Number.isInteger(checkpoint) && checkpoint >= 0 ? checkpoint : 0,
+                startedAt : Math.floor(Date.now() / 1000),
+                staleForks : this.#state.staleForks,
+            };
+
+            this.#writeToDisk();
+            return this.status();
+        } catch (err) {
+            // Don't leave a partial fork behind. If we can't remove it now, it'll be retried on the next boot.
+            if (!this.#tryRemoveForkFiles(forkDatabasePath)) {
+                this.#state.staleForks.push(forkDatabasePath);
+                this.#writeToDisk();
+            }
+
+            throw err;
+        } finally {
+            this.#starting = false;
+        }
     }
 
     /**
@@ -219,9 +272,38 @@ class DetachedSessionManager {
 
     /**
      * @param {string} forkPath
+     * @returns {string} */
+    static #actionsSnapshotPathFor(forkPath) {
+        return `${forkPath}.actions.db`;
+    }
+
+    /**
+     * Returns whether the given path is inside our detached directory. The session file is
+     * just JSON on disk, so don't blindly trust paths from it before deleting anything.
+     * @param {string} path */
+    #isInDetachedRoot(path) {
+        if (typeof path !== 'string' || !path) {
+            return false;
+        }
+
+        const root = resolve(this.#detachedRoot) + sep;
+        const target = resolve(path);
+        return process.platform === 'win32' ?
+            target.toLowerCase().startsWith(root.toLowerCase()) :
+            target.startsWith(root);
+    }
+
+    /**
+     * @param {string} forkPath
      * @returns {boolean} True if every companion file was removed (or already absent). */
     #tryRemoveForkFiles(forkPath) {
-        for (const path of [forkPath, `${forkPath}-wal`, `${forkPath}-shm`]) {
+        if (!this.#isInDetachedRoot(forkPath)) {
+            Log.warn(`Not removing "${forkPath}", as it is not in the detached data directory.`);
+            return true; // Nothing we're willing to do, so don't keep retrying.
+        }
+
+        const actionsSnapshot = DetachedSessionManager.#actionsSnapshotPathFor(forkPath);
+        for (const path of [forkPath, `${forkPath}-wal`, `${forkPath}-shm`, actionsSnapshot, `${actionsSnapshot}-journal`]) {
             if (!existsSync(path)) {
                 continue;
             }
@@ -247,26 +329,65 @@ class DetachedSessionManager {
     }
 
     /**
+     * Copy the live database to the fork path.
+     * @param {SqliteDatabase} liveDatabase An open connection to the live database.
      * @param {string} liveDatabasePath
-     * @returns {string} */
-    #createForkDatabase(liveDatabasePath) {
+     * @param {string} forkDatabasePath */
+    async #createForkDatabase(liveDatabase, liveDatabasePath, forkDatabasePath) {
         const liveStats = statSync(liveDatabasePath, { throwIfNoEntry : false });
         if (!liveStats || !liveStats.isFile()) {
             throw new ServerError(`Cannot start detached mode: live Plex database path is invalid (${liveDatabasePath})`, 400);
         }
 
         mkdirSync(this.#detachedRoot, { recursive : true });
-        const forkDatabasePath = join(this.#detachedRoot, this.#newForkFilename());
-        copyFileSync(liveDatabasePath, forkDatabasePath);
+        this.#ensureFreeSpace(liveDatabasePath, liveStats.size);
 
-        for (const suffix of ['-wal', '-shm']) {
-            const source = `${liveDatabasePath}${suffix}`;
-            if (existsSync(source)) {
-                copyFileSync(source, `${forkDatabasePath}${suffix}`);
-            }
+        Log.info(`Creating detached database copy at "${forkDatabasePath}"...`);
+        const start = Date.now();
+        await liveDatabase.backup(forkDatabasePath);
+        Log.info(`Created detached database copy in ${((Date.now() - start) / 1000).toFixed(1)} seconds.`);
+    }
+
+    /**
+     * Make sure there's enough room for the fork (plus some slack for the WAL and backup snapshot).
+     * @param {string} liveDatabasePath
+     * @param {number} liveSize */
+    #ensureFreeSpace(liveDatabasePath, liveSize) {
+        let available;
+        try {
+            const stats = statfsSync(this.#detachedRoot);
+            available = stats.bavail * stats.bsize;
+        } catch (err) {
+            Log.verbose(err.message, 'Unable to determine free disk space, continuing anyway');
+            return;
         }
 
-        return forkDatabasePath;
+        const walSize = statSync(`${liveDatabasePath}-wal`, { throwIfNoEntry : false })?.size ?? 0;
+        const required = Math.ceil((liveSize + walSize) * 1.1);
+        if (available < required) {
+            const toMB = bytes => `${Math.ceil(bytes / (1024 * 1024))} MB`;
+            throw new ServerError(
+                `Not enough free disk space to start detached mode. Need about ${toMB(required)}, found ${toMB(available)}.`, 507);
+        }
+    }
+
+    /**
+     * Store a copy of every marker in the fork, as of the start of the session.
+     * @param {string} forkDatabasePath
+     * @param {number} markerTagId */
+    #createBaseline(forkDatabasePath, markerTagId) {
+        const forkDb = SqliteDatabase.OpenDatabase(forkDatabasePath, false /*allowCreate*/);
+        try {
+            forkDb.exec(`DROP TABLE IF EXISTS ${DetachedBaselineTable};`);
+            forkDb.run(`
+CREATE TABLE ${DetachedBaselineTable} AS
+SELECT id, metadata_item_id, tag_id, \`index\`, text, time_offset, end_time_offset, thumb_url, created_at, extra_data
+FROM taggings WHERE tag_id=?;`, [markerTagId]);
+            forkDb.exec(`CREATE UNIQUE INDEX ${DetachedBaselineTable}_id ON ${DetachedBaselineTable} (id);`);
+            forkDb.exec(`CREATE INDEX ${DetachedBaselineTable}_parent ON ${DetachedBaselineTable} (metadata_item_id);`);
+        } finally {
+            forkDb.close();
+        }
     }
 
     /**
@@ -297,17 +418,20 @@ class DetachedSessionManager {
             return DetachedSessionManager.#defaultState();
         }
 
+        const validPath = path => typeof path === 'string' && path ? path : null;
         const state = {
             ...DetachedSessionManager.#defaultState(),
             ...raw,
+            version : +raw.version || 1,
             mode : raw.mode === 'detached' ? 'detached' : 'live',
-            liveDatabasePath : typeof raw.liveDatabasePath === 'string' && raw.liveDatabasePath ? raw.liveDatabasePath : null,
-            forkDatabasePath : typeof raw.forkDatabasePath === 'string' && raw.forkDatabasePath ? raw.forkDatabasePath : null,
+            liveDatabasePath : validPath(raw.liveDatabasePath),
+            forkDatabasePath : validPath(raw.forkDatabasePath),
+            actionsSnapshotPath : validPath(raw.actionsSnapshotPath),
             actionCheckpoint : +raw.actionCheckpoint || 0,
             startedAt : +raw.startedAt || 0,
             recoveryCheckpointStart : +raw.recoveryCheckpointStart || 0,
             recoveryCheckpointEnd : +raw.recoveryCheckpointEnd || 0,
-            staleForks : Array.isArray(raw.staleForks) ? raw.staleForks : [],
+            staleForks : Array.isArray(raw.staleForks) ? raw.staleForks.filter(path => typeof path === 'string' && path) : [],
             recoveryPending : !!raw.recoveryPending,
         };
 

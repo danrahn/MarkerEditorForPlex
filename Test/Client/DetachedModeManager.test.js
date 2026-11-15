@@ -11,11 +11,19 @@ let DetachedMode;
 /** Mocks for ServerCommands - each test customizes the return value as needed. */
 const detachedStatus = vi.fn();
 const detachedCommitPreview = vi.fn();
+const detachedUndoChange = vi.fn();
+const detachedCommit = vi.fn();
+let overlayBuild;
+let overlayReplace;
 
 async function loadModule() {
     vi.resetModules();
     detachedStatus.mockReset();
     detachedCommitPreview.mockReset();
+    detachedUndoChange.mockReset();
+    detachedCommit.mockReset();
+    overlayBuild = vi.fn().mockResolvedValue(undefined);
+    overlayReplace = vi.fn();
     detachedStatus.mockResolvedValue({ active : false, mode : 'live', forkDatabasePath : null });
 
     // Provide a minimal #status host element so #buildIndicator doesn't bail out.
@@ -27,8 +35,8 @@ async function loadModule() {
             detachedCommitPreview : detachedCommitPreview,
             detachedStart : vi.fn(),
             detachedDiscard : vi.fn(),
-            detachedCommit : vi.fn(),
-            detachedUndoChange : vi.fn(),
+            detachedCommit : detachedCommit,
+            detachedUndoChange : detachedUndoChange,
         },
     }));
 
@@ -39,6 +47,13 @@ async function loadModule() {
                 btn.textContent = text;
                 if (options.id) btn.id = options.id;
                 if (options.class) btn.className = options.class;
+                return btn;
+            },
+            dynamicButton : (text, _icon, _color, onClick, options={}) => {
+                const btn = document.createElement('button');
+                btn.textContent = text;
+                if (options.class) btn.className = options.class;
+                btn.addEventListener('click', e => onClick(e, btn));
                 return btn;
             },
             setText : (btn, text) => { btn.textContent = text; },
@@ -53,7 +68,8 @@ async function loadModule() {
 
     vi.doMock('../../Client/Script/Overlay.js', () => ({
         default : {
-            build : vi.fn().mockResolvedValue(undefined),
+            build : (...args) => overlayBuild(...args),
+            replace : (...args) => overlayReplace(...args),
             dismiss : vi.fn(),
         },
     }));
@@ -201,3 +217,101 @@ describe('DetachedModeManager (singleton lifecycle)', () => {
         expect(detachedCommitPreview).not.toHaveBeenCalled();
     });
 });
+
+/**
+ * Build a preview result with the given pending rows and conflicts.
+ * @param {object[]} rows
+ * @param {object[]} [conflicts=[]] */
+function previewWith(rows, conflicts=[]) {
+    return {
+        checkpointActionId : 0,
+        touchedParentIds : [...new Set(rows.map(row => row.parentId))],
+        pendingChanges : rows.length === 0 ? [] : [{
+            sectionId : 1, sectionName : 'TV', sectionType : 2,
+            media : [{ mediaId : 1, mediaTitle : 'Show', mediaYear : null, rows : rows }],
+        }],
+        commit : {
+            parentCount : rows.length, deletedMarkers : 0, insertedMarkers : rows.length, updatedMarkers : 0,
+            potentialRemappedMarkerIds : 0, conflicts : conflicts,
+        },
+        detached : { active : true, mode : 'detached' },
+    };
+}
+
+const pendingAdd = {
+    markerId : 50, operation : 'add', markerType : 'intro', start : 1000, end : 5000, final : false,
+    oldMarkerType : null, oldStart : null, oldEnd : null, createdAt : 1700000000, sectionId : 1, sectionName : 'TV',
+    sectionType : 2, mediaId : 1, mediaTitle : 'Show', mediaYear : null, parentId : 3, episodeIndex : 1, seasonIndex : 1,
+    episodeTitle : 'Pilot',
+};
+
+describe('DetachedModeManager (overlay)', () => {
+    beforeEach(async () => {
+        await loadModule();
+        detachedStatus.mockResolvedValue({ active : true, mode : 'detached', forkDatabasePath : '/tmp/fork.db', startedAt : 1700000000 });
+    });
+
+    async function openOverlay(includePreview) {
+        DetachedModeManager.CreateInstance();
+        await new Promise(resolve => { setTimeout(resolve, 0); });
+        const { DetachedMode : liveBinding } = await import('../../Client/Script/DetachedModeManager.js');
+        await liveBinding.showOverlay(undefined, includePreview);
+        /** @type {HTMLElement} */
+        const content = overlayBuild.mock.calls.at(-1)[1];
+        return content;
+    }
+
+    it('shows conflicts and a resolution choice when the live preview reports them', async () => {
+        detachedCommitPreview.mockResolvedValue(previewWith([pendingAdd], [{
+            parentId : 3, mediaTitle : 'Show', episodeTitle : 'Pilot', seasonIndex : 1, episodeIndex : 1, sectionName : 'TV' }]));
+
+        const content = await openOverlay(true /*includePreview*/);
+        expect(content.textContent).toContain('Changed Outside of Detached Mode');
+        expect(content.textContent).toContain('TV: Show - S01E01 (Pilot)');
+        const select = content.querySelector('#detachedConflictResolution');
+        expect(select).not.toBeNull();
+        expect(select.value).toBe('merge');
+    });
+
+    it('does not show a conflicts section without conflicts', async () => {
+        detachedCommitPreview.mockResolvedValue(previewWith([pendingAdd]));
+        const content = await openOverlay(true /*includePreview*/);
+        expect(content.textContent).not.toContain('Changed Outside of Detached Mode');
+    });
+
+    it('undo does not query the live database unless a preview was requested', async () => {
+        detachedCommitPreview.mockResolvedValue(previewWith([pendingAdd]));
+        detachedUndoChange.mockResolvedValue({ markerId : 50, operation : 'add', parentIds : [3] });
+
+        const content = await openOverlay(false /*includePreview*/);
+        detachedCommitPreview.mockClear();
+        detachedCommitPreview.mockResolvedValue(previewWith([]));
+
+        content.querySelector('.detachedPendingUndoButton').click();
+        await vi.waitFor(() => expect(overlayReplace).toHaveBeenCalled());
+
+        expect(detachedUndoChange).toHaveBeenCalledWith(50);
+        expect(detachedCommitPreview).toHaveBeenCalled();
+        for (const call of detachedCommitPreview.mock.calls) {
+            expect(call[0]).toBe(false);
+        }
+    });
+
+    it('offers a page reload after undoing a change', async () => {
+        detachedCommitPreview.mockResolvedValue(previewWith([pendingAdd]));
+        detachedUndoChange.mockResolvedValue({ markerId : 50, operation : 'add', parentIds : [3] });
+
+        const content = await openOverlay(false /*includePreview*/);
+        expect(content.querySelector('#reloadDetachedButton')).toBeNull();
+
+        detachedCommitPreview.mockResolvedValue(previewWith([]));
+        content.querySelector('.detachedPendingUndoButton').click();
+        await vi.waitFor(() => expect(overlayReplace).toHaveBeenCalled());
+
+        /** @type {HTMLElement} */
+        const updated = overlayReplace.mock.calls.at(-1)[0];
+        expect(updated.querySelector('#reloadDetachedButton')).not.toBeNull();
+        expect(updated.textContent).toContain('Some changes were undone');
+    });
+});
+

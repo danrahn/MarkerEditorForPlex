@@ -44,6 +44,7 @@ class BasicCRUD extends TestBase {
             this.testSingleMovieCreditsDelete,
             this.testSingleMovieFinalCreditsDelete,
             this.testDeleteOfNonexistentMarker,
+            this.testAddWritesExtraDataToOwnMediaParts,
         ];
     }
 
@@ -356,6 +357,63 @@ class BasicCRUD extends TestBase {
     }
 
     /**
+     * Ensure we fail if we attempt to delete a marker that doesn't exist. */
+    async testDeleteOfNonexistentMarker() {
+        using _expectFailure = new ExpectLog(ConsoleLog.Level.Error);
+        const response = await this.send(PostCommands.DeleteMarker, {
+            id : 100, /* arbitrary bad value */
+        }, true /*raw*/);
+
+        return TestHelpers.verifyBadRequest(response, 'delete of nonexistent marker');
+    }
+
+    /**
+     * With writeExtraData enabled, adding a marker should update media_parts.extra_data for that
+     * item's media parts, and nothing else. */
+    async testAddWritesExtraDataToOwnMediaParts() {
+        const episodeId = TestBase.DefaultMetadata.Show1.Season1.Episode1.Id;
+        const restoreLegacyExtraData = this.useModernExtraData();
+        const baseExtraData = this.testDb.get('SELECT extra_data FROM media_parts LIMIT 1;').extra_data;
+        const ownParts = new Set(this.testDb.all(`SELECT mp.id FROM media_parts mp
+            INNER JOIN media_items mi ON mp.media_item_id=mi.id WHERE mi.metadata_item_id=?;`, [episodeId]).map(row => row.id));
+        TestHelpers.verify(ownParts.size > 0, 'Expected test episode to have media parts.');
+
+        const config = await this.send(PostCommands.GetConfig);
+        const originalValue = config.writeExtraData.value;
+        config.writeExtraData.value = true;
+        const setResult = await this.sendBody(PostCommands.SetConfig, { config : JSON.stringify(config) });
+        try {
+            TestHelpers.verify(setResult.success && setResult.config.writeExtraData.value === true,
+                `Expected writeExtraData to be enabled, found ${JSON.stringify(setResult.config?.writeExtraData)}.`);
+
+            await this.addMarker(episodeId, 1000, 5000, 'intro');
+
+            for (const part of this.testDb.all('SELECT id, extra_data FROM media_parts;')) {
+                const hasIntro = part.extra_data.includes('pv:intros');
+                if (ownParts.has(part.id)) {
+                    TestHelpers.verify(hasIntro, `Expected media part ${part.id} to have intro data, found ${part.extra_data}.`);
+                } else {
+                    TestHelpers.verify(part.extra_data === baseExtraData,
+                        `Expected unrelated media part ${part.id} to be untouched, found ${part.extra_data}.`);
+                }
+            }
+        } finally {
+            const resetConfig = await this.send(PostCommands.GetConfig);
+            resetConfig.writeExtraData.value = originalValue;
+            await this.sendBody(PostCommands.SetConfig, { config : JSON.stringify(resetConfig) });
+            restoreLegacyExtraData();
+        }
+    }
+
+    /** Small helper that tests start > end requests for adding and editing markers. */
+    async #flippedTestHelper(endpoint, parameters) {
+        using _expectFailure = new ExpectLog(ConsoleLog.Level.Error);
+        const response = await this.send(endpoint, parameters, true /*raw*/);
+
+        return TestHelpers.verifyBadRequest(response, `${endpoint} with startMs greater than endMs`);
+    }
+
+    /**
      * Helper to verify that the given DefaultMetadata Marker was deleted.
      * @param {{Id: number, Start: number, End: number, Index: number, Type: string, Final: boolean}} toDelete */
     async #testSingleDelete(toDelete) {
@@ -370,25 +428,6 @@ class BasicCRUD extends TestBase {
             toDelete.Final,
             this.testDb,
             true /*isDeleted*/);
-    }
-
-    /**
-     * Ensure we fail if we attempt to delete a marker that doesn't exist. */
-    async testDeleteOfNonexistentMarker() {
-        using _expectFailure = new ExpectLog(ConsoleLog.Level.Error);
-        const response = await this.send(PostCommands.DeleteMarker, {
-            id : 100, /* arbitrary bad value */
-        }, true /*raw*/);
-
-        return TestHelpers.verifyBadRequest(response, 'delete of nonexistent marker');
-    }
-
-    /** Small helper that tests start > end requests for adding and editing markers. */
-    async #flippedTestHelper(endpoint, parameters) {
-        using _expectFailure = new ExpectLog(ConsoleLog.Level.Error);
-        const response = await this.send(endpoint, parameters, true /*raw*/);
-
-        return TestHelpers.verifyBadRequest(response, `${endpoint} with startMs greater than endMs`);
     }
 }
 

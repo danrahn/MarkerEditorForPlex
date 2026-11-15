@@ -18,7 +18,6 @@ import ServerError from './ServerError.js';
 import SqliteDatabase from './SqliteDatabase.js';
 import TransactionBuilder from './TransactionBuilder.js';
 
-/** @typedef {!import('./DetachedSession').PendingActionSnapshot} PendingActionSnapshot */
 /** @typedef {!import('../Shared/PlexTypes').MarkerAction} MarkerAction */
 /** @typedef {!import('../Shared/PlexTypes').OldMarkerTimings} OldMarkerTimings */
 /** @typedef {!import('../Shared/PlexTypes').PurgeMovieSection} PurgeMovieSection */
@@ -902,81 +901,47 @@ $extraData, $sectionUUID, $restoresId, $parentGuid, $markerType, $final, $userCr
     }
 
     /**
-     * Retrieve parent metadata ids touched by actions after the given checkpoint id.
-     * @param {number} checkpointActionId
-     * @returns {number[]} */
-    touchedParentIdsSince(checkpointActionId) {
-        if (isNaN(checkpointActionId) || checkpointActionId < 0) {
-            throw new ServerError(`Invalid checkpoint id ${checkpointActionId}`, 400);
-        }
-
-        const uuidQuery = this.#sectionUuidQuery();
-
-        const rows = this.#actions.all(
-            `SELECT DISTINCT parent_id FROM actions WHERE id>? AND restored_id IS NULL AND ${uuidQuery.clause} ORDER BY parent_id;`,
-            [checkpointActionId, ...uuidQuery.parameters]);
-        return rows.map(row => row.parent_id).filter(id => !isNaN(id));
+     * Write a consistent copy of the backup database to the given path. Used to snapshot backup
+     * state at the start of a detached session, so discarding can fully roll it back. The backup
+     * database is small, so a synchronous VACUUM INTO is fine here.
+     * @param {string} destinationPath */
+    snapshotTo(destinationPath) {
+        this.#actions.run('VACUUM INTO ?;', [destinationPath]);
     }
 
     /**
-     * Retrieve grouped action snapshots since the given checkpoint, one per marker id.
-     * @param {number} checkpointActionId
-     * @returns {PendingActionSnapshot[]} */
-    pendingActionSnapshotsSince(checkpointActionId) {
-        if (isNaN(checkpointActionId) || checkpointActionId < 0) {
-            throw new ServerError(`Invalid checkpoint id ${checkpointActionId}`, 400);
-        }
-
+     * Replace this server's backup actions with the ones from the given snapshot (see snapshotTo).
+     *
+     * This is a full rollback, as opposed to clearActionsSince, which can only remove new rows. Several
+     * operations modify existing rows in place (e.g. restoring or ignoring purged markers sets restored_id
+     * on the original rows, and deleting all markers in a section removes pre-session history), and
+     * those can only be undone by going back to the snapshot.
+     * @param {string} snapshotPath */
+    restoreFromSnapshot(snapshotPath) {
         const uuidQuery = this.#sectionUuidQuery();
-
-        /** @type {MarkerAction[]} */
-        const rows = this.#actions.all(
-            `SELECT * FROM actions WHERE id>? AND restored_id IS NULL AND ${uuidQuery.clause} ORDER BY id ASC;`,
-            [checkpointActionId, ...uuidQuery.parameters]);
-        if (rows.length === 0) {
-            return [];
+        this.#actions.run(`ATTACH DATABASE ? AS snapshot;`, [snapshotPath]);
+        try {
+            this.#actions.exec('BEGIN IMMEDIATE TRANSACTION;');
+            try {
+                this.#actions.run(`DELETE FROM main.actions WHERE ${uuidQuery.clause};`, uuidQuery.parameters);
+                this.#actions.run(
+                    `INSERT INTO main.actions SELECT * FROM snapshot.actions WHERE ${uuidQuery.clause};`, uuidQuery.parameters);
+                this.#actions.exec('COMMIT TRANSACTION;');
+            } catch (err) {
+                this.#actions.rollbackIfActive();
+                throw err;
+            }
+        } finally {
+            this.#actions.exec('DETACH DATABASE snapshot;');
         }
 
-        /** @type {{[key: string]: PendingActionSnapshot}} */
-        const grouped = {};
-
-        for (const row of rows) {
-            const key = `${row.section_uuid}:${row.marker_id}`;
-            const group = grouped[key] ??= {
-                markerId : row.marker_id,
-                sectionId : row.section_id,
-                sectionUuid : row.section_uuid,
-                actions : [],
-            };
-
-            group.actions.push(row);
-        }
-
-        return Object.values(grouped).map(group => {
-            const query = `
-SELECT *
-FROM actions
-WHERE marker_id=? AND section_uuid=? AND id<=? AND restored_id IS NULL
-ORDER BY id DESC
-LIMIT 1;`;
-            /** @type {MarkerAction|null} */
-            const baselineAction = this.#actions.get(query, [group.markerId, group.sectionUuid, checkpointActionId]);
-
-            return {
-                markerId : group.markerId,
-                sectionId : group.sectionId,
-                sectionUuid : group.sectionUuid,
-                baselineAction : baselineAction || null,
-                latestAction : group.actions[group.actions.length - 1],
-                actions : group.actions,
-            };
-        });
+        // In-memory caches derived from the actions table are rebuilt when the server reloads.
     }
 
     /**
      * Delete backup actions recorded after the given checkpoint for this server's sections.
-     * Used by detached discard so that fork-only marker ids don't linger and get reported
-     * as purged markers against the live database.
+     * Fallback for detached sessions that don't have a backup snapshot (i.e. sessions started
+     * by an older version), as it can't undo in-place modifications to older rows.
      * @param {number} checkpointActionId */
     clearActionsSince(checkpointActionId) {
         if (isNaN(checkpointActionId) || checkpointActionId < 0) {
@@ -1011,8 +976,12 @@ LIMIT 1;`;
     }
 
     /**
-     * Remap marker ids in backup actions after the given checkpoint.
-        * Used when marker ids from a temporary detached fork cannot be preserved in the live database.
+     * Remap marker ids in backup actions after a detached commit, for markers that were created in the
+     * fork but couldn't keep their id in the live database.
+     *
+     * marker_id/restores_id are only remapped for in-session actions, but restored_id is remapped for
+     * all rows, since restoring a purged marker during the session sets restored_id on the *original*
+     * (pre-session) rows to point at the new marker.
      * @param {number} checkpointActionId
      * @param {{[oldId: number]: number}} markerIdMap
      * @returns {number} Number of marker ids remapped. */
@@ -1025,22 +994,79 @@ LIMIT 1;`;
             return 0;
         }
 
+        // Remap in two phases via temporary negative ids, otherwise chained mappings (A->B, B->C) would
+        // move A's actions to C. Offset by 10 so we never collide with the -1/-2 restored_id sentinels.
+        const tempId = id => -(id + 10);
         const uuidQuery = this.#sectionUuidQuery();
         const transaction = new TransactionBuilder(this.#actions);
+
+        // Phase 1: old ids -> temporary ids. marker_id/restores_id are scoped to in-session actions.
+        for (const [oldId] of remapEntries) {
+            for (const column of ['marker_id', 'restores_id']) {
+                transaction.addStatement(
+                    `UPDATE actions SET ${column}=? WHERE id>? AND ${column}=? AND ${uuidQuery.clause};`,
+                    [tempId(oldId), checkpointActionId, oldId, ...uuidQuery.parameters]);
+            }
+
+            transaction.addStatement(
+                `UPDATE actions SET restored_id=? WHERE restored_id=? AND ${uuidQuery.clause};`,
+                [tempId(oldId), oldId, ...uuidQuery.parameters]);
+        }
+
+        // Phase 2: temporary ids -> new ids. Temporary ids only exist where phase 1 put them.
         for (const [oldId, newId] of remapEntries) {
-            transaction.addStatement(
-                `UPDATE actions SET marker_id=? WHERE id>? AND marker_id=? AND ${uuidQuery.clause};`,
-                [newId, checkpointActionId, oldId, ...uuidQuery.parameters]);
-            transaction.addStatement(
-                `UPDATE actions SET restored_id=? WHERE id>? AND restored_id=? AND ${uuidQuery.clause};`,
-                [newId, checkpointActionId, oldId, ...uuidQuery.parameters]);
-            transaction.addStatement(
-                `UPDATE actions SET restores_id=? WHERE id>? AND restores_id=? AND ${uuidQuery.clause};`,
-                [newId, checkpointActionId, oldId, ...uuidQuery.parameters]);
+            for (const column of ['marker_id', 'restores_id', 'restored_id']) {
+                transaction.addStatement(
+                    `UPDATE actions SET ${column}=? WHERE ${column}=? AND ${uuidQuery.clause};`,
+                    [newId, tempId(oldId), ...uuidQuery.parameters]);
+            }
         }
 
         transaction.exec();
         return remapEntries.length;
+    }
+
+    /**
+     * After undoing the creation of an in-session marker, clear restored_id pointers to it. If the marker
+     * was a restored purged marker, this makes the original purged marker show up as purged again.
+     * @param {number} markerId The id of the (no longer existing) in-session marker.
+     * @returns {boolean} Whether any rows were updated. */
+    clearRestoredIdsPointingTo(markerId) {
+        const uuidQuery = this.#sectionUuidQuery();
+        const count = this.#actions.get(
+            `SELECT COUNT(*) AS count FROM actions WHERE restored_id=? AND ${uuidQuery.clause};`,
+            [markerId, ...uuidQuery.parameters]).count;
+        if (count === 0) {
+            return false;
+        }
+
+        this.#actions.run(
+            `UPDATE actions SET restored_id=NULL WHERE restored_id=? AND ${uuidQuery.clause};`,
+            [markerId, ...uuidQuery.parameters]);
+        return true;
+    }
+
+    /**
+     * Rebuild the purged marker cache from scratch. */
+    rebuildPurges() {
+        this.#purgeCache = null;
+        this.buildAllPurges();
+    }
+
+    /**
+     * Recompute the in-memory created/modified data for a single marker from its latest action.
+     * @param {number} markerId */
+    refreshMarkerEditData(markerId) {
+        const uuidQuery = this.#sectionUuidQuery();
+        /** @type {MarkerAction|undefined} */
+        const latest = this.#actions.get(
+            `SELECT * FROM actions WHERE marker_id=? AND restored_id IS NULL AND ${uuidQuery.clause} ORDER BY id DESC LIMIT 1;`,
+            [markerId, ...uuidQuery.parameters]);
+
+        MarkerEditCache.deleteMarker(markerId);
+        if (latest && latest.op !== MarkerOp.Delete) {
+            MarkerEditCache.addMarker(markerId, { userCreated : !!latest.user_created, modifiedAt : latest.modified_at });
+        }
     }
 
     /**

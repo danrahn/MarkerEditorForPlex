@@ -1,7 +1,9 @@
 import * as DateUtil from './DateUtil.js';
 
-import { $, $append, $br, $clear, $div, $divHolder, $h, $hr, $span, $table, $tbody, $td, $textSpan, $th, $thead,
-    $tr } from './HtmlHelpers.js';
+import { $, $append, $br, $clear, $div, $divHolder, $h, $hr, $label, $li, $option, $select, $span, $table, $tbody, $td,
+    $textSpan, $th, $thead, $tr, $ul } from './HtmlHelpers.js';
+import { DetachedConflictResolution, SectionType } from '/Shared/PlexTypes.js';
+import { msToHms, pad0 } from './Common.js';
 import { Theme, ThemeColors } from './ThemeColors.js';
 import Tooltip, { TooltipTextSize } from './Tooltip.js';
 import ButtonCreator from './ButtonCreator.js';
@@ -11,12 +13,11 @@ import { flashBackground } from './AnimationHelpers.js';
 import { getSvgIcon } from './SVGHelper.js';
 import Icons from './Icons.js';
 import Overlay from './Overlay.js';
-import { pad0 } from './Common.js';
-import { SectionType } from '/Shared/PlexTypes.js';
 import { ServerCommands } from './Commands.js';
 import { TableElements } from 'MarkerTable';
 
 /** @typedef {!import('./Icons').IconKeys} IconKeys */
+/** @typedef {!import('/Shared/PlexTypes').DetachedCommitConflict} DetachedCommitConflict */
 /** @typedef {!import('/Shared/PlexTypes').DetachedCommitPreviewResult} DetachedCommitPreviewResult */
 /** @typedef {!import('/Shared/PlexTypes').DetachedPendingChange} DetachedPendingChange */
 /** @typedef {!import('/Shared/PlexTypes').DetachedPendingMediaGroup} DetachedPendingMediaGroup */
@@ -59,6 +60,14 @@ class DetachedModeManager {
 
     /** @type {boolean} */
     #undoInProgress = false;
+
+    /** Whether changes were undone in this page session. Marker tables don't reflect undos until the page is reloaded. */
+    #hasUndoneChanges = false;
+
+    /**
+     * How to commit items whose live markers changed during the session.
+     * @type {string} */
+    #resolution = DetachedConflictResolution.Merge;
 
     static CreateInstance() {
         if (Instance) {
@@ -132,7 +141,7 @@ class DetachedModeManager {
                 this.#previewRequested = true;
                 this.#preview = null;
                 try {
-                    this.#preview = await ServerCommands.detachedCommitPreview(true /*includeLiveImpact*/);
+                    this.#preview = await ServerCommands.detachedCommitPreview(true /*includeLiveImpact*/, this.#resolution);
                     this.#nonInvasivePreview = this.#preview;
                 } catch (err) {
                     Log.verbose(em(err), 'Detached preview unavailable');
@@ -269,6 +278,11 @@ class DetachedModeManager {
         const pendingChangeCount = hasBasicPreview ? `${this.#pendingChangeCount()}` : previewNotReady;
         const deletedCount = hasPreview ? `${commitImpact.deletedMarkers}` : previewNotReady;
         const insertedCount = hasPreview ? `${commitImpact.insertedMarkers}` : previewNotReady;
+        const updatedCount = hasPreview ? `${commitImpact.updatedMarkers ?? 0}` : previewNotReady;
+        const conflicts = commitImpact?.conflicts ?? [];
+        const conflictCount = hasPreview ? `${conflicts.length}` : previewNotReady;
+        const conflictTooltip = 'Items whose markers were changed in the live database (e.g. by Plex analyzing them) ' +
+            'after detached mode started. Generate a preview to check for these before committing.';
         const remapCount = hasPreview ? `${commitImpact.potentialRemappedMarkerIds}` : previewNotReady;
         const remapTooltip = 'Estimated number of newly inserted markers whose IDs may change when committing to live data. ' +
             'This can happen when live and detached databases assign different marker IDs. Marker timing/content is unchanged.';
@@ -280,9 +294,21 @@ class DetachedModeManager {
             this.#summaryRow('Pending Changes', pendingChangeCount),
             this.#summaryRow('Markers Deleted', deletedCount),
             this.#summaryRow('Markers Inserted', insertedCount),
+            this.#summaryRow('Markers Updated', updatedCount),
+            this.#summaryRow(this.#summaryLabelWithTooltip('Conflicts', conflictTooltip), conflictCount),
             this.#summaryRow(this.#summaryLabelWithTooltip('Potential ID Remaps', remapTooltip), remapCount));
 
         overlayBody.appendChild(summary);
+        if (conflicts.length > 0) {
+            overlayBody.appendChild(this.#buildConflictsView(conflicts));
+        }
+
+        if (this.#hasUndoneChanges) {
+            overlayBody.appendChild($div(
+                { class : 'detachedModeHint detachedUndoHint' },
+                'Some changes were undone. Open marker tables won\'t reflect that until the page is reloaded.'));
+        }
+
         overlayBody.appendChild(this.#buildPendingChangesView());
         overlayBody.appendChild($div(
             { class : 'detachedModeHint' },
@@ -325,6 +351,15 @@ class DetachedModeManager {
                     id : 'previewDetachedButton',
                     tooltip : 'Queries the live database to estimate commit impact and ID remaps before applying changes.'
                 }));
+
+            if (this.#hasUndoneChanges) {
+                buttons.push(ButtonCreator.fullButton(
+                    'Reload Page',
+                    Icons.Restart,
+                    ThemeColors.Primary,
+                    () => window.location.reload(),
+                    { class : 'detachedModeAction', id : 'reloadDetachedButton' }));
+            }
         } else {
             buttons.push(ButtonCreator.fullButton(
                 'Enter Detached Mode',
@@ -349,6 +384,41 @@ class DetachedModeManager {
             { class : 'detachedModeAction', id : 'backDetachedButton' }));
 
         return $divHolder({ class : 'detachedModeButtons' }, ...buttons);
+    }
+
+    /**
+     * List the items that were changed in live during the session, and let the user decide how to handle them.
+     * @param {DetachedCommitConflict[]} conflicts */
+    #buildConflictsView(conflicts) {
+        const list = $ul({ class : 'detachedConflictList' });
+        for (const conflict of conflicts) {
+            const episode = conflict.episodeIndex === null ? '' :
+                ` - S${pad0(conflict.seasonIndex || 0, 2)}E${pad0(conflict.episodeIndex || 0, 2)}` +
+                (conflict.episodeTitle ? ` (${conflict.episodeTitle})` : '');
+            list.appendChild($li({}, `${conflict.sectionName}: ${conflict.mediaTitle}${episode}`));
+        }
+
+        const select = $select('detachedConflictResolution', async (e) => {
+            this.#resolution = e.target.value;
+            // Impact numbers depend on the resolution, so refresh them.
+            await this.refreshStatus(true /*includePreview*/);
+            Overlay.replace(this.#buildOverlay());
+        });
+
+        select.appendChild($option('Keep their other changes, and apply mine on top', DetachedConflictResolution.Merge));
+        select.appendChild($option('Replace their markers with mine', DetachedConflictResolution.Overwrite));
+        select.value = this.#resolution;
+
+        return $append(
+            $div({ class : 'detachedConflicts' }),
+            $h(3, 'Changed Outside of Detached Mode'),
+            $div({ class : 'detachedModeHint' },
+                `${conflicts.length} item(s) with staged changes also had their markers changed in the live database since ` +
+                `detached mode started, most likely by Plex.`),
+            list,
+            $append($div({ class : 'detachedConflictResolution' }),
+                $label('When committing these items: ', 'detachedConflictResolution'),
+                select));
     }
 
     /**
@@ -452,8 +522,17 @@ class DetachedModeManager {
      * @param {number} sectionType
      * @param {DetachedPendingChange} change */
     #buildPendingTableRow(sectionType, change) {
-        const row = $tr({ id : `detachedPendingRow_${change.markerId}` });
-        row.appendChild($td(this.#operationLabel(change.operation)));
+        const row = $tr({ id : `detachedPendingRow_${change.markerId}_${change.operation}` });
+        const operation = $span(this.#operationLabel(change.operation));
+        if (change.operation === 'edit' && change.oldStart !== null) {
+            const typeChange = change.oldMarkerType && change.oldMarkerType !== change.markerType ? `${change.oldMarkerType}, ` : '';
+            Tooltip.setTooltip(operation,
+                `Previously: ${typeChange}${msToHms(change.oldStart)} - ` +
+                `${msToHms(change.oldEnd)}`,
+                { textSize : TooltipTextSize.Smaller });
+        }
+
+        row.appendChild($td(operation));
         row.appendChild($td(change.markerType));
 
         if (sectionType === SectionType.TV) {
@@ -527,7 +606,10 @@ class DetachedModeManager {
 
         try {
             await ServerCommands.detachedUndoChange(change.markerId);
-            await this.refreshStatus(true /*includePreview*/);
+            this.#hasUndoneChanges = true;
+
+            // Only query the live database if the user already opted into it.
+            await this.refreshStatus(this.#previewRequested, true /*includeNonInvasivePreview*/);
             Overlay.replace(this.#buildOverlay());
         } catch (err) {
             errorResponseOverlay(
@@ -624,7 +706,7 @@ class DetachedModeManager {
         const commitColor = hasChanges ? ThemeColors.Green : ThemeColors.Primary;
         try {
             ButtonCreator.setIcon(btn, Icons.Loading, commitColor);
-            await ServerCommands.detachedCommit();
+            await ServerCommands.detachedCommit(this.#resolution);
             this.#successfulAction(btn, Icons.Confirm, ThemeColors.Green,
                 'Detached changes were committed.',
                 'Reload to continue editing against live data.');

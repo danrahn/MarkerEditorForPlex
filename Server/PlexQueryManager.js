@@ -370,6 +370,9 @@ FROM taggings
 
     markerTagId() { return this.#markerTagId; }
     database() { return this.#database; }
+
+    /** Whether marker changes should also rewrite media_parts.extra_data (effective value, not just the config setting). */
+    shouldWriteExtraData() { return !!this.#writeExtraData && !ExtraData.isLegacy; }
     checkWriteExtraData(writeExtraData) {
         if (writeExtraData && (ExtraData.isLegacy || !(MediaAnalysisWriter.hasExpectedData(this.#database)))) {
             this.#writeExtraData = false;

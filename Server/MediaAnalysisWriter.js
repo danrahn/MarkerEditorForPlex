@@ -110,8 +110,10 @@ export class MediaAnalysisWriter {
         this.#db = db;
     }
 
-    /** @type {boolean} */
-    static #valid = false;
+    /**
+     * Cached validation result. Must start as undefined (not false) so ??= below actually runs validation.
+     * @type {boolean|undefined} */
+    static #valid;
 
     /**
      * Checks if the database has the expected data for intros, credits, and commercials.
@@ -214,7 +216,7 @@ export class MediaAnalysisWriter {
     #getExtraData() {
 
         const query = `
-SELECT media_parts.extra_data AS extra_data, b.id AS part_id FROM media_parts
+SELECT media_parts.extra_data AS extra_data, media_parts.id AS part_id FROM media_parts
 INNER JOIN media_items ON media_parts.media_item_id=media_items.id
 INNER JOIN metadata_items b ON media_items.metadata_item_id=b.id WHERE b.id=?;`;
 

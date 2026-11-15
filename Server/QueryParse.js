@@ -127,6 +127,13 @@ export class QueryParser {
     }
 
     /**
+     * @param {string} key The optional query parameter to retrieve.
+     * @returns {string|undefined} The value associated with `key`, or undefined if it isn't present. */
+    os(key) {
+        return key in this.#params ? this.#params[key] : undefined;
+    }
+
+    /**
      * Retrieve a value from the request's form-data.
      * @param {string} key */
     fi(key) {

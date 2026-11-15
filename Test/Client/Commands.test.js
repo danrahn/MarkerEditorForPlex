@@ -170,6 +170,28 @@ describe('Commands', () => {
             expect(url.searchParams.get('includeLive')).toBe('0');
         });
 
+        it('detachedCommit omits resolution when not provided', async () => {
+            const fetchSpy = vi.spyOn(globalThis, 'fetch').mockResolvedValue(mockJsonResponse({ success : true }));
+            await ServerCommands.detachedCommit();
+            const [url] = fetchSpy.mock.calls[0];
+            expect(url.searchParams.has('resolution')).toBe(false);
+        });
+
+        it('detachedCommit serializes the conflict resolution', async () => {
+            const fetchSpy = vi.spyOn(globalThis, 'fetch').mockResolvedValue(mockJsonResponse({ success : true }));
+            await ServerCommands.detachedCommit('overwrite');
+            const [url] = fetchSpy.mock.calls[0];
+            expect(url.searchParams.get('resolution')).toBe('overwrite');
+        });
+
+        it('detachedCommitPreview serializes the conflict resolution', async () => {
+            const fetchSpy = vi.spyOn(globalThis, 'fetch').mockResolvedValue(mockJsonResponse({}));
+            await ServerCommands.detachedCommitPreview(true, 'merge');
+            const [url] = fetchSpy.mock.calls[0];
+            expect(url.searchParams.get('includeLive')).toBe('1');
+            expect(url.searchParams.get('resolution')).toBe('merge');
+        });
+
         it('detachedUndoChange serializes the markerId in the query string', async () => {
             const fetchSpy = vi.spyOn(globalThis, 'fetch').mockResolvedValue(mockJsonResponse({ markerId : 42 }));
             await ServerCommands.detachedUndoChange(42);

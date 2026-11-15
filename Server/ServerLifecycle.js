@@ -204,8 +204,10 @@ async function userSuspend(res, autoSuspend=false) {
     Log.verbose('Attempting to pause the server');
     await waitForStable();
 
-    if (DetachedSession.active()) {
-        const message = 'Cannot suspend server while detached mode is active.';
+    if (DetachedSession?.active() || DetachedSession?.starting()) {
+        const message = DetachedSession.starting() ?
+            'Cannot suspend server while detached mode is starting.' :
+            'Cannot suspend server while detached mode is active.';
         if (autoSuspend) {
             Log.verbose(`${message} Skipping auto-suspend.`);
             return false;

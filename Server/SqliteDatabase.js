@@ -18,10 +18,11 @@ const BetterSqlite3 = loadRuntimeModule('better-sqlite3');
  * Create and return a connection to an sqlite database.
  * @param {string} path The path to the database.
  * @param {boolean} allowCreate Determines whether we're okay with creating a new database if it doesn't exist.
+ * @param {{ readonly?: boolean }} [options={}]
  * @returns {Database} */
-function OpenSqliteDatabase(path, allowCreate) {
+function OpenSqliteDatabase(path, allowCreate, options={}) {
     try {
-        return new BetterSqlite3(path, { fileMustExist : !allowCreate });
+        return new BetterSqlite3(path, { fileMustExist : !allowCreate || !!options.readonly, readonly : !!options.readonly });
     } catch (err) {
         throw ServerError.FromDbError(err);
     }
@@ -38,9 +39,10 @@ class SqliteDatabase {
      * Return a new database wrapper for the database at the given path.
      * @param {string} path The path to the database.
      * @param {boolean} allowCreate Determines whether we're okay with create a new database if it doesn't exist.
+     * @param {{ readonly?: boolean }} [options={}] Additional options, e.g. opening the database read-only.
      * @returns {SqliteDatabase} */
-    static OpenDatabase(path, allowCreate) {
-        return new SqliteDatabase(OpenSqliteDatabase(path, allowCreate));
+    static OpenDatabase(path, allowCreate, options={}) {
+        return new SqliteDatabase(OpenSqliteDatabase(path, allowCreate, options));
     }
 
     /** @type {Database} */
@@ -109,6 +111,33 @@ class SqliteDatabase {
             this.#invoke(statement.run.bind(statement), parameters);
         } catch (err) {
             throw ServerError.FromDbError(err);
+        }
+    }
+
+    /**
+     * Create a consistent copy of this database at the given path using SQLite's online backup API.
+     * Unlike copying the file directly, this is safe while other connections (e.g. PMS) are using the
+     * database, includes any data still in the WAL, and doesn't block the event loop for large databases.
+     * @param {string} destinationPath
+     * @returns {Promise<void>} */
+    async backup(destinationPath) {
+        try {
+            await this.#db.backup(destinationPath);
+        } catch (err) {
+            throw ServerError.FromDbError(err);
+        }
+    }
+
+    /**
+     * Roll back the current transaction, if any. Safe to call from error handlers, as it won't throw if
+     * SQLite already rolled the transaction back, which would otherwise mask the original error. */
+    rollbackIfActive() {
+        if (this.#db.inTransaction) {
+            try {
+                this.#db.exec('ROLLBACK;');
+            } catch {
+                // Nothing more we can do, and we want the caller's original error to surface.
+            }
         }
     }
 

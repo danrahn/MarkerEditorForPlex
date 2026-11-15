@@ -500,6 +500,22 @@ class TestBase {
     static NextMarkerIndex = 12;
 
     /**
+     * Switch the test database to the PMS 1.40+ JSON extra_data format, which is required to test writing
+     * media analysis data (writeExtraData). The test database uses the legacy format by default.
+     * The server picks this up the next time it validates database settings (e.g. on a config change).
+     * @returns {() => void} Function that restores the legacy format flag. Call it when the test is done. */
+    useModernExtraData() {
+        ExtraData.isLegacy = false;
+        for (const marker of this.testDb.all('SELECT id, text, extra_data FROM taggings WHERE tag_id=1;')) {
+            const final = (marker.extra_data || '').includes('final=1');
+            this.testDb.run('UPDATE taggings SET extra_data=? WHERE id=?;', [ExtraData.get(marker.text, final), marker.id]);
+        }
+
+        this.testDb.run('UPDATE media_parts SET extra_data=?;', ['{"pv:version":"5","url":"pv%3Aversion=5"}']);
+        return () => { ExtraData.isLegacy = true; };
+    }
+
+    /**
      * Create the minimal recreation of the Plex database and enter some default metadata and marker items. */
     setupPlexDbTestTables() {
         if (!this.testDb) {

@@ -3,10 +3,12 @@ import { ServerConfigState, ServerSettings } from '../../Shared/ServerConfig.js'
 import { ServerEvents, waitForServerEvent } from '../ServerEvents.js';
 import { ServerState, SetServerState } from '../ServerState.js';
 import { Config } from '../Config/MarkerEditorConfig.js';
+import { DetachedSession } from '../DetachedSession.js';
 import { PostCommands } from '../../Shared/PostCommands.js';
 import { registerCommand } from './PostCommand.js';
 import { sendJsonSuccess } from '../ServerHelpers.js';
 import ServerError from '../ServerError.js';
+import { settingValue } from '../Config/ConfigHelpers.js';
 
 /** @typedef {!import('express').Response} ExpressResponse */
 
@@ -53,6 +55,17 @@ async function validateConfigValue(setting, value) {
  * @param {SerializedConfig} config
  * @param {ExpressResponse} response */
 async function setConfig(config, response) {
+    // A detached session is tied to the database it was forked from, and commits back to that path.
+    // Changing the database out from under it would commit changes to the wrong (or a missing) database.
+    if (DetachedSession?.active()) {
+        const newDatabasePath = config?.[ServerSettings.Database] ? settingValue(config[ServerSettings.Database]) : undefined;
+        if (newDatabasePath && newDatabasePath !== Config.liveDatabasePath()) {
+            throw new ServerError(
+                'Cannot change the Plex database path while detached mode is active. Commit or discard pending changes first.',
+                409);
+        }
+    }
+
     const oldConfigState = Config.getValid();
     const newConfig = await Config.trySetConfig(config);
     switch (newConfig.config.state) {
