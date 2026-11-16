@@ -70,7 +70,8 @@ same file, and should also persist across e.g. the Plex Dance.
 +--------------+---------------+----------------------------------------------------------------------+
 | created_at   | INT NOT NULL  | Create date (epoch seconds)                                          |
 +--------------+---------------+----------------------------------------------------------------------+
-| extra        | TEXT NOT NULL | Extra data indicating e.g. final credits, and detection version      |
+| extra        | TEXT NOT NULL | Extra data indicating e.g. final credits, and detection version.     |
+|              |               | Empty for markers that don't have any (commercials).                 |
 +--------------+---------------+----------------------------------------------------------------------+
 | guid         | TEXT NOT NULL | GUID of the associated episode/movie                                 |
 +--------------+---------------+----------------------------------------------------------------------+
@@ -194,7 +195,8 @@ WHERE t.tag_id=$tagId`;
                 modifiedAt = -marker.created_at;
             }
 
-            if (!marker || !marker.marker_type || nullOrUndefined(marker.start, marker.end, marker.created_at, marker.extra, marker.guid)) {
+            // Note that extra_data isn't required, as commercial markers don't have any.
+            if (!marker || !marker.marker_type || nullOrUndefined(marker.start, marker.end, marker.created_at, marker.guid)) {
                 Log.warn(marker, `Found invalid marker, cannot export`);
                 continue;
             }
@@ -209,7 +211,7 @@ WHERE t.tag_id=$tagId`;
                     end : marker.end,
                     modifiedAt : modifiedAt,
                     createdAt : marker.created_at,
-                    extra : marker.extra,
+                    extra : marker.extra ?? '',
                     guid : marker.guid,
                 });
         }
@@ -357,7 +359,7 @@ WHERE (base.metadata_type=1 OR base.metadata_type=4)`;
             for (const backupRow of backupRows) {
                 markerActions.push({
                     marker_type : backupRow.marker_type,
-                    final : backupRow.extra.includes('%3Afinal=1') ? 1 : 0,
+                    final : backupRow.extra?.includes('%3Afinal=1') ? 1 : 0,
                     start : backupRow.start,
                     end : backupRow.end,
                     modified_at : backupRow.modified_at === null ? null : Math.abs(backupRow.modified_at),
@@ -385,15 +387,15 @@ WHERE (base.metadata_type=1 OR base.metadata_type=4)`;
         /** @type {MinimalBaseItem[]} */
         const plexItems = PlexQueries.database().all(allMedia, params);
         for (const item of plexItems) {
-            if (!sectionsToUpdate[item.library_section_id]) {
-                sectionsToUpdate[item.library_section_id] = {
+            if (!sectionsToUpdate[item.section_id]) {
+                sectionsToUpdate[item.section_id] = {
                     sectionType : item.metadata_type === MetadataType.Movie ? MetadataType.Movie : MetadataType.Show,
                     items : {},
                 };
             }
 
             if (backupGuidMap[item.guid]) {
-                sectionsToUpdate[item.library_section_id].items[item.id] = backupRowToMarkerAction(backupGuidMap[item.guid], item);
+                sectionsToUpdate[item.section_id].items[item.id] = backupRowToMarkerAction(backupGuidMap[item.guid], item);
             }
         }
 

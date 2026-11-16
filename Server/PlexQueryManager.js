@@ -1124,6 +1124,10 @@ ORDER BY e.\`index\` ASC;`;
                         default:
                             break;
                     }
+
+                    // The ignored action shouldn't become the marker we compare against, otherwise
+                    // "|A  [B  A| {C  B]  C}" would also drop C, even though it doesn't overlap with A.
+                    continue;
                 }
 
                 lastAction = action;
@@ -1143,28 +1147,30 @@ ORDER BY e.\`index\` ASC;`;
 
                 // Now check for overlap with existing markers.
                 const overlappingMarkers = existingMarkers[baseItemId].filter(getOverlapping);
-                let identical = false;
-                for (const overlappingMarker of overlappingMarkers) {
-                    // If they're identical, ignore no matter the resolution strategy
-                    identical = action.start === overlappingMarker.start && action.end === overlappingMarker.end;
-                    if (identical) {
-                        if (identicalMarkers.length === 10) {
-                            Log.verbose('Too many identical markers, moving reporting to TMI');
-                        }
 
-                        if (identicalMarkers.length >= 10) {
-                            Log.tmi(action, `Ignoring marker that is identical to an existing marker`);
-                        } else {
-                            Log.verbose(action, `Ignoring marker that is identical to an existing marker`);
-                        }
-
-                        // Add to identicalMarkers, but not to ignoredActions. The idea being that for
-                        // identicalMarkers we pretend that we restored it with the existing marker, but
-                        // we pretend like we explicitly ignored actions in ignoredActions.
-                        identicalMarkers.push(overlappingMarker.getRaw());
-                        break;
+                // If the marker already exists, ignore it no matter the resolution strategy. This must be checked
+                // before looking at any other overlapping markers, otherwise an existing marker that overlaps the
+                // identical one (which Plex itself can create) would be deleted/merged despite nothing being restored.
+                const identicalMarker = overlappingMarkers.find(m => action.start === m.start && action.end === m.end);
+                if (identicalMarker) {
+                    if (identicalMarkers.length === 10) {
+                        Log.verbose('Too many identical markers, moving reporting to TMI');
                     }
 
+                    if (identicalMarkers.length >= 10) {
+                        Log.tmi(action, `Ignoring marker that is identical to an existing marker`);
+                    } else {
+                        Log.verbose(action, `Ignoring marker that is identical to an existing marker`);
+                    }
+
+                    // Add to identicalMarkers, but not to ignoredActions. The idea being that for
+                    // identicalMarkers we pretend that we restored it with the existing marker, but
+                    // we pretend like we explicitly ignored actions in ignoredActions.
+                    identicalMarkers.push(identicalMarker.getRaw());
+                    continue;
+                }
+
+                for (const overlappingMarker of overlappingMarkers) {
                     switch (resolveType) {
                         case MarkerConflictResolution.Ignore:
                             ignoredActions.add(action);
@@ -1219,7 +1225,7 @@ ORDER BY e.\`index\` ASC;`;
                     }
                 }
 
-                if (ignoredActions.has(action) || identical) {
+                if (ignoredActions.has(action)) {
                     continue;
                 }
 

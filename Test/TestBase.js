@@ -661,11 +661,17 @@ class TestBase {
     /** @returns The INSERT statements that will add the default markers to the test database. */
     defaultMarkers() {
         /* eslint-disable max-len */
+        // Commercial markers don't have extra_data. Make sure it's a real NULL, like it is in a real database.
+        const extraData = (markerType, isFinal) => {
+            const data = ExtraData.get(markerType, isFinal);
+            return data === null ? 'NULL' : `'${data}'`;
+        };
+
         const dbMarkerInsert = (metadataId, index, start, end, markerType, isFinal) => `
             INSERT INTO taggings
                 (metadata_item_id, tag_id, "index", text, time_offset, end_time_offset, created_at, extra_data)
             VALUES
-                (${metadataId}, 1, ${index}, '${markerType}', ${start}, ${end}, (strftime('%s','now')), '${ExtraData.get(markerType, isFinal)}');\n`;
+                (${metadataId}, 1, ${index}, '${markerType}', ${start}, ${end}, (strftime('%s','now')), ${extraData(markerType, isFinal)});\n`;
 
 
         let insertString = '';

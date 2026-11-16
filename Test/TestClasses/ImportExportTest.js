@@ -45,6 +45,13 @@ class ImportExportTest extends TestBase {
             this.exportMusicSectionReturnsZeroMarkers,
             this.importDuplicateMarkerWithOverwriteUpdatesTimestamp,
             this.importGuidNotInLiveDbIgnoredGracefully,
+            this.exportIncludesCommercialMarkers,
+            this.commercialMarkerRoundTrip,
+            this.identicalOverwriteImportKeepsOverlappingMarkers,
+            this.identicalMergeImportKeepsOverlappingMarkers,
+            this.identicalIgnoreImportKeepsOverlappingMarkers,
+            this.importChainedOverlapIgnore,
+            this.importChainedOverlapMerge,
         ];
     }
 
@@ -362,6 +369,143 @@ class ImportExportTest extends TestBase {
             `Expected 0 markers added for unknown guid, found ${result.added}.`);
         TestHelpers.verify(typeof result.ignored === 'number',
             `Expected ignored count to be a number, found ${typeof result.ignored}.`);
+    }
+
+    /**
+     * Commercial markers don't have any extra_data in the Plex database. Make sure they're still exported. */
+    async exportIncludesCommercialMarkers() {
+        const data = await this.#getExportedData(-1);
+        const commercials = data.filter(row => row.marker_type === MarkerType.Ad);
+        TestHelpers.verify(commercials.length === 1, `Expected 1 commercial marker in the export, found ${commercials.length}.`);
+        const expected = TestBase.DefaultMetadata.Movie2.Marker4;
+        TestHelpers.verify(commercials[0].start === expected.Start && commercials[0].end === expected.End,
+            `Unexpected commercial marker timings: ${commercials[0].start}-${commercials[0].end}.`);
+        TestHelpers.verify(commercials[0].extra === '', `Expected empty extra data for a commercial, found "${commercials[0].extra}".`);
+    }
+
+    /**
+     * A commercial marker that's exported and then deleted should come back when the export is imported. */
+    async commercialMarkerRoundTrip() {
+        const movie = TestBase.DefaultMetadata.Movie2;
+        await this.#getExportedData(-1);
+        await this.send(PostCommands.DeleteMarker, { id : movie.Marker4.Id });
+
+        const response = await this.#submitImport(-1 /*sectionId*/, MarkerConflictResolution.Ignore);
+        /** @type {Buffer} */
+        const body = await new Promise(resolve => {
+            const chunks = [];
+            response.on('data', chunk => chunks.push(chunk));
+            response.on('end', () => resolve(gunzipSync(Buffer.concat(chunks))));
+        });
+
+        TestHelpers.verify(response.statusCode === 200, `Expected import to succeed, found ${response.statusCode}: ${body.toString()}`);
+        const result = JSON.parse(body.toString());
+        TestHelpers.verify(result.added === 1, `Expected the deleted commercial to be the only marker added, found ${result.added}.`);
+
+        const rows = this.testDb.all(
+            `SELECT text, time_offset AS start, end_time_offset AS end, extra_data FROM taggings
+              WHERE metadata_item_id=? AND tag_id=1 AND text=?;`, [movie.Id, MarkerType.Ad]);
+        TestHelpers.verify(rows.length === 1, `Expected 1 commercial marker after import, found ${rows.length}.`);
+        TestHelpers.verify(rows[0].start === movie.Marker4.Start && rows[0].end === movie.Marker4.End,
+            `Unexpected commercial marker timings: ${rows[0].start}-${rows[0].end}.`);
+        TestHelpers.verify(rows[0].extra_data === null, `Expected NULL extra_data for a commercial, found "${rows[0].extra_data}".`);
+    }
+
+    /**
+     * Plex can create markers that overlap each other. If an imported marker is identical to an existing
+     * marker, existing markers that overlap it shouldn't be touched, regardless of the resolve type. */
+    async identicalOverwriteImportKeepsOverlappingMarkers() {
+        await this.#identicalImportWithOverlap(MarkerConflictResolution.Overwrite);
+    }
+
+    /** Like identicalOverwriteImportKeepsOverlappingMarkers, but with the merge resolution. */
+    async identicalMergeImportKeepsOverlappingMarkers() {
+        await this.#identicalImportWithOverlap(MarkerConflictResolution.Merge);
+    }
+
+    /** Like identicalOverwriteImportKeepsOverlappingMarkers, but with the ignore resolution. */
+    async identicalIgnoreImportKeepsOverlappingMarkers() {
+        await this.#identicalImportWithOverlap(MarkerConflictResolution.Ignore);
+    }
+
+    /**
+     * Import a marker that's identical to an existing marker that has other markers overlapping it.
+     * @param {number} resolveType */
+    async #identicalImportWithOverlap(resolveType) {
+        const ep = TestBase.DefaultMetadata.Show1.Season1.Episode2;
+        const insertOverlap = (start, end, index) => this.testDb.run(`INSERT INTO taggings
+            (metadata_item_id, tag_id, \`index\`, text, time_offset, end_time_offset, thumb_url, created_at, extra_data)
+            VALUES (?, 1, ?, 'commercial', ?, ?, '', (strftime('%s','now')), NULL);`, [ep.Id, index, start, end]);
+        const markerCount = () => this.testDb.get(
+            'SELECT COUNT(*) AS count FROM taggings WHERE metadata_item_id=? AND tag_id=1;', [ep.Id]).count;
+
+        insertOverlap(ep.Marker1.Start - 5000, ep.Marker1.Start + 5000, 0);
+        insertOverlap(ep.Marker1.End - 5000, ep.Marker1.End + 5000, 2);
+
+        const importData = [['intro', ep.Marker1.Start, ep.Marker1.End, undefined, 1000, ExtraData.Intro, '3']];
+        const result = await this.#importInternal(importData, 1 /*sectionId*/, resolveType);
+        this.#verifyImportResultValues(result, {
+            added : 0,
+            identical : 1,
+            deleted : 0,
+            modified : 0,
+            ignored : 0
+        });
+
+        TestHelpers.verify(markerCount() === 3, `Expected all 3 markers to remain, found ${markerCount()}.`);
+    }
+
+    /**
+     * If imported markers A, B, and C form a chain (A overlaps B, B overlaps C, but A doesn't overlap C),
+     * only B should be ignored when we aren't merging. */
+    async importChainedOverlapIgnore() {
+        const importData = [
+            ['intro', 0, 10000, undefined, 1000, ExtraData.Intro, '6'],
+            ['intro', 5000, 20000, undefined, 1000, ExtraData.Intro, '6'],
+            ['intro', 15000, 30000, undefined, 1000, ExtraData.Intro, '6'],
+        ];
+
+        const result = await this.#importInternal(importData, 1 /*sectionId*/, MarkerConflictResolution.Ignore);
+        this.#verifyImportResultValues(result, {
+            added : 2,
+            identical : 0,
+            deleted : 0,
+            modified : 0,
+            ignored : 1
+        });
+
+        const episodeId = TestBase.DefaultMetadata.Show1.Season2.Episode1.Id;
+        const markers = (await this.send(PostCommands.Query, { keys : episodeId }))[episodeId];
+        TestHelpers.verify(markers.length === 2, `Expected 2 markers after import, found ${markers.length}.`);
+        TestHelpers.verify(markers[0].start === 0 && markers[0].end === 10000,
+            `Unexpected first marker ${markers[0].start}-${markers[0].end}`);
+        TestHelpers.verify(markers[1].start === 15000 && markers[1].end === 30000,
+            `Unexpected second marker ${markers[1].start}-${markers[1].end}`);
+    }
+
+    /**
+     * If imported markers form a chain of overlapping markers, a merge should result in a single marker that spans all of them. */
+    async importChainedOverlapMerge() {
+        const importData = [
+            ['intro', 0, 10000, undefined, 1000, ExtraData.Intro, '6'],
+            ['intro', 5000, 20000, undefined, 1000, ExtraData.Intro, '6'],
+            ['intro', 15000, 30000, undefined, 1000, ExtraData.Intro, '6'],
+        ];
+
+        const result = await this.#importInternal(importData, 1 /*sectionId*/, MarkerConflictResolution.Merge);
+        this.#verifyImportResultValues(result, {
+            added : 1,
+            identical : 0,
+            deleted : 0,
+            modified : 0,
+            ignored : 2
+        });
+
+        const episodeId = TestBase.DefaultMetadata.Show1.Season2.Episode1.Id;
+        const markers = (await this.send(PostCommands.Query, { keys : episodeId }))[episodeId];
+        TestHelpers.verify(markers.length === 1, `Expected 1 marker after import, found ${markers.length}.`);
+        TestHelpers.verify(markers[0].start === 0 && markers[0].end === 30000,
+            `Unexpected merged marker ${markers[0].start}-${markers[0].end}`);
     }
 
     /**
