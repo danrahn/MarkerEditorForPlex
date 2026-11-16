@@ -919,7 +919,7 @@ class SettingsManager {
         this.#themeQuery = window.matchMedia('(prefers-color-scheme: dark)');
         if (!this.isThemeUserSet()) {
             // Theme wasn't set by the user, make sure it matches the system theme if possible.
-            this.#settings.theme.dark = this.#themeQuery !== 'not all' && this.#themeQuery.matches;
+            this.#settings.theme.dark = this.#themeQuery.media !== 'not all' && this.#themeQuery.matches;
         }
 
         const styleNode = (link, addListener=false) => {
@@ -963,7 +963,7 @@ class SettingsManager {
         this.toggleTheme(this.isDarkTheme(), this.isThemeUserSet());
 
         // After initialization, start the system theme listener.
-        this.#themeQuery.addEventListener('change', this.#onSystemThemeChanged);
+        this.#themeQuery.addEventListener('change', e => this.#onSystemThemeChanged(e));
 
         if (settingsButton) {
             // Load the real SVG icon for the placeholder index.html help/settings icon
@@ -1081,13 +1081,17 @@ class SettingsManager {
             return false;
         }
 
-        if (manual) {
-            this.#settings.theme.dark = isDark;
-            this.#settings.theme.userSet = true;
-            this.#settings.save();
-        } else if (this.#settings.theme.userSet) {
+        if (!manual && this.#settings.theme.userSet) {
             // System theme change, but the user has manually set the theme.
             return false;
+        }
+
+        // Always keep track of the current theme, even if we're just following the system theme.
+        // Otherwise a manual toggle after a system theme change looks like a no-op.
+        this.#settings.theme.dark = isDark;
+        if (manual) {
+            this.#settings.theme.userSet = true;
+            this.#settings.save();
         }
 
         Log.info(`Changing application theme to ${isDark ? 'Dark' : 'Light'}.`);
