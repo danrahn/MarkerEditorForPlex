@@ -316,6 +316,14 @@ class PlexClientStateManager {
             return;
         }
 
+        // Update the show's data before any season rows, since the active season
+        // has its own show title row that's refreshed alongside the season.
+        if (response.mainData) {
+            show.show().setBreakdownFromRaw(response.mainData);
+        } else {
+            Log.warn(`PlexClientState::UpdateNonActiveBreakdown: Unable to find show breakdown data for ${show.show().metadataId}`);
+        }
+
         for (const seasonRow of seasons) {
             const newBreakdown = response.seasonData[seasonRow.season().metadataId];
             if (!newBreakdown) {
@@ -326,12 +334,6 @@ class PlexClientStateManager {
 
             seasonRow.season().setBreakdownFromRaw(newBreakdown);
             seasonRow.updateMarkerBreakdown();
-        }
-
-        if (response.mainData) {
-            show.show().setBreakdownFromRaw(response.mainData);
-        } else {
-            Log.warn(`PlexClientState::UpdateNonActiveBreakdown: Unable to find show breakdown data for ${show.show().metadataId}`);
         }
 
         show.updateMarkerBreakdown();
