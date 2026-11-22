@@ -373,6 +373,34 @@ FROM taggings
 
     /** Whether marker changes should also rewrite media_parts.extra_data (effective value, not just the config setting). */
     shouldWriteExtraData() { return !!this.#writeExtraData && !ExtraData.isLegacy; }
+
+    /**
+     * Rewrite the marker data stored in media_parts.extra_data so it matches the current markers of the given
+     * items. No-op if writeExtraData isn't enabled. This never throws, since it's called after the markers
+     * themselves have already been changed, and failing here shouldn't fail (or hide) the main operation.
+     * @param {Iterable<number|string>} metadataIds Ids of the episodes/movies whose markers changed. */
+    syncExtraData(metadataIds) {
+        if (!this.shouldWriteExtraData()) {
+            return;
+        }
+
+        try {
+            const transaction = new TransactionBuilder(this.#database);
+            const ids = new Set(Array.from(metadataIds, id => parseInt(id)).filter(id => !isNaN(id)));
+            for (const metadataId of ids) {
+                const markers = this.getBaseTypeMarkers(metadataId);
+                for (const extraData of new MediaAnalysisWriter(metadataId, this.#database).getExtraData(markers)) {
+                    transaction.addStatement(extraData.query, extraData.parameters);
+                }
+            }
+
+            if (!transaction.empty()) {
+                transaction.exec();
+            }
+        } catch (err) {
+            Log.error(err.message, 'Markers were updated, but media part extra_data could not be');
+        }
+    }
     checkWriteExtraData(writeExtraData) {
         if (writeExtraData && (ExtraData.isLegacy || !(MediaAnalysisWriter.hasExpectedData(this.#database)))) {
             this.#writeExtraData = false;
@@ -965,14 +993,11 @@ ORDER BY e.\`index\` ASC;`;
             markerType,
             final);
 
-        if (this.#writeExtraData) {
-            this.#addRewriteStatement(transaction, metadataId, allMarkers);
-        }
-
         transaction.exec();
 
         // Insert succeeded, update indexes of other markers if necessary
         this.reindex(metadataId);
+        this.syncExtraData([metadataId]);
 
         const newMarker = this.#getNewMarker(metadataId, startMs, endMs, typeInfo.metadata_type);
         return { allMarkers, newMarker };
@@ -1037,20 +1062,6 @@ ORDER BY e.\`index\` ASC;`;
         }
 
         transaction.addStatement(addQuery, parameters);
-    }
-
-    /**
-     * @param {TransactionBuilder} transaction
-     * @param {number} metadataId
-     * @param {MarkerData[]} allMarkers */
-    #addRewriteStatement(transaction, metadataId, allMarkers) {
-        if (ExtraData.isLegacy || !this.#writeExtraData) {
-            return;
-        }
-
-        for (const extraData of new MediaAnalysisWriter(metadataId, this.#database).getExtraData(allMarkers)) {
-            transaction.addStatement(extraData.query, extraData.parameters);
-        }
     }
 
     /**
@@ -1315,6 +1326,15 @@ ORDER BY e.\`index\` ASC;`;
 
         Log.verbose('Successfully restored markers to Plex database');
 
+        const changedItems = new Set([...toDelete, ...Object.values(toModify).map(m => m.marker)].map(m => m.parent_id));
+        for (const [baseItemId, markers] of Object.entries(existingMarkers)) {
+            if (markers.some(marker => !marker.existing())) {
+                changedItems.add(baseItemId);
+            }
+        }
+
+        this.syncExtraData(changedItems);
+
         // All markers were added successfully. Now query them all to return back to the backup manager
         // so it can update caches accordingly.
         // If this throws, the server really should restart. We added the markers successfully,
@@ -1429,9 +1449,10 @@ ORDER BY e.\`index\` ASC;`;
      * @param {number} final Whether this Credits marker goes to the end of the media item.
      * @returns {void} */
     editMarker(markerId, index, startMs, endMs, markerType, final) {
-        return this.#database.run(
+        this.#database.run(
             'UPDATE taggings SET `index`=?, text=?, time_offset=?, end_time_offset=?, extra_data=? WHERE id=?;',
             [index, markerType, startMs, endMs, ExtraData.get(markerType, final), markerId]);
+        this.syncExtraData(this.#parentIdsFromMarkerIds([markerId]));
     }
 
     /**
@@ -1439,7 +1460,9 @@ ORDER BY e.\`index\` ASC;`;
      * @param {number} markerId
      * @returns {void} */
     deleteMarker(markerId) {
-        return this.#database.run('DELETE FROM taggings WHERE id=?;', [markerId]);
+        const parentIds = this.#parentIdsFromMarkerIds([markerId]);
+        this.#database.run('DELETE FROM taggings WHERE id=?;', [markerId]);
+        this.syncExtraData(parentIds);
     }
 
     /**
@@ -1548,6 +1571,7 @@ ORDER BY e.\`index\` ASC;`;
         }
 
         transaction.exec();
+        this.syncExtraData(episodeIds);
         const newMarkers = this.getMarkersForItems(episodeIds);
         // No ignored markers, no need to prune
         if (newMarkers.length === expectedShifts) {
@@ -1608,7 +1632,33 @@ ORDER BY e.\`index\` ASC;`;
             transaction.addStatement(`DELETE FROM taggings WHERE id=?;`, [marker.id]);
         }
 
-        return transaction.exec();
+        const parentIds = this.#parentIdsFromMarkerIds(markers.map(marker => marker.id));
+        transaction.exec();
+        this.syncExtraData(parentIds);
+    }
+
+    /**
+     * Retrieve the ids of the episodes/movies that the given markers belong to.
+     * @param {number[]} markerIds
+     * @returns {number[]} */
+    #parentIdsFromMarkerIds(markerIds) {
+        // Don't bother with the query if we aren't going to use the result.
+        if (!this.shouldWriteExtraData()) {
+            return [];
+        }
+
+        const ids = markerIds.map(id => parseInt(id)).filter(id => !isNaN(id));
+        const parentIds = new Set();
+        const chunkSize = 500;
+        for (let i = 0; i < ids.length; i += chunkSize) {
+            const chunk = ids.slice(i, i + chunkSize);
+            const rows = this.#database.all(
+                `SELECT DISTINCT metadata_item_id AS id FROM taggings WHERE tag_id=? AND id IN (${chunk.join(',')});`,
+                [this.#markerTagId]);
+            rows.forEach(row => parentIds.add(row.id));
+        }
+
+        return Array.from(parentIds);
     }
 
     /**
@@ -1814,6 +1864,8 @@ ORDER BY e.\`index\` ASC;`;
         Object.values(episodeMarkerMap).forEach(eg => eg.existingMarkers = []);
 
         transaction.exec();
+        // isAdd is only set (to true or false) for episodes that we actually changed.
+        this.syncExtraData(Object.keys(episodeMarkerMap).filter(eid => episodeMarkerMap[eid].isAdd !== undefined));
         const adjustedMarkers = (this.reindex(metadataId)).markers;
         for (const marker of adjustedMarkers) {
             const markerData = new MarkerData(marker);
@@ -1875,9 +1927,16 @@ WHERE metadata_item_id in (SELECT id FROM metadata_items WHERE library_section_i
     AND tag_id=?
     AND (${markerTypeFilter});`;
 
+        // If we're also keeping media_parts in sync, we need to know which items are affected before deleting anything.
+        const affectedItems = this.shouldWriteExtraData() ? this.#database.all(
+            `SELECT DISTINCT taggings.metadata_item_id AS id FROM taggings
+             INNER JOIN metadata_items m ON m.id=taggings.metadata_item_id
+             ${whereClause};`, params).map(row => row.id) : [];
+
         Log.info(`Attempting to delete ${deleteCount} markers for section ${section}.`);
         Log.tmi(params, deleteQuery + `\nParams`);
         this.#database.run(deleteQuery, params);
+        this.syncExtraData(affectedItems);
         return deleteCount;
     }
 

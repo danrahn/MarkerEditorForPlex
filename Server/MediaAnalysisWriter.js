@@ -17,6 +17,14 @@ const AttributeKeys = {
 };
 
 /**
+ * URL-encode the given value the same way Plex does for extra_data's 'url' field, which is
+ * stricter than encodeURIComponent - only alphanumeric characters, '-', '_', and '~' are left as-is.
+ * @param {string|number} value */
+function plexUrlEncode(value) {
+    return encodeURIComponent(value).replace(/[!'()*.]/g, c => '%' + c.charCodeAt(0).toString(16).toUpperCase());
+}
+
+/**
  * Parse and validate the given raw extra_data JSON string, returning the given key attribute within the JSON.
  * @param {string} raw
  * @param {string} key */
@@ -284,9 +292,12 @@ INNER JOIN metadata_items b ON media_items.metadata_item_id=b.id WHERE b.id=?;`;
     #setCreditData(markers, extraData) {
         const credits = markers.filter(m => m.marker_type === MarkerType.Credits);
         if (credits.length === 0) {
+            // Unlike intros, an item without credits still has a skeleton object.
             extraData[AttributeKeys.Credits] = {
-                attributeName : 'credits',
-                version : 4,
+                MediaPartMarkersArray : {
+                    attributeName : 'credits',
+                    version : 4,
+                }
             };
             return;
         }
@@ -317,7 +328,7 @@ INNER JOIN metadata_items b ON media_items.metadata_item_id=b.id WHERE b.id=?;`;
      * @param {RawMarkerData[]} markers
      * @param {Object} extraData */
     #setAdData(markers, extraData) {
-        const ads = markers.filter(m => m.marker_type === MarkerType.Ads);
+        const ads = markers.filter(m => m.marker_type === MarkerType.Ad);
         if (ads.length === 0) {
             // Small sample size, but based on my database, if there are no ad markers,
             // there is no pv:commercial attribute. Interesting that each marker type
@@ -337,7 +348,7 @@ INNER JOIN metadata_items b ON media_items.metadata_item_id=b.id WHERE b.id=?;`;
             }
         };
 
-        extraData[AttributeKeys.Ads] = JSON.stringify(adData);
+        extraData[AttributeKeys.Ads] = adData;
     }
 
     /**
@@ -352,7 +363,7 @@ INNER JOIN metadata_items b ON media_items.metadata_item_id=b.id WHERE b.id=?;`;
                 extraData[key] = JSON.stringify(value);
             }
 
-            url += `&${encodeURIComponent(key)}=${encodeURIComponent(extraData[key])}`;
+            url += `&${plexUrlEncode(key)}=${plexUrlEncode(extraData[key])}`;
         }
 
         extraData.url = url.substring(1);

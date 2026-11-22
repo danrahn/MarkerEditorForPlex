@@ -16,6 +16,7 @@ import ConfigBootstrapTest from './TestClasses/ConfigBootstrapTest.js';
 import ConfigTest from './TestClasses/ConfigTest.js';
 import DeleteAllTest from './TestClasses/DeleteAllTest.js';
 import DetachedModeTest from './TestClasses/DetachedModeTest.js';
+import ExtraDataTest from './TestClasses/ExtraDataTest.js';
 import ImageTest from './TestClasses/ImageTest.js';
 import ImportExportTest from './TestClasses/ImportExportTest.js';
 import LifecycleTest from './TestClasses/LifecycleTest.js';
@@ -89,6 +90,7 @@ class TestRunner {
         DeleteAllTest,
         ClientTests,
         DetachedModeTest,
+        ExtraDataTest,
         ImportExportTest,
         LifecycleTest,
         ChapterTest,

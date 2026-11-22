@@ -52,6 +52,7 @@ class ImportExportTest extends TestBase {
             this.identicalIgnoreImportKeepsOverlappingMarkers,
             this.importChainedOverlapIgnore,
             this.importChainedOverlapMerge,
+            this.importWritesExtraData,
         ];
     }
 
@@ -506,6 +507,53 @@ class ImportExportTest extends TestBase {
         TestHelpers.verify(markers.length === 1, `Expected 1 marker after import, found ${markers.length}.`);
         TestHelpers.verify(markers[0].start === 0 && markers[0].end === 30000,
             `Unexpected merged marker ${markers[0].start}-${markers[0].end}`);
+    }
+
+    /**
+     * Imported markers should also be written to the item's media parts if writeExtraData is enabled. */
+    async importWritesExtraData() {
+        const restoreLegacyExtraData = this.useModernExtraData();
+        const setWriteExtraData = async enabled => {
+            const config = await this.send(PostCommands.GetConfig);
+            config.writeExtraData.value = enabled;
+            const result = await this.sendBody(PostCommands.SetConfig, { config : JSON.stringify(config) });
+            TestHelpers.verify(result.success && result.config.writeExtraData.value === enabled,
+                `Expected writeExtraData to be ${enabled}, found ${JSON.stringify(result.config?.writeExtraData)}.`);
+        };
+
+        await setWriteExtraData(true);
+        try {
+            // DefaultMetadata.Show1.Season2.Episode1
+            const importData = [
+                ['intro', 0, 10000, undefined, 1000, ExtraData.Intro, '6'],
+                ['credits', 560000, 600000, 1002, 1000, ExtraData.CreditsFinal, '6'],
+            ];
+
+            const result = await this.#importInternal(importData, 1 /*sectionId*/, MarkerConflictResolution.Overwrite);
+            TestHelpers.verify(result.added === 2, `Expected 2 markers to be imported, found ${result.added}.`);
+
+            const episodeId = TestBase.DefaultMetadata.Show1.Season2.Episode1.Id;
+            const parts = this.testDb.all(`SELECT mp.extra_data, mi.metadata_item_id FROM media_parts mp
+                INNER JOIN media_items mi ON mp.media_item_id=mi.id;`);
+            for (const part of parts) {
+                const data = JSON.parse(part.extra_data);
+                if (part.metadata_item_id !== episodeId) {
+                    TestHelpers.verify(!('pv:intros' in data),
+                        `Expected item ${part.metadata_item_id} to be untouched, found ${part.extra_data}`);
+                    continue;
+                }
+
+                const intros = '{"MediaPartMarkersArray":{"attributeName":"intros","version":5,' +
+                    '"MediaPartMarker":[{"startTimeOffset":0,"endTimeOffset":10000}]}}';
+                const credits = '{"MediaPartMarkersArray":{"attributeName":"credits","version":4,' +
+                    '"MediaPartMarker":[{"startTimeOffset":560000,"endTimeOffset":600000,"final":true}]}}';
+                TestHelpers.verify(data['pv:intros'] === intros, `Unexpected intro data: ${data['pv:intros']}`);
+                TestHelpers.verify(data['pv:credits'] === credits, `Unexpected credits data: ${data['pv:credits']}`);
+            }
+        } finally {
+            await setWriteExtraData(false);
+            restoreLegacyExtraData();
+        }
     }
 
     /**
