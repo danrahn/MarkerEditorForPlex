@@ -128,45 +128,59 @@ export class PathMappingsTable {
                 return;
             }
 
-            // pathMappings validation is the only response where we expect an encoded JSON response on error.
-            /** @type {{ row: number, fromError?: string, toError?: string }[]} */
-            let validationErrors;
-            try {
-                validationErrors = JSON.parse(result.invalidMessage);
-            } catch (ex) {
-                const message = `Could not validate path mappings - invalid request: "${result.invalidMessage}"`;
-                errorToast(message, 5000);
-                this.#table.classList.add('invalid');
-                Tooltip.setTooltip(this.#table, message);
-                return;
-            }
-
-            Log.assert(validationErrors.length <= realMappings.length);
-            for (const validationError of validationErrors) {
-                const row = realMappings[validationError.row];
-                if (validationError.fromError) {
-                    const fromInput = $$('input', row.children[0]);
-                    Tooltip.setTooltip(fromInput, validationError.fromError);
-                    fromInput.classList.add('invalid');
-                    if (document.activeElement === fromInput) {
-                        fromInput.blur();
-                        fromInput.focus();
-                    }
-                }
-
-                if (validationError.toError) {
-                    const toInput = $$('input', row.children[1]);
-                    Tooltip.setTooltip(toInput, validationError.toError);
-                    toInput.classList.add('invalid');
-                    if (document.activeElement === toInput) {
-                        toInput.blur();
-                        toInput.focus();
-                    }
-                }
-            }
+            this.showValidationErrors(result.invalidMessage);
         } catch (ex) {
             errorToast(`Could not validate path mappings: ${errorMessage(ex)}`, 5000);
             this.#table.classList.add('invalid');
+        }
+    }
+
+    /**
+     * Highlight the individual paths that failed server-side validation.
+     * @param {string} invalidMessage The validation result from the server. pathMappings validation
+     *                                is the only response where we expect an encoded JSON response on error. */
+    showValidationErrors(invalidMessage) {
+        /** @type {HTMLTableRowElement[]} */
+        const realMappings = Array.from($('.realPathMapping', this.#table) || []);
+
+        /** @type {{ row: number, fromError?: string, toError?: string }[]} */
+        let validationErrors;
+        try {
+            validationErrors = JSON.parse(invalidMessage);
+        } catch (ex) {
+            const message = `Could not validate path mappings - invalid request: "${invalidMessage}"`;
+            errorToast(message, 5000);
+            this.#table.classList.add('invalid');
+            Tooltip.setTooltip(this.#table, message);
+            return;
+        }
+
+        Log.assert(validationErrors.length <= realMappings.length);
+        for (const validationError of validationErrors) {
+            const row = realMappings[validationError.row];
+            if (!row) {
+                continue;
+            }
+
+            if (validationError.fromError) {
+                const fromInput = $$('input', row.children[0]);
+                Tooltip.setTooltip(fromInput, validationError.fromError);
+                fromInput.classList.add('invalid');
+                if (document.activeElement === fromInput) {
+                    fromInput.blur();
+                    fromInput.focus();
+                }
+            }
+
+            if (validationError.toError) {
+                const toInput = $$('input', row.children[1]);
+                Tooltip.setTooltip(toInput, validationError.toError);
+                toInput.classList.add('invalid');
+                if (document.activeElement === toInput) {
+                    toInput.blur();
+                    toInput.focus();
+                }
+            }
         }
     }
 

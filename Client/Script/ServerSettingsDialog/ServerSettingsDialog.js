@@ -1172,7 +1172,14 @@ class ServerSettingsDialog {
                 }
 
                 input?.classList.add(invalidClass);
-                Tooltip.setTooltip(input, tt);
+                if (setting === ServerSettings.PathMappings) {
+                    // The message is a JSON list of per-path errors. Don't show that as-is, highlight the bad paths instead.
+                    Tooltip.setTooltip(input, 'One or more paths are invalid.');
+                    this.#pathMappings.showValidationErrors(configSetting.invalidMessage);
+                } else {
+                    Tooltip.setTooltip(input, tt);
+                }
+
                 if (wasValid && !allValid) {
                     flashBackground(applyBtn, Theme.getHex(ThemeColors.Red, 8), 2000);
                 }
