@@ -108,12 +108,15 @@
     border: 1px solid var(--theme-border);
   }
 
-  & .detachedPendingContainer {
-    margin-top: 12px;
+  & .detachedModeScrollBody {
     flex: 1 1 auto;
     min-height: 0; /* allow flex child to shrink so overflow-y can scroll */
     overflow-y: auto;
     padding-right: 4px;
+  }
+
+  & .detachedPendingContainer {
+    margin-top: 12px;
   }
 
   & .detachedPendingEmpty {

@@ -298,18 +298,22 @@ class DetachedModeManager {
             this.#summaryRow(this.#summaryLabelWithTooltip('Conflicts', conflictTooltip), conflictCount),
             this.#summaryRow(this.#summaryLabelWithTooltip('Potential ID Remaps', remapTooltip), remapCount));
 
-        overlayBody.appendChild(summary);
+        // Everything between the header and the action buttons scrolls as a single unit. Only letting the
+        // pending changes scroll leaves it with little to no room on smaller screens, especially with conflicts.
+        const scrollBody = $div({ class : 'detachedModeScrollBody' });
+        scrollBody.appendChild(summary);
         if (conflicts.length > 0) {
-            overlayBody.appendChild(this.#buildConflictsView(conflicts));
+            scrollBody.appendChild(this.#buildConflictsView(conflicts));
         }
 
         if (this.#hasUndoneChanges) {
-            overlayBody.appendChild($div(
+            scrollBody.appendChild($div(
                 { class : 'detachedModeHint detachedUndoHint' },
                 'Some changes were undone. Open marker tables won\'t reflect that until the page is reloaded.'));
         }
 
-        overlayBody.appendChild(this.#buildPendingChangesView());
+        scrollBody.appendChild(this.#buildPendingChangesView());
+        overlayBody.appendChild(scrollBody);
         overlayBody.appendChild($div(
             { class : 'detachedModeHint' },
             'Use Commit to apply all staged changes to live data, Discard to throw them away, or Undo on specific rows.'));
