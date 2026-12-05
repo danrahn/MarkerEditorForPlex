@@ -13,6 +13,7 @@ const detachedStatus = vi.fn();
 const detachedCommitPreview = vi.fn();
 const detachedUndoChange = vi.fn();
 const detachedCommit = vi.fn();
+const detachedDiscard = vi.fn();
 let overlayBuild;
 let overlayReplace;
 
@@ -22,6 +23,7 @@ async function loadModule() {
     detachedCommitPreview.mockReset();
     detachedUndoChange.mockReset();
     detachedCommit.mockReset();
+    detachedDiscard.mockReset();
     overlayBuild = vi.fn().mockResolvedValue(undefined);
     overlayReplace = vi.fn();
     detachedStatus.mockResolvedValue({ active : false, mode : 'live', forkDatabasePath : null });
@@ -34,7 +36,7 @@ async function loadModule() {
             detachedStatus : detachedStatus,
             detachedCommitPreview : detachedCommitPreview,
             detachedStart : vi.fn(),
-            detachedDiscard : vi.fn(),
+            detachedDiscard : detachedDiscard,
             detachedCommit : detachedCommit,
             detachedUndoChange : detachedUndoChange,
         },
@@ -42,11 +44,12 @@ async function loadModule() {
 
     vi.doMock('../../Client/Script/ButtonCreator.js', () => ({
         default : {
-            fullButton : (text, _icon, _color, _onClick, options={}) => {
+            fullButton : (text, _icon, _color, onClick, options={}) => {
                 const btn = document.createElement('button');
                 btn.textContent = text;
                 if (options.id) btn.id = options.id;
                 if (options.class) btn.className = options.class;
+                btn.addEventListener('click', e => onClick(e, btn));
                 return btn;
             },
             dynamicButton : (text, _icon, _color, onClick, options={}) => {
@@ -71,6 +74,7 @@ async function loadModule() {
             build : (...args) => overlayBuild(...args),
             replace : (...args) => overlayReplace(...args),
             dismiss : vi.fn(),
+            show : vi.fn().mockResolvedValue(undefined),
         },
     }));
 
@@ -295,6 +299,30 @@ describe('DetachedModeManager (overlay)', () => {
         for (const call of detachedCommitPreview.mock.calls) {
             expect(call[0]).toBe(false);
         }
+    });
+
+    it('requires a second click to discard pending changes', async () => {
+        detachedCommitPreview.mockResolvedValue(previewWith([pendingAdd]));
+        detachedDiscard.mockResolvedValue({ success : true });
+
+        const content = await openOverlay(false /*includePreview*/);
+        const discard = content.querySelector('#discardDetachedButton');
+        discard.click();
+        await new Promise(resolve => { setTimeout(resolve, 0); });
+        expect(detachedDiscard).not.toHaveBeenCalled();
+        expect(discard.textContent).toBe('Confirm Discard');
+
+        discard.click();
+        await vi.waitFor(() => expect(detachedDiscard).toHaveBeenCalledTimes(1));
+    });
+
+    it('discards immediately when there are no pending changes', async () => {
+        detachedCommitPreview.mockResolvedValue(previewWith([]));
+        detachedDiscard.mockResolvedValue({ success : true });
+
+        const content = await openOverlay(false /*includePreview*/);
+        content.querySelector('#discardDetachedButton').click();
+        await vi.waitFor(() => expect(detachedDiscard).toHaveBeenCalledTimes(1));
     });
 
     it('offers a page reload after undoing a change', async () => {

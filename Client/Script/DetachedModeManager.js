@@ -70,6 +70,11 @@ class DetachedModeManager {
      * @type {string} */
     #resolution = DetachedConflictResolution.Merge;
 
+    /**
+     * Whether the user has clicked Discard once, and needs to click again to confirm.
+     * @type {boolean} */
+    #discardArmed = false;
+
     static CreateInstance() {
         if (Instance) {
             Log.warn('DetachedModeManager.CreateInstance called, but an instance already exists.');
@@ -322,6 +327,7 @@ class DetachedModeManager {
 
     #buildButtons() {
         const buttons = [];
+        this.#discardArmed = false;
         if (this.#status.active) {
             const hasKnownPending = !!(this.#preview || this.#nonInvasivePreview);
             const hasChanges = hasKnownPending ? this.#pendingChangeCount() > 0 : true;
@@ -728,6 +734,18 @@ class DetachedModeManager {
      * @param {Event} _e
      * @param {HTMLDivElement} btn */
     async #startDiscard(_e, btn) {
+        // Discarding can throw away a lot of work, and can't be undone. Unless
+        // we know there's nothing to lose, make the user confirm with a second click.
+        const hasKnownPending = !!(this.#preview || this.#nonInvasivePreview);
+        const nothingToLose = hasKnownPending && this.#pendingChangeCount() === 0;
+        if (!nothingToLose && !this.#discardArmed) {
+            this.#discardArmed = true;
+            ButtonCreator.setText(btn, 'Confirm Discard');
+            Tooltip.setTooltip(btn, 'All staged changes will be lost, and this cannot be undone. Click again to confirm.');
+            return;
+        }
+
+        this.#discardArmed = false;
         try {
             ButtonCreator.setIcon(btn, Icons.Loading, ThemeColors.Red);
             await ServerCommands.detachedDiscard();
