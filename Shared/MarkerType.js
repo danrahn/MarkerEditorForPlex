@@ -20,6 +20,11 @@ const MarkerType = {
 };
 
 /**
+ * Retrieve the user-facing name of the given marker type (e.g. 'commercial' is shown as 'Ad').
+ * @param {string} markerType */
+const markerTypeName = markerType => Object.keys(MarkerType).find(k => MarkerType[k] === markerType) ?? markerType;
+
+/**
  * Known marker types, as OR-able values
  * @enum */
 const MarkerEnum = {
@@ -50,4 +55,4 @@ const MarkerEnum = {
     }
 };
 
-export { MarkerEnum, MarkerType, supportedMarkerType };
+export { MarkerEnum, MarkerType, markerTypeName, supportedMarkerType };

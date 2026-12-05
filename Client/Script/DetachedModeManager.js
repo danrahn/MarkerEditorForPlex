@@ -12,6 +12,7 @@ import { errorResponseOverlay } from './ErrorHandling.js';
 import { flashBackground } from './AnimationHelpers.js';
 import { getSvgIcon } from './SVGHelper.js';
 import Icons from './Icons.js';
+import { markerTypeName } from '/Shared/MarkerType.js';
 import Overlay from './Overlay.js';
 import { ServerCommands } from './Commands.js';
 import { TableElements } from 'MarkerTable';
@@ -529,7 +530,9 @@ class DetachedModeManager {
         const row = $tr({ id : `detachedPendingRow_${change.markerId}_${change.operation}` });
         const operation = $span(this.#operationLabel(change.operation));
         if (change.operation === 'edit' && change.oldStart !== null) {
-            const typeChange = change.oldMarkerType && change.oldMarkerType !== change.markerType ? `${change.oldMarkerType}, ` : '';
+            const typeChange = change.oldMarkerType && change.oldMarkerType !== change.markerType ?
+                `${markerTypeName(change.oldMarkerType)}, ` :
+                '';
             Tooltip.setTooltip(operation,
                 `Previously: ${typeChange}${msToHms(change.oldStart)} - ` +
                 `${msToHms(change.oldEnd)}`,
@@ -537,7 +540,7 @@ class DetachedModeManager {
         }
 
         row.appendChild($td(operation));
-        row.appendChild($td(change.markerType));
+        row.appendChild($td(markerTypeName(change.markerType)));
 
         if (sectionType === SectionType.TV) {
             row.appendChild($td(this.#episodeCode(change), { class : 'centeredColumn' }));

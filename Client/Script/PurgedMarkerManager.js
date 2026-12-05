@@ -21,6 +21,7 @@ import ButtonCreator from './ButtonCreator.js';
 import { CustomEvents } from './CustomEvents.js';
 import { getSvgIcon } from './SVGHelper.js';
 import Icons from './Icons.js';
+import { markerTypeName } from '/Shared/MarkerType.js';
 import Overlay from './Overlay.js';
 import { PlexClientState } from './PlexClientState.js';
 import { ServerCommands } from './Commands.js';
@@ -326,7 +327,8 @@ class PurgeRow {
 
     /** @returns {HTMLElement} */
     markerTypeColumn() {
-        const markerType = $span(this.markerAction().marker_type);
+        // Use the same display names as the regular marker table (Intro/Credits/Ad)
+        const markerType = $span(markerTypeName(this.markerAction().marker_type));
         if (!this.markerAction().incompleteDetached) {
             return markerType;
         }
