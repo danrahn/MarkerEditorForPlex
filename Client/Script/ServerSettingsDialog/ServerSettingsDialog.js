@@ -664,13 +664,16 @@ class ServerSettingsDialog {
 
         if (value) {
             if (this.#initialValues.authEnabled.value) {
+                // The password confirmation is only shown when disabling auth that's currently enabled.
                 slideUp(disableConfirmHolder, 250, () => {
                     disableConfirmHolder.classList.add('hidden');
                 });
-
-                authSettings.classList.remove('hidden');
-                slideDown(authSettings, authSettings.getBoundingClientRect().height + 'px', 250);
             }
+
+            // Always show the sub-settings, otherwise there's no way to set a
+            // username and password when enabling authentication for the first time.
+            authSettings.classList.remove('hidden');
+            slideDown(authSettings, authSettings.getBoundingClientRect().height + 'px', 250);
         } else {
             if (!$id(EleIds.ChangePassHolder).classList.contains('hidden')) {
                 this.#showHidePasswordUpdate();
@@ -696,6 +699,7 @@ class ServerSettingsDialog {
         const newPass = $id(EleIds.NewPass);
         const confPass = $id(EleIds.ConfPass);
         if (!confPass.value || newPass.value === confPass.value) {
+            newPass.classList.remove('invalid');
             confPass.classList.remove('invalid');
             Tooltip.removeTooltip(e.target);
             if (confPass.value) {
