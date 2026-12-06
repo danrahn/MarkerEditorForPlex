@@ -44,6 +44,8 @@ class QueryTest extends TestBase {
             this.getBreakdownWithoutSeasonsTest,
             this.extendedQueryTest,
             this.getBreakdownForMovieTest,
+            this.getBreakdownWithSeasonsForMovieTest,
+            this.extendedQueryForShowIsBadRequestTest,
             this.getStatsForInvalidSectionTest,
             this.queryWithEmptyKeysReturnsEmptyTest,
             this.queryWithUnknownIdsReturnsEmptyEntriesTest,
@@ -361,6 +363,25 @@ class QueryTest extends TestBase {
             TestHelpers.verify(chapter.name === `part${index}`,
                 `Expected chapter ${index} to be named "part${index}", found "${chapter.name}".`);
         }
+    }
+
+    /**
+     * Asking for season data for a movie should just return the movie's breakdown, as movies don't have seasons. */
+    async getBreakdownWithSeasonsForMovieTest() {
+        const movie = TestBase.DefaultMetadata.Movie2;
+        const breakdown = await this.send(PostCommands.GetBreakdown, { id : movie.Id, includeSeasons : 1 });
+        TestHelpers.verify(!!breakdown.mainData,
+            `Expected breakdown.mainData for movie ${movie.Id}, found ${JSON.stringify(breakdown)}.`);
+        TestHelpers.verify(breakdown.seasonData && Object.keys(breakdown.seasonData).length === 0,
+            `Expected empty season data for a movie, found ${JSON.stringify(breakdown.seasonData)}.`);
+    }
+
+    /**
+     * query_full only makes sense for episodes and movies. Anything else is a bad request, not a server error. */
+    async extendedQueryForShowIsBadRequestTest() {
+        using _expectFailure = new ExpectLog(ConsoleLog.Level.Error);
+        const response = await this.send(PostCommands.FullQuery, { id : TestBase.DefaultMetadata.Show1.Id }, true /*raw*/);
+        await TestHelpers.verifyBadRequest(response, 'query_full with a show id');
     }
 
     /**

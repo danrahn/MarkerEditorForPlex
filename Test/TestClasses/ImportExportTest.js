@@ -53,6 +53,7 @@ class ImportExportTest extends TestBase {
             this.importChainedOverlapIgnore,
             this.importChainedOverlapMerge,
             this.importWritesExtraData,
+            this.importUnknownResolveTypeRejected,
         ];
     }
 
@@ -507,6 +508,14 @@ class ImportExportTest extends TestBase {
         TestHelpers.verify(markers.length === 1, `Expected 1 marker after import, found ${markers.length}.`);
         TestHelpers.verify(markers[0].start === 0 && markers[0].end === 30000,
             `Unexpected merged marker ${markers[0].start}-${markers[0].end}`);
+    }
+
+    /**
+     * An unknown resolve type is a problem with the request, not the server. */
+    async importUnknownResolveTypeRejected() {
+        this.#writeImportDb([['intro', 0, 10000, undefined, 1000, ExtraData.Intro, '6']]);
+        const response = await this.#submitImport(1 /*sectionId*/, 77 /*resolveType*/);
+        await this.#verifyImportError(response, 400, 'import with an unknown resolve type');
     }
 
     /**

@@ -54,6 +54,16 @@ function checkMarkerBounds(startMs, endMs, markerType) {
 }
 
 /**
+ * Ensures the given value is a known BulkMarkerResolveType.
+ * @param {number} resolveType
+ * @throws {ServerError} */
+function checkBulkResolveType(resolveType) {
+    if (!Number.isInteger(resolveType) || resolveType < BulkMarkerResolveType.DryRun || resolveType > BulkMarkerResolveType.Max) {
+        throw new ServerError(`Unknown resolve type "${resolveType}" for bulk add.`, 400);
+    }
+}
+
+/**
  * @param {BulkAddResult} addResult
  * @param {RawMarkerData[]} previousMarkers */
 function bulkAddPostProcess(addResult, previousMarkers) {
@@ -491,6 +501,7 @@ function bulkDelete(metadataId, dryRun, applyTo, ignoredMarkerIds) {
  * @param {number[]} [ignored=[]] List of episode ids to not add markers to.
  * @returns {BulkAddResult} */
 function bulkAdd(markerType, metadataId, start, end, resolveType, ignored=[]) {
+    checkBulkResolveType(resolveType);
     const knownInvalid = start < 0 ? end <= start : (end > 0 && end <= start);
     if (resolveType !== BulkMarkerResolveType.DryRun && knownInvalid) {
         throw new ServerError(`Start cannot be negative or greater than end, found (start: ${start} end: ${end})`, 400);
@@ -518,6 +529,7 @@ function bulkAdd(markerType, metadataId, start, end, resolveType, ignored=[]) {
  * @param {CustomBulkAddMap} newMarkers
  * @param {number} resolveType */
 function bulkAddCustom(metadataId, markerType, newMarkers, resolveType) {
+    checkBulkResolveType(resolveType);
     if (Object.values(MarkerType).indexOf(markerType) === -1) {
         throw new ServerError(`Unknown marker type ${markerType} provided to bulkAdd`, 400);
     }

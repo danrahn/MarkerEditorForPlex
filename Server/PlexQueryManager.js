@@ -788,7 +788,7 @@ ORDER BY e.\`index\` ASC;`;
         }
 
         if (MetadataBaseTypes.indexOf(baseType) === -1) {
-            throw new ServerError(`Attempting to get markers for a base type that isn't actually a base type (${baseType})`, 500);
+            throw new ServerError(`Attempting to get markers for a base type that isn't actually a base type (${baseType})`, 400);
         }
 
         return this.#getMarkersForMetadataItem(metadataId, `taggings.metadata_item_id`, this.#extendedFieldsFromMediaType(baseType));

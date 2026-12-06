@@ -247,11 +247,11 @@ WHERE t.tag_id=$tagId`;
      * @param {number} resolveType */
     static async importDatabase(database, sectionId, resolveType) {
         if (!database.filename) {
-            throw new ServerError(`importDatabase: no filename provided for database`);
+            throw new ServerError(`importDatabase: no filename provided for database`, 400);
         }
 
         if (Object.keys(MarkerConflictResolution).filter(k => MarkerConflictResolution[k] === resolveType).length === 0) {
-            throw new ServerError(`importDatabase: resolveType must be a MarkerConflictResolution type, found ${resolveType}`);
+            throw new ServerError(`importDatabase: resolveType must be a MarkerConflictResolution type, found ${resolveType}`, 400);
         }
 
         const backupDir = join(ProjectRoot(), 'Backup', 'MarkerExports');

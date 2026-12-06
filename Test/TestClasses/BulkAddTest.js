@@ -26,6 +26,7 @@ class BulkAddTest extends TestBase {
             this.bulkAddNegativeOffsetTest,
             this.bulkAddBothNegativeOffsetTest,
             this.bulkAddInvalidNegativeOffsetTest,
+            this.bulkAddUnknownResolveTypeTest,
             this.bulkAddTooNegativeOffsetTest,
             this.bulkAddNegativeZeroTest,
             this.bulkAddOverlapResolveTypeFailFailsTest,
@@ -160,6 +161,22 @@ class BulkAddTest extends TestBase {
             ],
             {}
         );
+    }
+
+    /**
+     * An unknown resolve type is a problem with the request, not the server. */
+    async bulkAddUnknownResolveTypeTest() {
+        using _expectFailure = new ExpectLog(ConsoleLog.Level.Error);
+        const response = await this.send(PostCommands.BulkAdd, {
+            id : TestBase.DefaultMetadata.Show3.Season1.Id,
+            start : 1000,
+            end : 5000,
+            type : 'intro',
+            resolveType : BulkMarkerResolveType.Max + 1,
+            ignored : '',
+        }, true /*raw*/);
+
+        await TestHelpers.verifyBadRequest(response, 'bulk_add with an unknown resolve type');
     }
 
     /**

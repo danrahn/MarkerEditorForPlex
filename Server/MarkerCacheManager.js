@@ -372,7 +372,8 @@ class MarkerCacheManager {
             seasonData : {}
         };
 
-        for (const [seasonId, seasonData] of Object.entries(show.seasons)) {
+        // Movies are also top-level items, but don't have any seasons.
+        for (const [seasonId, seasonData] of Object.entries(show.seasons ?? {})) {
             treeData.seasonData[seasonId] = seasonData.markerBreakdown.data();
         }
 

@@ -68,7 +68,7 @@ class FormDataParse {
 
         const sentinelBase = raw.substring(0, raw.indexOf('\r\n'));
         if (!sentinelBase) {
-            throw new ServerError('Malformed response, did not find form data sentinel', 500);
+            throw new ServerError('Malformed request, did not find form data sentinel', 400);
         }
 
         const sentinel = sentinelBase + '\r\n';
