@@ -37,6 +37,15 @@ export function launchServer() {
         return;
     }
 
+    if (Config.sslOnly() && !Config.useSsl()) {
+        // HTTPS was disabled because of a certificate problem (logged when the config was read). With
+        // nothing to listen on the process would just quietly exit, so make it clear what went wrong.
+        // Don't fall back to HTTP, since the user explicitly asked to only allow secure connections.
+        throw new ServerError(
+            'The server is set to only allow HTTPS connections (sslOnly), but HTTPS could not be enabled. ' +
+            'Fix the certificate settings in config.json, or disable sslOnly to allow HTTP connections.', 500);
+    }
+
     return Promise.all([
         new Promise(r => { createServer(Config.host(), Config.port(), false /*ssl*/, r); }),
         new Promise(r => { createServer(Config.sslHost(), Config.sslPort(), true /*ssl*/, r); })

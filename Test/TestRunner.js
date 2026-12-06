@@ -27,6 +27,7 @@ import PurgeTest from './TestClasses/PurgeTest.js';
 import QueryParseTest from './TestClasses/QueryParseTest.js';
 import QueryTest from './TestClasses/QueryTest.js';
 import ShiftTest from './TestClasses/ShiftTest.js';
+import SslConfigTest from './TestClasses/SslConfigTest.js';
 import TimeExpressionTest from './TestClasses/TimeExpressionTest.js';
 import TransactionBuilderTest from './TestClasses/TransactionBuilderTest.js';
 
@@ -100,6 +101,7 @@ class TestRunner {
         MarkerEditCacheTest,
         PurgeTest,
         QueryParseTest,
+        SslConfigTest,
         TimeExpressionTest,
         TransactionBuilderTest,
     };

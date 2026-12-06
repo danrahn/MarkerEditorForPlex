@@ -308,7 +308,10 @@ class MarkerEditorConfig extends ConfigBase {
     sslHost() { return this.#ssl.sslHost.value(); }
     sslPort() { return this.#ssl.sslPort.value(); }
     sslOpts() { return this.#ssl.sslKeys(); }
-    sslOnly() { return this.#ssl.sslOnly.value(); }
+    /**
+     * Whether only the HTTPS server should be launched. Only applies if the user asked for HTTPS in the first place,
+     * as this is a sub-setting of HTTPS that can still be set after HTTPS itself has been turned off. */
+    sslOnly() { return this.#ssl.enabledInConfig && this.#ssl.sslOnly.value(); }
     sslState() { return this.useSsl() ? (this.sslOnly() ? SslState.Forced : SslState.Enabled) : SslState.Disabled; }
     useAuth() { return this.#auth.enabled.value(); }
     authSessionTimeout() { return this.#auth.sessionTimeout.value(); }
@@ -705,9 +708,11 @@ class MarkerEditorConfig extends ConfigBase {
         } else {
             // Just keep the values the same. Keep the existing PfxPassphrase, since that was
             // never passed to the client, so we don't have its potentially updated value.
+            // UseSsl itself has already been validated above, and must not be marked as unchanged,
+            // otherwise disabling HTTPS won't be seen as a change that requires a restart.
             copyExisting(...allServerSettings().filter(
                 setting => isSslSetting(setting)
-                    && !(setting in [ServerSettings.UseSsl, ServerSettings.PfxPassphrase])));
+                    && ![ServerSettings.UseSsl, ServerSettings.PfxPassphrase].includes(setting)));
             newConfig[ServerSettings.PfxPassphrase] = pfxPass;
         }
 

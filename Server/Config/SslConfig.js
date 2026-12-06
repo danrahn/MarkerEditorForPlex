@@ -51,6 +51,12 @@ export default class SslConfig extends ConfigBase {
     /** @type {Setting<boolean>} */
     sslOnly;
 
+    /**
+     * Whether HTTPS is enabled in the config file, regardless of whether we were actually
+     * able to enable it. 'enabled' is turned off if there's a problem with the certificate.
+     * @type {boolean} */
+    enabledInConfig = false;
+
     constructor(json) {
         const baseClass = {};
         super(json, baseClass);
@@ -68,6 +74,7 @@ export default class SslConfig extends ConfigBase {
         this.pemCert = this.#getOrDefault('pemCert', '');
         this.pemKey = this.#getOrDefault('pemKey', '');
         this.sslOnly = this.#getOrDefault('sslOnly', false);
+        this.enabledInConfig = !!this.enabled.value();
 
         if (!this.enabled.value()) {
             // Not enabled, we don't care if anything's invalid.
