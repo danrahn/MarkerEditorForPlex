@@ -897,7 +897,7 @@ class MarkerEditorConfig extends ConfigBase {
                 setting.setUnchanged(setting.value() === this.writeExtraData());
                 // Always valid, but might be disabled.
                 setting.setValid(true);
-                return setting.setDisabled(!setting.value() || !ExtraData.isLegacy,
+                return setting.setDisabled(!!setting.value() && ExtraData.isLegacy,
                     `Extra data can only be written for PMS >=1.40.`);
             case ServerSettings.AutoSuspend:
                 setting.setUnchanged(setting.value() === this.autoSuspend());
