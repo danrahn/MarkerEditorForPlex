@@ -1,6 +1,7 @@
 import TestBase, { ExpectLog } from '../TestBase.js';
 import TestHelpers from '../TestHelpers.js';
 
+import { BulkMarkerResolveType } from '../../Shared/PlexTypes.js';
 import { ConsoleLog } from '../../Shared/ConsoleLog.js';
 import { PostCommands } from '../../Shared/PostCommands.js';
 
@@ -45,6 +46,7 @@ class BasicCRUD extends TestBase {
             this.testSingleMovieFinalCreditsDelete,
             this.testDeleteOfNonexistentMarker,
             this.testAddWritesExtraDataToOwnMediaParts,
+            this.testPlaceholderMarkerRowsAreIgnored,
         ];
     }
 
@@ -403,6 +405,53 @@ class BasicCRUD extends TestBase {
             await this.sendBody(PostCommands.SetConfig, { config : JSON.stringify(resetConfig) });
             restoreLegacyExtraData();
         }
+    }
+
+    /**
+     * Plex can add rows with the marker tag that don't have a type or timestamps. They shouldn't be treated
+     * as markers, which used to prevent adding or moving a marker to the very start of an item. */
+    async testPlaceholderMarkerRowsAreIgnored() {
+        const show = TestBase.DefaultMetadata.Show1;
+        const episodeId = show.Season1.Episode1.Id;
+        this.testDb.run(`INSERT INTO taggings (metadata_item_id, tag_id, "index", text, created_at, extra_data)
+            VALUES (?, 1, 0, '', (strftime('%s','now')), '{"url":""}');`, [episodeId]);
+        const placeholderId = this.testDb.get('SELECT MAX(id) AS id FROM taggings;').id;
+
+        const marker = await this.addMarker(episodeId, 0, 5000, 'intro');
+        TestHelpers.verify(marker.start === 0 && marker.end === 5000 && marker.index === 0,
+            `Expected a marker at the start of the episode, found ${JSON.stringify(marker)}.`);
+
+        // Move it away from the start, and back again.
+        await this.editMarker(marker.id, 1000, 5000, 'intro');
+        const edited = await this.editMarker(marker.id, 0, 6000, 'intro');
+        TestHelpers.verify(edited.start === 0 && edited.end === 6000, `Unexpected marker after edit: ${JSON.stringify(edited)}.`);
+
+        // A bulk add that merges with existing markers shouldn't turn the placeholder into a marker either.
+        const episode3Id = show.Season1.Episode3.Id;
+        this.testDb.run(`INSERT INTO taggings (metadata_item_id, tag_id, "index", text, created_at, extra_data)
+            VALUES (?, 1, 0, '', (strftime('%s','now')), '{"url":""}');`, [episode3Id]);
+        const bulkAdd = await this.send(PostCommands.BulkAdd, {
+            id : episode3Id, start : 0, end : 4000, type : 'intro', resolveType : BulkMarkerResolveType.Merge, ignored : '' });
+        TestHelpers.verify(bulkAdd.applied, 'Expected bulk add to be applied.');
+
+        for (const id of [episodeId, episode3Id]) {
+            const markers = (await this.send(PostCommands.Query, { keys : id }))[id];
+            TestHelpers.verify(markers.length === 1, `Expected 1 marker for ${id}, found ${markers.length}.`);
+            const extended = await this.send(PostCommands.FullQuery, { id });
+            TestHelpers.verify(extended.markers.length === 1,
+                `Expected 1 marker in the full query for ${id}, found ${extended.markers.length}.`);
+            TestHelpers.verify(extended.markers[0].markerType === 'intro' && extended.markers[0].start === 0,
+                `Unexpected marker for ${id}: ${JSON.stringify(extended.markers[0])}.`);
+        }
+
+        const placeholders = this.testDb.all(`SELECT id, text, time_offset, end_time_offset, "index" FROM taggings WHERE text='';`);
+        TestHelpers.verify(placeholders.length === 2, `Expected both placeholder rows to still exist, found ${placeholders.length}.`);
+        for (const placeholder of placeholders) {
+            TestHelpers.verify(placeholder.time_offset === null && placeholder.end_time_offset === null && placeholder.index === 0,
+                `Expected the placeholder row to be untouched, found ${JSON.stringify(placeholder)}.`);
+        }
+
+        TestHelpers.verify(placeholders.some(p => p.id === placeholderId), 'Expected the original placeholder row to still exist.');
     }
 
     /** Small helper that tests start > end requests for adding and editing markers. */

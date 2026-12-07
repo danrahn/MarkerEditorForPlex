@@ -56,6 +56,12 @@ import TransactionBuilder from './TransactionBuilder.js';
 const Log = ContextualLog.Create('PlexDB');
 
 /**
+ * Plex can add rows with the marker tag that don't have a type or any timestamps to items it has analyzed.
+ * They aren't markers, and treating them as one that goes from 0 to 0 means nothing can be added at the
+ * very start of the item. Leave them out of anything that works with an item's markers. */
+const RealMarkerClause = 'taggings.time_offset IS NOT NULL AND taggings.end_time_offset IS NOT NULL';
+
+/**
  * extra_data string for different marker types
  * @enum */
 const ExtraData = {
@@ -755,7 +761,7 @@ ORDER BY e.\`index\` ASC;`;
 
         const query = `
             SELECT ${extendedFields}
-            WHERE taggings.tag_id=? AND metadata_item_id IN (${validIds.join(',')})
+            WHERE taggings.tag_id=? AND metadata_item_id IN (${validIds.join(',')}) AND ${RealMarkerClause}
             ORDER BY taggings.time_offset ASC;`;
 
         return this.#postProcessExtendedMarkerFields(this.#database.all(query, [this.#markerTagId]));
@@ -769,7 +775,8 @@ ORDER BY e.\`index\` ASC;`;
     #getMarkersForSection(sectionId, mediaType) {
         const fields = this.#extendedFieldsFromMediaType(mediaType);
         const markerQuery =
-            `SELECT ${fields} WHERE taggings.tag_id=$tagId AND section_id=$sectionId ORDER BY taggings.time_offset ASC;`;
+            `SELECT ${fields} WHERE taggings.tag_id=$tagId AND section_id=$sectionId AND ${RealMarkerClause}
+             ORDER BY taggings.time_offset ASC;`;
         const parameters = {
             tagId : this.#markerTagId,
             sectionId : sectionId,
@@ -906,7 +913,7 @@ ORDER BY e.\`index\` ASC;`;
     #getMarkersForMetadataItem(metadataId, whereClause, extendedFields) {
         return this.#postProcessExtendedMarkerFields(this.#database.all(
             `SELECT ${extendedFields}
-            WHERE ${whereClause}=? AND taggings.tag_id=?
+            WHERE ${whereClause}=? AND taggings.tag_id=? AND ${RealMarkerClause}
             ORDER BY taggings.time_offset ASC;`,
             [metadataId, this.#markerTagId]));
     }
