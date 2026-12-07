@@ -55,11 +55,30 @@ class GETHandler {
     /* eslint-enable prefer-named-capture-group */
 
     /**
+     * The base URL always ends with a slash. If we get a request for the base URL without it, relative paths
+     * in the page would resolve against the wrong directory, so redirect instead of treating it as an unknown file.
+     * @param {string} url
+     * @param {ExpressResponse} res
+     * @returns {boolean} Whether the request was redirected. */
+    static #redirectToBaseUrl(url, res) {
+        if (Config.baseUrl() === '/' || url.split('?')[0] + '/' !== Config.baseUrl()) {
+            return false;
+        }
+
+        res.redirect(Config.baseUrl());
+        return true;
+    }
+
+    /**
      * Handle the given GET request.
      * @param {ExpressRequest} req
      * @param {ExpressResponse} res */
     static handleRequest(req, res) {
         let url = req.url;
+
+        if (GETHandler.#redirectToBaseUrl(url, res)) {
+            return;
+        }
 
         // Even if a baseUrl is set, also parse baseless requests.
         const usingBase = url.startsWith(Config.baseUrl());
