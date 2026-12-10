@@ -70,6 +70,11 @@ export default class TimeExpressionTest extends TestBase {
             // but is in '=' mode, so skip the equals check.
             '- 1:00'       : [NaN, badTimestamp('- 1:00'), true /*skipEqualsCheck*/],
             '- 1000'       : [NaN, badTimestamp('- 1000'), true /*skipEqualsCheck*/],
+
+            // Commas aren't valid separators. '=' mode also rejects them, but with a different error.
+            '90,5'         : [NaN, badTimestamp('90,5'), true /*skipEqualsCheck*/],
+            '-1,5'         : [NaN, badTimestamp('-1,5'), true /*skipEqualsCheck*/],
+            '1,000'        : [NaN, badTimestamp('1,000'), true /*skipEqualsCheck*/],
         };
         /* eslint-enable quote-props */
 

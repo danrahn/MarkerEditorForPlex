@@ -79,7 +79,7 @@ const hmsRegex = new RegExp('' +
 /**
  * Regex to test for a valid ms number. Allow whitespace before/after, but not between.
  * Needs a better localization story. */
-const digitOnly = /^\s*-?\d*(?:[.,]\d*)?\s*$/;
+const digitOnly = /^\s*-?\d*(?:\.\d*)?\s*$/;
 
 /**
  * Parses [hh]:mm:ss.000 input into milliseconds (or the integer conversion of string milliseconds).
