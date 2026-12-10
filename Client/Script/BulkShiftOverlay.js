@@ -7,6 +7,7 @@ import { BulkShiftStickySettings } from 'StickySettings';
 import ButtonCreator from './ButtonCreator.js';
 import { ContextualLog } from '/Shared/ConsoleLog.js';
 import { customCheckbox } from './CommonUI.js';
+import { errorMessage } from './ErrorHandling.js';
 import Icons from './Icons.js';
 import { MarkerEnum } from '/Shared/MarkerType.js';
 import Overlay from './Overlay.js';
@@ -71,6 +72,12 @@ class BulkShiftOverlay {
 
     /** @type {number} Cached end shift time, in milliseconds */
     #endShiftMs;
+
+    /**
+     * Whether a shift request is in progress, or was already applied.
+     * Shifts are relative, so a duplicate request would shift everything twice.
+     * @type {boolean} */
+    #shiftStarted = false;
 
     #stickySettings = new BulkShiftStickySettings();
 
@@ -284,6 +291,10 @@ class BulkShiftOverlay {
      * Attempts to apply the given shift to all markers under the given metadata id.
      * If any episode has multiple markers, shows the customization table. */
     async #tryApply() {
+        if (this.#shiftStarted) {
+            return;
+        }
+
         const startShift = this.shiftStartValue();
         const endShift = this.shiftEndValue();
         if (isNaN(startShift) || isNaN(endShift) || (!startShift && !endShift)) {
@@ -305,12 +316,13 @@ class BulkShiftOverlay {
             return this.#showMessage('error', true);
         }
 
-        const shiftResult = await ServerCommands.shift(
-            this.#mediaItem.metadataId,
-            startShift, endShift,
-            this.#applyTo(),
-            false /*force*/,
-            ignoreInfo.ignored);
+        let shiftResult;
+        try {
+            shiftResult = await this.#sendShift(startShift, endShift, false /*force*/, ignoreInfo.ignored);
+        } catch (err) {
+            errorMessage(err); // For logging
+            return BulkActionCommon.flashButton('shiftApply', ThemeColors.Red);
+        }
 
         if (shiftResult.applied) {
             const markerMap = BulkActionCommon.markerMapFromList(shiftResult.allMarkers);
@@ -327,6 +339,32 @@ class BulkShiftOverlay {
 
         this.#showMessage(shiftResult.overflow ? 'error' : 'unresolved', shiftResult.overflow);
         this.#showCustomizeTable(shiftResult);
+    }
+
+    /**
+     * Send a shift request to the server, blocking any additional attempts unless the shift fails to apply.
+     * @param {number} startShift
+     * @param {number} endShift
+     * @param {boolean} force
+     * @param {number[]} ignored */
+    async #sendShift(startShift, endShift, force, ignored) {
+        let applied = false;
+        this.#shiftStarted = true;
+        try {
+            const shiftResult = await ServerCommands.shift(
+                this.#mediaItem.metadataId,
+                startShift,
+                endShift,
+                this.#applyTo(),
+                force,
+                ignored);
+
+            applied = shiftResult.applied;
+            return shiftResult;
+        } finally {
+            // If the shift was applied, keep blocking additional attempts while the overlay is being dismissed.
+            this.#shiftStarted = applied;
+        }
     }
 
     /**
@@ -359,6 +397,10 @@ class BulkShiftOverlay {
     /**
      * Force applies the given shift to all markers under the given metadata id. */
     async #forceApply() {
+        if (this.#shiftStarted) {
+            return;
+        }
+
         const startShift = this.shiftStartValue();
         const endShift = this.shiftEndValue();
         if (isNaN(startShift) || isNaN(endShift) || (!startShift && !endShift)) {
@@ -369,13 +411,7 @@ class BulkShiftOverlay {
         // Brute force through everything, applying to all checked items (or all items if the conflict table isn't showing)
         const ignoreInfo = this.#getIgnored();
         try {
-            const shiftResult = await ServerCommands.shift(
-                this.#mediaItem.metadataId,
-                startShift,
-                endShift,
-                this.#applyTo(),
-                true /*force*/,
-                ignoreInfo.ignored);
+            const shiftResult = await this.#sendShift(startShift, endShift, true /*force*/, ignoreInfo.ignored);
 
             if (!shiftResult.applied) {
                 Log.assert(shiftResult.overflow, `Force apply should only fail if overflow was found.`);
