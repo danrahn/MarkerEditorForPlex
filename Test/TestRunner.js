@@ -5,6 +5,7 @@ import TestBase from './TestBase.js';
 // Server/Shared dependencies
 import { ConsoleLog, ContextualLog } from '../Shared/ConsoleLog.js';
 import { GetServerState, ServerState } from '../Server/ServerState.js';
+import { getTestHarnessToken, TestHarnessHeader } from '../Server/CLIHandler.js';
 
 import AuthTest from './TestClasses/AuthTest.js';
 import BasicCRUD from './TestClasses/BasicCRUDTest.js';
@@ -167,7 +168,7 @@ class TestRunner {
                 `http://localhost:3233/shutdown`,
                 {
                     method : 'POST',
-                    headers : { accept : 'application/json' }
+                    headers : { accept : 'application/json', [TestHarnessHeader] : getTestHarnessToken() }
                 }
             ).then(d => d.json()).then(async _ => {
                 TestLog.info('Finished running tests, cleaning up and exiting process.');
