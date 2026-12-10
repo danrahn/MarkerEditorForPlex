@@ -64,6 +64,10 @@ class DetachedModeTest extends TestBase {
             this.detachedUndoKeepsMarkerStatsInSyncTest,
             this.detachedCommitMergesWithLiveChangesTest,
             this.detachedCommitOverwriteReplacesLiveChangesTest,
+            this.detachedCommitKeepsAddAtEditedMarkersOldPositionTest,
+            this.detachedCommitKeepsIdenticalReAddWithOtherChangesTest,
+            this.detachedCommitIdenticalReAddMatchesBackupTest,
+            this.detachedCommitRetryDoesNotDuplicateAddsTest,
             this.detachedCommitRemapsCollidingMarkerIdsTest,
             this.detachedCommitWritesExtraDataTest,
             this.detachedDatabasePathChangeRejectedTest,
@@ -1115,6 +1119,81 @@ INSERT INTO actions (
     }
 
     /**
+     * Moving an existing marker and adding a new one where it used to be should commit both. */
+    async detachedCommitKeepsAddAtEditedMarkersOldPositionTest() {
+        const episodeId = TestBase.DefaultMetadata.Show1.Season1.Episode1.Id;
+        const existing = await this.addMarker(episodeId, 0, 5000, 'intro');
+        await this.send(PostCommands.DetachedStart);
+        await this.editMarker(existing.id, 10000, 15000, 'intro');
+        const added = await this.addMarker(episodeId, 0, 5000, 'intro');
+
+        const preview = await this.#getPreview();
+        TestHelpers.verify(preview.commit.insertedMarkers === 1 && preview.commit.updatedMarkers === 1,
+            `Expected preview to report one insert and one update, found ${JSON.stringify(preview.commit)}.`);
+
+        await this.send(PostCommands.DetachedCommit);
+        this.#verifyLiveMarkers(episodeId, [
+            { id : added.id, text : 'intro', start : 0, end : 5000 },
+            { id : existing.id, text : 'intro', start : 10000, end : 15000 },
+        ]);
+        await this.#verifyNoPurges(episodeId);
+    }
+
+    /**
+     * Deleting a marker and adding an identical one, alongside another change to the same item, shouldn't lose the new marker. */
+    async detachedCommitKeepsIdenticalReAddWithOtherChangesTest() {
+        const episodeId = TestBase.DefaultMetadata.Show1.Season1.Episode1.Id;
+        const existing = await this.addMarker(episodeId, 0, 5000, 'intro');
+        await this.send(PostCommands.DetachedStart);
+        await this.send(PostCommands.DeleteMarker, { id : existing.id });
+        const readded = await this.addMarker(episodeId, 0, 5000, 'intro');
+        const other = await this.addMarker(episodeId, 10000, 15000, 'credits');
+
+        await this.send(PostCommands.DetachedCommit);
+        this.#verifyLiveMarkers(episodeId, [
+            { id : readded.id, text : 'intro', start : 0, end : 5000 },
+            { id : other.id, text : 'credits', start : 10000, end : 15000 },
+        ]);
+        await this.#verifyNoPurges(episodeId);
+    }
+
+    /**
+     * If the only change is replacing a marker with an identical one, the live marker still needs to
+     * be replaced, since the backup database says the old one was deleted. */
+    async detachedCommitIdenticalReAddMatchesBackupTest() {
+        const episodeId = TestBase.DefaultMetadata.Show1.Season1.Episode1.Id;
+        const existing = await this.addMarker(episodeId, 0, 5000, 'intro');
+        await this.send(PostCommands.DetachedStart);
+        await this.send(PostCommands.DeleteMarker, { id : existing.id });
+        const readded = await this.addMarker(episodeId, 0, 5000, 'intro');
+        TestHelpers.verify(readded.id !== existing.id, 'Expected the new marker to have a different id than the deleted one.');
+
+        await this.send(PostCommands.DetachedCommit);
+        this.#verifyLiveMarkers(episodeId, [{ id : readded.id, text : 'intro', start : 0, end : 5000 }]);
+        await this.#verifyNoPurges(episodeId);
+    }
+
+    /**
+     * Committing again after changes already made it to the live database shouldn't add markers twice, even
+     * if the live database has other changes as well. */
+    async detachedCommitRetryDoesNotDuplicateAddsTest() {
+        const episodeId = TestBase.DefaultMetadata.Show1.Season1.Episode1.Id;
+        const existing = await this.addMarker(episodeId, 0, 5000, 'intro');
+        await this.send(PostCommands.DetachedStart);
+        await this.editMarker(existing.id, 10000, 15000, 'intro');
+        await this.addMarker(episodeId, 0, 5000, 'intro');
+
+        // Simulate a commit that was interrupted after writing to the live database, followed by Plex adding credits.
+        this.testDb.run('UPDATE taggings SET time_offset=10000, end_time_offset=15000 WHERE id=?;', [existing.id]);
+        this.#insertLiveMarker(episodeId, 'intro', 0, 5000);
+        this.#insertLiveMarker(episodeId, 'credits', 500000, 590000);
+        const before = this.#liveMarkers(episodeId);
+
+        await this.send(PostCommands.DetachedCommit);
+        this.#verifyLiveMarkers(episodeId, before);
+    }
+
+    /**
      * taggings ids are shared with every other tag type, so Plex can take the id a new fork marker
      * has while the session is active. The marker should get a new id, and backup actions should follow it. */
     async detachedCommitRemapsCollidingMarkerIdsTest() {
@@ -1295,6 +1374,25 @@ INSERT INTO actions (
     #liveMarkers(parentId) {
         return this.testDb.all(`SELECT id, text, time_offset AS start, end_time_offset AS end FROM taggings
             WHERE metadata_item_id=? AND tag_id=1 ORDER BY time_offset;`, [parentId]);
+    }
+
+    /**
+     * Verify the live database has exactly the given markers (ordered by start time) for an item.
+     * @param {number} parentId
+     * @param {{ id: number, text: string, start: number, end: number }[]} expected */
+    #verifyLiveMarkers(parentId, expected) {
+        const live = this.#liveMarkers(parentId);
+        const same = live.length === expected.length && live.every((marker, i) => marker.id === expected[i].id
+            && marker.text === expected[i].text && marker.start === expected[i].start && marker.end === expected[i].end);
+        TestHelpers.verify(same, `Expected live markers ${JSON.stringify(expected)}, found ${JSON.stringify(live)}.`);
+    }
+
+    /**
+     * @param {number} metadataId */
+    async #verifyNoPurges(metadataId) {
+        const purges = await this.send(PostCommands.PurgeCheck, { id : metadataId });
+        TestHelpers.verify(purges.length === 0,
+            `Expected no purged markers, found ${JSON.stringify(purges.map(purge => purge.marker_id))}.`);
     }
 
     /**

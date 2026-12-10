@@ -508,13 +508,16 @@ function planParentCommit(liveDb, forkDb, tagId, parentId, parentChanges, resolu
     /** @type {ParentCommitPlan} */
     const plan = { parentId : parentId, conflict : false, alreadyApplied : false, deletes : [], updates : [], inserts : [] };
 
+    plan.conflict = !sameMarkerSet(liveRows, baselineRows);
+
     // Live already has exactly what we want (e.g. we're retrying a commit that was interrupted), nothing to do.
-    if (sameMarkerContent(liveRows, forkRows)) {
+    // If live still matches the baseline then nothing has been applied, and identical content just means that
+    // markers were replaced with identical ones. Those still need to be committed, since their ids are different.
+    if (plan.conflict && sameMarkerContent(liveRows, forkRows)) {
         plan.alreadyApplied = true;
         return plan;
     }
 
-    plan.conflict = !sameMarkerSet(liveRows, baselineRows);
     const liveById = new Map(liveRows.map(row => [row.id, row]));
     if (plan.conflict && resolution === DetachedConflictResolution.Overwrite) {
         // Make live look exactly like the fork, touching as few rows as possible.
@@ -534,6 +537,8 @@ function planParentCommit(liveDb, forkDb, tagId, parentId, parentChanges, resolu
 
     // No conflict (live still matches the baseline, so this is equivalent to copying the fork), or merging
     // with changes made in live: apply each staged change individually.
+    const changedIds = new Set(parentChanges.filter(change => change.operation !== 'add').map(change => change.markerId));
+    const unchangedLiveRows = liveRows.filter(row => !changedIds.has(row.id));
     for (const change of parentChanges) {
         switch (change.operation) {
             case 'delete':
@@ -551,7 +556,8 @@ function planParentCommit(liveDb, forkDb, tagId, parentId, parentChanges, resolu
                 break;
             case 'add':
                 // Skip if an identical marker is already there, so retrying an interrupted commit doesn't add duplicates.
-                if (!liveRows.some(row => sameContent(row, change.fork))) {
+                // Markers we're about to edit or delete don't count, since they won't be there after the commit.
+                if (!unchangedLiveRows.some(row => sameContent(row, change.fork))) {
                     plan.inserts.push(change.fork);
                 }
                 break;
