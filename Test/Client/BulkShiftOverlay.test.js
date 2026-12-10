@@ -1,4 +1,4 @@
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 vi.mock('../../Client/Script/Overlay.js', () => ({
     default : {
@@ -26,6 +26,7 @@ vi.mock('../../Client/Script/SVGHelper.js', () => ({
     getSvgIcon : () => document.createElementNS('http://www.w3.org/2000/svg', 'svg'),
 }));
 
+import { StickySettingsBase, StickySettingsType } from '../../Client/Script/StickySettings/index.js';
 import BulkShiftOverlay from '../../Client/Script/BulkShiftOverlay.js';
 import { flashBackground } from '../../Client/Script/AnimationHelpers.js';
 import Overlay from '../../Client/Script/Overlay.js';
@@ -39,6 +40,16 @@ function enterTime(id, value) {
     const input = document.getElementById(id);
     input.value = value;
     input.dispatchEvent(new KeyboardEvent('keyup', { key : value.at(-1), bubbles : true }));
+}
+
+/**
+ * Set the value of the given time input without using the keyboard (e.g. pasting from the context menu).
+ * @param {string} id
+ * @param {string} value */
+function pasteTime(id, value) {
+    const input = document.getElementById(id);
+    input.value = value;
+    input.dispatchEvent(new InputEvent('input', { inputType : 'insertFromPaste', bubbles : true }));
 }
 
 describe('BulkShiftOverlay force apply', () => {
@@ -257,5 +268,199 @@ describe('BulkShiftOverlay repeated apply', () => {
         await flush();
         click(id);
         expect(ServerCommands.shift).toHaveBeenCalledOnce();
+    });
+});
+
+describe('BulkShiftOverlay input changes', () => {
+    const applyIds = ['shiftApply', 'shiftForceApplyMain'];
+    const separateInputs = ['shiftStartTime', 'shiftEndTime'];
+    const marker = { id : 5, parentId : 10, seasonId : 2, showId : 1, start : 10_000, end : 20_000, markerType : 'intro' };
+    const conflict = {
+        applied : false,
+        conflict : true,
+        overflow : false,
+        allMarkers : [marker],
+        episodeData : { [marker.parentId] : { metadataId : marker.parentId, seasonIndex : 1, index : 1, duration : 100_000 } },
+    };
+
+    // Shifts that push part or all of the marker past the end of the episode.
+    const cutoffShift = '85000';
+    const errorShift = '95000';
+
+    const click = id => document.getElementById(id).click();
+    const showOverlay = () => new BulkShiftOverlay({ metadataId : 1, title : 'Show' }).show(document.body);
+    const badInput = id => document.getElementById(id).classList.contains('badInput');
+    const message = () => document.getElementById('resolveShiftMessage').getAttribute('data-shift-resolve-message');
+
+    /** Show a new overlay with a customization table, after a conflict when attempting to shift markers by 1 second. */
+    const showTable = async () => {
+        showOverlay();
+        enterTime('shiftStartTime', '1000');
+        ServerCommands.shift.mockResolvedValueOnce(conflict);
+        click('shiftApply');
+        await vi.advanceTimersByTimeAsync(250);
+        ServerCommands.shift.mockClear();
+        expect(newTimes()).toEqual(['00:11.000', '00:21.000']);
+    };
+
+    /** Retrieve the new start and end times displayed in the customization table. */
+    const newTimes = () => {
+        const cells = document.getElementById(`mid_check_${marker.id}`).closest('tr').children;
+        return [cells[4].innerText, cells[5].innerText];
+    };
+
+    /** Verify that a single shift request was made with the given values. */
+    const expectShift = (id, start, end, ignored=[]) => {
+        expect(ServerCommands.shift).toHaveBeenCalledExactlyOnceWith(
+            1, start, end, expect.any(Number), id !== 'shiftApply' /*force*/, ignored);
+    };
+
+    beforeEach(() => {
+        vi.useFakeTimers();
+        ServerCommands.shift.mockReset();
+        ServerCommands.shift.mockResolvedValue({ applied : true, conflict : false, overflow : false, allMarkers : [] });
+    });
+
+    afterEach(() => {
+        vi.useRealTimers();
+        StickySettingsBase.onStickyTypeChange({ detail : StickySettingsType.None });
+    });
+
+    it.each(applyIds)('%s uses the pasted value', id => {
+        showOverlay();
+        pasteTime('shiftStartTime', '2000');
+        click(id);
+        expectShift(id, 2000, 2000);
+    });
+
+    it.each(applyIds)('%s uses the pasted value over a previously typed one', id => {
+        showOverlay();
+        enterTime('shiftStartTime', '5000');
+        pasteTime('shiftStartTime', '2000');
+        click(id);
+        expectShift(id, 2000, 2000);
+    });
+
+    it.each(applyIds)('%s uses the input if its value was set without an event', id => {
+        showOverlay();
+        enterTime('shiftStartTime', '5000');
+
+        // TimeInput strips invalid characters from pasted text. jsdom doesn't support
+        // execCommand, so this uses the fallback that sets the value directly.
+        const input = document.getElementById('shiftStartTime');
+        input.select();
+        const paste = new Event('paste', { bubbles : true, cancelable : true });
+        paste.clipboardData = { getData : () => '2000ms' };
+        input.dispatchEvent(paste);
+        expect(input.value).toBe('2000');
+
+        click(id);
+        expectShift(id, 2000, 2000);
+    });
+
+    const rejectedPairs = applyIds.flatMap(id => ['', '0', 'abc'].map(value => [id, value]));
+    it.each(rejectedPairs)('%s rejects a typed value replaced with "%s"', (id, value) => {
+        showOverlay();
+        enterTime('shiftStartTime', '5000');
+        pasteTime('shiftStartTime', value);
+        click(id);
+        expect(ServerCommands.shift).not.toHaveBeenCalled();
+    });
+
+    const separatePairs = applyIds.flatMap(id => separateInputs.map(input => [id, input]));
+    it.each(separatePairs)('%s uses a value pasted into %s', (id, inputId) => {
+        showOverlay();
+        click('separateShiftCheck');
+        separateInputs.forEach(input => enterTime(input, '5000'));
+        pasteTime(inputId, '2000');
+        click(id);
+        expectShift(id, ...separateInputs.map(input => input === inputId ? 2000 : 5000));
+    });
+
+    it.each(applyIds)('%s ignores the end shift after switching to a single shift', id => {
+        showOverlay();
+        click('separateShiftCheck');
+        enterTime('shiftStartTime', '5000');
+        enterTime('shiftEndTime', '6000');
+        click('separateShiftCheck');
+        pasteTime('shiftStartTime', '2000');
+        click(id);
+        expectShift(id, 2000, 2000);
+    });
+
+    it.each(applyIds)('%s uses pasted values in a new overlay with sticky separate shifts', id => {
+        StickySettingsBase.onStickyTypeChange({ detail : StickySettingsType.Session });
+        showOverlay();
+        click('separateShiftCheck');
+        separateInputs.forEach(input => enterTime(input, '5000'));
+        document.body.innerHTML = '';
+
+        showOverlay();
+        expect(document.getElementById('shiftEndTime').classList.contains('hidden')).toBe(false);
+        pasteTime('shiftStartTime', '2000');
+        pasteTime('shiftEndTime', '3000');
+        click(id);
+        expectShift(id, 2000, 3000);
+    });
+
+    it('updates the validity of the input', () => {
+        showOverlay();
+        pasteTime('shiftStartTime', 'abc');
+        expect(badInput('shiftStartTime')).toBe(true);
+        pasteTime('shiftStartTime', '2000');
+        expect(badInput('shiftStartTime')).toBe(false);
+
+        click('separateShiftCheck');
+        pasteTime('shiftEndTime', 'abc');
+        expect(badInput('shiftStartTime')).toBe(false);
+        expect(badInput('shiftEndTime')).toBe(true);
+    });
+
+    it('updates the customization table', async () => {
+        await showTable();
+        pasteTime('shiftStartTime', '2000');
+        await vi.advanceTimersByTimeAsync(250);
+        expect(newTimes()).toEqual(['00:12.000', '00:22.000']);
+
+        click('separateShiftCheck');
+        pasteTime('shiftEndTime', '3000');
+        await vi.advanceTimersByTimeAsync(250);
+        expect(newTimes()).toEqual(['00:12.000', '00:23.000']);
+    });
+
+    it('updates the customization table immediately after pressing enter', async () => {
+        await showTable();
+        enterTime('shiftStartTime', '2000');
+        expect(newTimes()).toEqual(['00:11.000', '00:21.000']);
+        document.getElementById('shiftStartTime').dispatchEvent(new KeyboardEvent('keyup', { key : 'Enter', bubbles : true }));
+        expect(newTimes()).toEqual(['00:12.000', '00:22.000']);
+    });
+
+    // Regardless of how the value changed, table updates are delayed, so make sure
+    // the error state is correct if the shift is applied before the update.
+    describe.each([['typed', enterTime], ['pasted', pasteTime]])('with a pending table update (%s)', (_name, setTime) => {
+        it.each([[cutoffShift, /^cutoff/], [errorShift, /^error$/]])('does not apply a shift of %s', async (shift, expectedMessage) => {
+            await showTable();
+            setTime('shiftStartTime', shift);
+            click('shiftApply');
+            expect(ServerCommands.shift).not.toHaveBeenCalled();
+            expect(message()).toMatch(expectedMessage);
+        });
+
+        it('ignores markers that are out of bounds when forcing the shift', async () => {
+            await showTable();
+            setTime('shiftStartTime', errorShift);
+            click('shiftForceApplyMain');
+            expectShift('shiftForceApplyMain', 95_000, 95_000, [marker.id]);
+        });
+
+        it.each(applyIds)('%s includes markers that are no longer out of bounds', async id => {
+            await showTable();
+            enterTime('shiftStartTime', errorShift);
+            await vi.advanceTimersByTimeAsync(250);
+            setTime('shiftStartTime', '2000');
+            click(id);
+            expectShift(id, 2000, 2000);
+        });
     });
 });

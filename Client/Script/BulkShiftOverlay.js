@@ -96,13 +96,13 @@ class BulkShiftOverlay {
         const title = $h(1, `Shift Markers for ${this.#mediaItem.title}`);
         this.#startTime = new TimeInput(
             { isEnd : false, plainOnly : true, customValidate : true },
-            { keyup : this.#onTimeShiftChange.bind(this) },
+            { keyup : this.#onTimeShiftChange.bind(this), input : this.#onTimeShiftChange.bind(this) },
             { placeholder : 'ms or mm:ss[.000]', name : 'shiftStartTime', id : 'shiftStartTime' });
 
         const endVisible = this.#stickySettings.separateShift();
         this.#endTime = new TimeInput(
             { isEnd : true, plainOnly : true, customValidate : true },
-            { keyup : this.#onTimeShiftChange.bind(this) },
+            { keyup : this.#onTimeShiftChange.bind(this), input : this.#onTimeShiftChange.bind(this) },
             { placeholder : 'ms or mm:ss[.000]', name : 'shiftEndTime', id : 'shiftEndTime',
               class : endVisible ? '' : 'hidden'  });
 
@@ -161,7 +161,9 @@ class BulkShiftOverlay {
     }
 
     /**
-     * @param {KeyboardEvent} e */
+     * Process time input changes. Listens to both 'keyup' (for Enter) and 'input',
+     * since changes like a mouse-based paste or drag/drop don't trigger a 'keyup'.
+     * @param {KeyboardEvent|InputEvent} e */
     #onTimeShiftChange(e) {
         clearTimeout(this.#inputTimer);
         this.#checkShiftValue();
@@ -295,10 +297,10 @@ class BulkShiftOverlay {
             return;
         }
 
+        this.#refreshShift();
         const startShift = this.shiftStartValue();
         const endShift = this.shiftEndValue();
         if (isNaN(startShift) || isNaN(endShift) || (!startShift && !endShift)) {
-            this.#checkShiftValue();
             this.#showMessage('invalidOffset');
             return BulkActionCommon.flashButton('shiftApply', ThemeColors.Red);
         }
@@ -401,6 +403,7 @@ class BulkShiftOverlay {
             return;
         }
 
+        this.#refreshShift();
         const startShift = this.shiftStartValue();
         const endShift = this.shiftEndValue();
         if (isNaN(startShift) || isNaN(endShift) || (!startShift && !endShift)) {
@@ -459,6 +462,14 @@ class BulkShiftOverlay {
             this.#endShiftMs = this.#endTime.ms();
             toggleClass(this.#endTime.input(), 'badInput', isNaN(this.#endShiftMs));
         }
+    }
+
+    /**
+     * Ensure the cached shift values and customization table match the current time input(s). Should be called before
+     * applying a shift, as there might be changes that haven't been processed yet (e.g. a pending table update). */
+    #refreshShift() {
+        this.#checkShiftValue();
+        this.#adjustNewTimes();
     }
 
     /**
