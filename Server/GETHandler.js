@@ -173,16 +173,18 @@ class GETHandler {
      * @param {ExpressRequest} req
      * @param {ExpressResponse} res */
     static #requestAllowed(url, req, res) {
+        // Not static resources, regardless of any file extension at the end of the URL.
+        const isDataRequest = url.startsWith('/t/') || url.startsWith('/export/');
+
         if (Config.useAuth() && !req.session.authenticated) {
-            if (!this.#noAuthRegex.test(url.split('?')[0])) {
+            if (isDataRequest || !this.#noAuthRegex.test(url.split('?')[0])) {
                 res.writeHead(401).end(`Cannot access resource without authorization: "${url}"`);
                 return false;
             }
         }
 
         // Most GET requests are allowed in first run, except for thumbnails and export
-        if (GetServerState() === ServerState.RunningWithoutConfig
-            && (url.substring(0, 3) === '/t/' || url.startsWith('/export/'))) {
+        if (GetServerState() === ServerState.RunningWithoutConfig && isDataRequest) {
             res.writeHead(503).end(`Disallowed request during First Run experience: "${url}"`);
             return false;
         }

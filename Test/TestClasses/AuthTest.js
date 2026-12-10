@@ -20,6 +20,7 @@ class AuthTest extends TestBase {
             this.needsPasswordBeforeSetup,
             this.firstPasswordSetAuthenticatesSession,
             this.unauthenticatedCommandFails,
+            this.unauthenticatedGetRequestsFail,
             this.lifecycleCommandsRequireHarnessToken,
             this.loginLogoutCycle,
             this.changePasswordRequiresAuthentication,
@@ -84,6 +85,32 @@ class AuthTest extends TestBase {
         using _expectFailure = new ExpectLog(ConsoleLog.Level.Error);
         const response = await this.send(PostCommands.GetLibraries, {}, true /*raw*/);
         await TestHelpers.verifyError(response, 401, 'authenticated command without login');
+    }
+
+    /**
+     * Exports and thumbnails require authentication, even if the URL looks like a static file. */
+    async unauthenticatedGetRequestsFail() {
+        // Use an invalid section so that we never create a real export file, even if the request gets through.
+        const endpoints = ['export/99999', 'export/99999.js', 'export/99999.html', 't/100/45', 't/100/45.svg', 't/-1/45.svg'];
+
+        await this.#setInitialPassword();
+        let response = await this.get('export/99999.js');
+        TestHelpers.verify(response.status === 400,
+            `Expected export of an invalid section to return 400 when signed in, found ${response.status}.`);
+
+        this.#verifySuccess(await this.send(PostCommands.Logout), 'logout before unauthorized GET check');
+        for (const endpoint of endpoints) {
+            response = await this.get(endpoint);
+            TestHelpers.verify(response.status === 401,
+                `Expected unauthenticated request for "${endpoint}" to return 401, found ${response.status}.`);
+        }
+
+        // Static files needed by the login page should still be available.
+        for (const endpoint of ['login.html', 'Client/Script/login.js', 'SVG/favicon.svg', 'i/loading.svg']) {
+            response = await this.get(endpoint);
+            TestHelpers.verify(response.status === 200,
+                `Expected unauthenticated request for "${endpoint}" to return 200, found ${response.status}.`);
+        }
     }
 
     /**
