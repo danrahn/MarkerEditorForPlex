@@ -132,8 +132,7 @@ class BulkActionRow {
         switch (e.key) {
             case 'Enter':
                 if (!e.ctrlKey && !e.shiftKey && !e.altKey && (e.target instanceof HTMLInputElement)) {
-                    checkbox.checked = !checkbox.checked;
-                    this.update();
+                    checkbox.click(); // Triggers onChecked, which updates our state.
                 }
                 break;
             case 's':
