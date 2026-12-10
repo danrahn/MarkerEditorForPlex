@@ -10,7 +10,9 @@ import { DetachedConflictResolution, MarkerConflictResolution } from '../../Shar
 import { GetServerState, ServerState } from '../../Server/ServerState.js';
 import { ServerEvents, waitForServerEvent } from '../../Server/ServerEvents.js';
 import { BackupManager } from '../../Server/MarkerBackupManager.js';
+import { DetachedSession } from '../../Server/DetachedSession.js';
 import { ExtraData } from '../../Server/PlexQueryManager.js';
+import { MarkerEnum } from '../../Shared/MarkerType.js';
 import { PostCommands } from '../../Shared/PostCommands.js';
 import SqliteDatabase from '../../Server/SqliteDatabase.js';
 
@@ -18,6 +20,13 @@ import SqliteDatabase from '../../Server/SqliteDatabase.js';
  * @typedef {!import('../../Shared/PlexTypes').DetachedCommitPreviewResult} DetachedCommitPreviewResult
  * @typedef {!import('../../Shared/PlexTypes').DetachedStatus} DetachedStatus
  */
+
+/** Two episodes that don't have any markers by default. */
+const Episode1 = TestBase.DefaultMetadata.Show1.Season1.Episode1.Id;
+const Episode3 = TestBase.DefaultMetadata.Show1.Season1.Episode3.Id;
+
+/** UUID of the test TV library. */
+const LocalUuid = '94319c6e-16c0-11ed-861d-0242ac120002';
 
 /**
  * Integration tests for detached mode scenarios.
@@ -69,6 +78,29 @@ class DetachedModeTest extends TestBase {
             this.detachedCommitIdenticalReAddMatchesBackupTest,
             this.detachedCommitRetryDoesNotDuplicateAddsTest,
             this.detachedCommitRemapsCollidingMarkerIdsTest,
+            this.detachedCommitAdoptsIdenticalLiveMarkerTest,
+            this.detachedCommitMergeAdoptsIdenticalLiveMarkerTest,
+            this.detachedCommitAdoptsIdenticalMovieMarkerTest,
+            this.detachedCommitDoesNotAdoptDifferentTypeTest,
+            this.detachedCommitOverwriteWithIdenticalLiveMarkerTest,
+            this.detachedCommitAdoptsEditedAddTest,
+            this.detachedCommitDoesNotAdoptUndoneAddTest,
+            this.detachedCommitAdoptedMarkerCanBeChangedTest,
+            this.detachedCommitAdoptsRestoredMarkerTest,
+            this.detachedCommitAdoptsSwappedIdsTest,
+            this.detachedCommitAdoptsIdOfOtherStagedMarkerTest,
+            this.detachedCommitAdoptsIdOfDeletedSessionMarkerTest,
+            this.detachedCommitRemapsToIdOfDeletedSessionMarkerTest,
+            this.detachedCommitAdoptsLiveMarkerOnlyOnceTest,
+            this.detachedCommitPrefersLiveMarkerWithSameIdTest,
+            this.detachedCommitAdoptsOneOfManyLiveMarkersTest,
+            this.detachedCommitDoesNotAdoptDeletedMarkerTest,
+            this.detachedCommitDoesNotAdoptEditedMarkerTest,
+            this.detachedCommitOverwriteDoesNotAdoptEditedMarkerTest,
+            this.detachedCommitAdoptKeepsUnrelatedActionsTest,
+            this.detachedCommitRetryRemapsMarkerIdsTest,
+            this.detachedCommitRetryDoesNotRemapTwiceTest,
+            this.detachedCommitRetryDoesNotRemapTwiceAfterAdoptTest,
             this.detachedCommitWritesExtraDataTest,
             this.detachedDatabasePathChangeRejectedTest,
             this.detachedStartCreatesBaselineAndBackupSnapshotTest,
@@ -1222,6 +1254,519 @@ INSERT INTO actions (
     }
 
     /**
+     * If Plex adds the same marker we did, the commit should use Plex's marker, and the backup history should follow it. */
+    async detachedCommitAdoptsIdenticalLiveMarkerTest() {
+        const checkpoint = await this.#startSession();
+        const added = await this.addMarker(Episode1, 1000, 5000, 'intro');
+        this.#useLiveIds(1);
+        const liveId = this.#insertLiveMarker(Episode1, 'intro', 1000, 5000);
+        TestHelpers.verify(liveId !== added.id, 'Expected the live marker to have a different id than the staged marker.');
+
+        // These shouldn't matter when looking for the same marker.
+        this.testDb.run(`UPDATE taggings SET thumb_url='thumb', created_at=1000 WHERE id=?;`, [liveId]);
+
+        const result = await this.#previewAndCommit();
+        await this.#verifyNoPurges(Episode1);
+        TestHelpers.verify(result.parentCount === 0 && result.insertedMarkers === 0 && result.remappedMarkerIds === 1,
+            `Expected commit to only remap a marker id, found ${JSON.stringify(result)}.`);
+        this.#verifyLiveMarkers(Episode1, [{ id : liveId, text : 'intro', start : 1000, end : 5000 }]);
+        this.#verifySessionActions(checkpoint, [liveId]);
+        const markers = (await this.send(PostCommands.Query, { keys : Episode1 }))[Episode1];
+        TestHelpers.verify(markers[0].createdByUser, 'Expected the marker to still be considered user-created.');
+        await this.#verifyPurgeAndRestore(Episode1, liveId);
+    }
+
+    /**
+     * Same as above, but Plex added more than just the marker we did, so there's still a conflict to merge. */
+    async detachedCommitMergeAdoptsIdenticalLiveMarkerTest() {
+        const deleted = await this.addMarker(Episode1, 100000, 110000, 'intro');
+        const edited = await this.addMarker(Episode1, 200000, 210000, 'intro');
+        const checkpoint = await this.#startSession();
+        const added = await this.addMarker(Episode1, 1000, 5000, 'intro');
+        await this.send(PostCommands.DeleteMarker, { id : deleted.id });
+        await this.editMarker(edited.id, 300000, 310000, 'intro');
+        await this.addMarker(Episode1, 400000, 410000, 'credits');
+        this.#useLiveIds(2);
+        const liveId = this.#insertLiveMarker(Episode1, 'intro', 1000, 5000);
+        const creditsId = this.#insertLiveMarker(Episode1, 'credits', 500000, 590000);
+        TestHelpers.verify(liveId !== added.id, 'Expected the live marker to have a different id than the staged marker.');
+
+        const result = await this.#previewAndCommit();
+        TestHelpers.verify(result.conflicts === 1 && result.insertedMarkers === 1 && result.deletedMarkers === 1
+            && result.updatedMarkers === 1 && result.remappedMarkerIds === 2,
+        `Expected a merge with one insert, update, and delete, and two remapped ids, found ${JSON.stringify(result)}.`);
+        const otherId = this.#liveMarkers(Episode1).find(marker => marker.start === 400000)?.id;
+        this.#verifyLiveMarkers(Episode1, [
+            { id : liveId, text : 'intro', start : 1000, end : 5000 },
+            { id : edited.id, text : 'intro', start : 300000, end : 310000 },
+            { id : otherId, text : 'credits', start : 400000, end : 410000 },
+            { id : creditsId, text : 'credits', start : 500000, end : 590000 },
+        ]);
+        this.#verifySessionActions(checkpoint, [liveId, deleted.id, edited.id, otherId]);
+        await this.#verifyPurgeAndRestore(Episode1, liveId);
+    }
+
+    /**
+     * Identical live markers should be used for movies as well. */
+    async detachedCommitAdoptsIdenticalMovieMarkerTest() {
+        const movieId = TestBase.DefaultMetadata.Movie1.Id;
+        const checkpoint = await this.#startSession();
+        await this.addMarker(movieId, 590000, 600000, 'credits', true /*final*/);
+        this.#useLiveIds(1);
+        const liveId = this.#insertLiveMarker(movieId, 'credits', 590000, 600000, true /*final*/);
+
+        await this.#previewAndCommit();
+        this.#verifyLiveMarkers(movieId, [{ id : liveId, text : 'credits', start : 590000, end : 600000 }]);
+        this.#verifySessionActions(checkpoint, [liveId]);
+        await this.#verifyPurgeAndRestore(movieId, liveId, 2 /*sectionId*/);
+    }
+
+    /**
+     * A live marker isn't the same as ours if it's a different type, even if the timestamps match. */
+    async detachedCommitDoesNotAdoptDifferentTypeTest() {
+        await this.#startSession();
+        await this.addMarker(Episode1, 590000, 600000, 'credits', true /*final*/);
+        await this.addMarker(Episode3, 1000, 5000, 'intro');
+        this.#useLiveIds(2);
+        const notFinal = this.#insertLiveMarker(Episode1, 'credits', 590000, 600000, false /*final*/);
+        const notIntro = this.#insertLiveMarker(Episode3, 'commercial', 1000, 5000);
+
+        const result = await this.#previewAndCommit();
+        TestHelpers.verify(result.insertedMarkers === 2, `Expected both markers to be inserted, found ${JSON.stringify(result)}.`);
+        for (const [episodeId, liveId] of [[Episode1, notFinal], [Episode3, notIntro]]) {
+            const live = this.#liveMarkers(episodeId);
+            TestHelpers.verify(live.length === 2, `Expected 2 markers for ${episodeId}, found ${JSON.stringify(live)}.`);
+            await this.#verifyPurgedIds(episodeId, []);
+            TestHelpers.verify(!this.backupDb.get('SELECT 1 AS found FROM actions WHERE marker_id=?;', [liveId]),
+                `Expected no backup history for live marker ${liveId}.`);
+        }
+    }
+
+    /**
+     * Overwriting replaces live markers with the fork's, so the staged marker should keep its id if live isn't the same already. */
+    async detachedCommitOverwriteWithIdenticalLiveMarkerTest() {
+        const checkpoint = await this.#startSession();
+        const added = await this.addMarker(Episode1, 1000, 5000, 'intro');
+        await this.addMarker(Episode3, 1000, 5000, 'intro');
+        const creditsId = this.#insertLiveMarker(Episode1, 'credits', 500000, 590000);
+        TestHelpers.verify(creditsId === added.id, `Expected live marker id to collide with the staged marker, found ${creditsId}.`);
+        this.#insertLiveMarker(Episode1, 'intro', 1000, 5000);
+        const liveId = this.#insertLiveMarker(Episode3, 'intro', 1000, 5000);
+
+        await this.#previewAndCommit(DetachedConflictResolution.Overwrite);
+        this.#verifyLiveMarkers(Episode1, [{ id : added.id, text : 'intro', start : 1000, end : 5000 }]);
+        this.#verifyLiveMarkers(Episode3, [{ id : liveId, text : 'intro', start : 1000, end : 5000 }]);
+        this.#verifySessionActions(checkpoint, [added.id, liveId]);
+        await this.#verifyPurgeAndRestore(Episode1, added.id);
+        await this.#verifyPurgeAndRestore(Episode3, liveId);
+    }
+
+    /**
+     * All of an added marker's history should be remapped, and only its final state matters when looking for the same marker. */
+    async detachedCommitAdoptsEditedAddTest() {
+        const checkpoint = await this.#startSession();
+        const first = await this.addMarker(Episode1, 1000, 5000, 'intro');
+        await this.editMarker(first.id, 2000, 6000, 'intro');
+        const second = await this.addMarker(Episode3, 1000, 5000, 'intro');
+        await this.editMarker(second.id, 12000, 16000, 'intro');
+        this.#useLiveIds(2);
+        const liveId = this.#insertLiveMarker(Episode1, 'intro', 2000, 6000);
+        const otherId = this.#insertLiveMarker(Episode3, 'intro', 1000, 5000);
+
+        const result = await this.#previewAndCommit();
+        TestHelpers.verify(result.insertedMarkers === 1, `Expected one new marker, found ${JSON.stringify(result)}.`);
+        const newId = this.#liveMarkers(Episode3).find(marker => marker.id !== otherId)?.id;
+        this.#verifyLiveMarkers(Episode1, [{ id : liveId, text : 'intro', start : 2000, end : 6000 }]);
+        this.#verifyLiveMarkers(Episode3, [
+            { id : otherId, text : 'intro', start : 1000, end : 5000 },
+            { id : newId, text : 'intro', start : 12000, end : 16000 },
+        ]);
+        this.#verifySessionActions(checkpoint, [liveId, liveId, newId, newId]);
+        await this.#verifyPurgeAndRestore(Episode1, liveId);
+        await this.#verifyPurgeAndRestore(Episode3, newId);
+    }
+
+    /**
+     * Undoing an add means there's nothing to commit, so an identical live marker should be left alone. */
+    async detachedCommitDoesNotAdoptUndoneAddTest() {
+        const checkpoint = await this.#startSession();
+        const added = await this.addMarker(Episode1, 1000, 5000, 'intro');
+        await this.editMarker(added.id, 2000, 6000, 'intro');
+        await this.send(PostCommands.DetachedUndoChange, { markerId : added.id });
+        await this.addMarker(Episode3, 1000, 5000, 'intro');
+        this.#useLiveIds(5);
+        const liveId = this.#insertLiveMarker(Episode1, 'intro', 2000, 6000);
+        const otherId = this.#insertLiveMarker(Episode3, 'intro', 1000, 5000);
+
+        await this.#previewAndCommit();
+        this.#verifySessionActions(checkpoint, [otherId]);
+        await this.#verifyPurgedIds(Episode1, []);
+
+        // We had nothing to do with this marker, so we don't care if it's deleted.
+        await this.#plexDeletes(liveId);
+        await this.#verifyPurgedIds(Episode1, []);
+    }
+
+    /**
+     * After the commit, the live marker should act like any other marker we've added. */
+    async detachedCommitAdoptedMarkerCanBeChangedTest() {
+        await this.#startSession();
+        await this.addMarker(Episode1, 1000, 5000, 'intro');
+        await this.addMarker(Episode3, 1000, 5000, 'intro');
+        this.#useLiveIds(2);
+        const editedId = this.#insertLiveMarker(Episode1, 'intro', 1000, 5000);
+        const deletedId = this.#insertLiveMarker(Episode3, 'intro', 1000, 5000);
+        await this.#previewAndCommit();
+
+        const edited = await this.editMarker(editedId, 2000, 6000, 'intro');
+        TestHelpers.verify(edited.createdByUser && edited.modifiedDate,
+            `Expected the marker to be user-created and modified, found ${JSON.stringify(edited)}.`);
+        await this.send(PostCommands.DeleteMarker, { id : deletedId });
+        await this.send(PostCommands.ServerReload);
+        await this.#verifyPurgedIds(Episode3, []);
+
+        // The purged marker should be the edited version, and the restored one can be changed as well.
+        const restoredId = await this.#verifyPurgeAndRestore(Episode1, editedId);
+        this.#verifyLiveMarkers(Episode1, [{ id : restoredId, text : 'intro', start : 2000, end : 6000 }]);
+        await this.send(PostCommands.DeleteMarker, { id : restoredId });
+        await this.send(PostCommands.ServerReload);
+        await this.#verifyPurgedIds(Episode1, []);
+        await this.#verifyPurgedIds(Episode3, []);
+    }
+
+    /**
+     * Restoring a purged marker adds a marker, so Plex can add that one too. The old purged marker should stay restored. */
+    async detachedCommitAdoptsRestoredMarkerTest() {
+        const purged = await this.#createPurgedMarker(Episode1, 42000, 52000);
+        const checkpoint = await this.#startSession();
+        const restoredId = (await this.#restorePurgedMarker(purged.id)).newMarkers[Episode1][0].id;
+        this.#useLiveIds(2);
+        const liveId = this.#insertLiveMarker(Episode1, 'intro', 42000, 52000);
+        TestHelpers.verify(restoredId !== liveId, 'Expected the live marker to have a different id than the restored marker.');
+
+        await this.#previewAndCommit();
+        this.#verifySessionActions(checkpoint, [liveId]);
+        const restore = this.backupDb.get('SELECT restores_id FROM actions WHERE marker_id=?;', [liveId]);
+        TestHelpers.verify(restore.restores_id === purged.id, `Expected ${liveId} to restore ${purged.id}, found ${restore.restores_id}.`);
+        const original = this.backupDb.get('SELECT restored_id FROM actions WHERE marker_id=?;', [purged.id]);
+        TestHelpers.verify(original.restored_id === liveId,
+            `Expected ${purged.id} to be restored by ${liveId}, found ${original.restored_id}.`);
+        await this.#verifyPurgeAndRestore(Episode1, liveId);
+    }
+
+    /**
+     * Two staged markers might need to use each other's id. */
+    async detachedCommitAdoptsSwappedIdsTest() {
+        const checkpoint = await this.#startSession();
+        const first = await this.addMarker(Episode1, 1000, 5000, 'intro');
+        const second = await this.addMarker(Episode3, 2000, 6000, 'intro');
+        await this.editMarker(first.id, 1000, 5500, 'intro');
+        const liveSecond = this.#insertLiveMarker(Episode3, 'intro', 2000, 6000);
+        const liveFirst = this.#insertLiveMarker(Episode1, 'intro', 1000, 5500);
+        TestHelpers.verify(liveSecond === first.id && liveFirst === second.id, 'Expected live and staged ids to be swapped.');
+
+        const result = await this.#previewAndCommit();
+        TestHelpers.verify(result.remappedMarkerIds === 2, `Expected 2 remapped ids, found ${result.remappedMarkerIds}.`);
+        this.#verifySessionActions(checkpoint, [liveFirst, liveSecond, liveFirst]);
+        this.#verifyActionParents(checkpoint, { [liveFirst] : Episode1, [liveSecond] : Episode3 });
+        await this.#verifyPurgeAndRestore(Episode1, liveFirst);
+        await this.#verifyPurgeAndRestore(Episode3, liveSecond);
+    }
+
+    /**
+     * The live marker can have the id of another staged marker, which in turn has to get a new id. */
+    async detachedCommitAdoptsIdOfOtherStagedMarkerTest() {
+        const checkpoint = await this.#startSession();
+        await this.addMarker(Episode1, 1000, 5000, 'intro');
+        const second = await this.addMarker(Episode3, 1000, 5000, 'intro');
+        this.#useLiveIds(1);
+        const liveId = this.#insertLiveMarker(Episode1, 'intro', 1000, 5000);
+        TestHelpers.verify(liveId === second.id, `Expected a live marker with id ${second.id}, found ${liveId}.`);
+
+        const result = await this.#previewAndCommit();
+        TestHelpers.verify(result.remappedMarkerIds === 2, `Expected 2 remapped ids, found ${result.remappedMarkerIds}.`);
+        const [inserted] = this.#liveMarkers(Episode3);
+        this.#verifyLiveMarkers(Episode1, [{ id : liveId, text : 'intro', start : 1000, end : 5000 }]);
+        this.#verifyLiveMarkers(Episode3, [{ id : inserted?.id, text : 'intro', start : 1000, end : 5000 }]);
+        this.#verifySessionActions(checkpoint, [liveId, inserted.id]);
+        this.#verifyActionParents(checkpoint, { [liveId] : Episode1, [inserted.id] : Episode3 });
+        await this.#verifyPurgeAndRestore(Episode1, liveId);
+        await this.#verifyPurgeAndRestore(Episode3, inserted.id);
+    }
+
+    /**
+     * The live marker can have the same id as a marker that was added and deleted during the session. */
+    async detachedCommitAdoptsIdOfDeletedSessionMarkerTest() {
+        const checkpoint = await this.#startSession();
+        await this.addMarker(Episode1, 1000, 5000, 'intro');
+        const deleted = await this.addMarker(Episode3, 1000, 5000, 'intro');
+        await this.send(PostCommands.DeleteMarker, { id : deleted.id });
+        this.#useLiveIds(1);
+        const liveId = this.#insertLiveMarker(Episode1, 'intro', 1000, 5000);
+        TestHelpers.verify(liveId === deleted.id, `Expected a live marker with id ${deleted.id}, found ${liveId}.`);
+
+        await this.#previewAndCommit();
+        this.#verifyActionParents(checkpoint, { [liveId] : Episode1 });
+        await this.#verifyPurgedIds(Episode3, []);
+        await this.#verifyPurgeAndRestore(Episode1, liveId);
+    }
+
+    /**
+     * The same thing can happen to markers that were given a new id because their original one was taken. */
+    async detachedCommitRemapsToIdOfDeletedSessionMarkerTest() {
+        const checkpoint = await this.#startSession();
+        await this.addMarker(Episode1, 1000, 5000, 'intro');
+        const deleted = await this.addMarker(Episode3, 1000, 5000, 'intro');
+        await this.send(PostCommands.DeleteMarker, { id : deleted.id });
+        this.#useLiveIds(1);
+
+        await this.#previewAndCommit();
+        const [inserted] = this.#liveMarkers(Episode1);
+        TestHelpers.verify(inserted.id === deleted.id, `Expected the new marker to have id ${deleted.id}, found ${inserted.id}.`);
+        this.#verifyActionParents(checkpoint, { [inserted.id] : Episode1 });
+        await this.#verifyPurgedIds(Episode3, []);
+        await this.#verifyPurgeAndRestore(Episode1, inserted.id);
+    }
+
+    /**
+     * Two identical staged markers can't both be committed as a single live marker. */
+    async detachedCommitAdoptsLiveMarkerOnlyOnceTest() {
+        const { stagedIds, liveId } = await this.#commitIdenticalMarkers(2 /*usedIds*/);
+        TestHelpers.verify(!stagedIds.includes(liveId), `Expected ${liveId} to not be one of ${JSON.stringify(stagedIds)}.`);
+    }
+
+    /**
+     * Same as above, but the live marker has the same id as one of the staged markers. */
+    async detachedCommitPrefersLiveMarkerWithSameIdTest() {
+        const { stagedIds, liveId, committedIds } = await this.#commitIdenticalMarkers(1 /*usedIds*/);
+        TestHelpers.verify(liveId === stagedIds[1] && liveId === committedIds[1],
+            `Expected staged marker ${stagedIds[1]} to keep its id (${liveId}), found ${committedIds[1]}.`);
+    }
+
+    /**
+     * Commit two identical staged markers when live already has one of them.
+     * @param {number} usedIds The number of ids that are already taken in the live database. */
+    async #commitIdenticalMarkers(usedIds) {
+        const checkpoint = await this.#startSession();
+        const first = await this.addMarker(Episode1, 0, 5000, 'intro');
+        const second = await this.addMarker(Episode1, 10000, 15000, 'intro');
+
+        // Can't add identical markers directly, but shifting doesn't check for overlap with ignored markers.
+        await this.send(PostCommands.ShiftMarkers,
+            { id : Episode1, startShift : -10000, endShift : -10000, applyTo : MarkerEnum.All, force : 1, ignored : first.id });
+        this.#useLiveIds(usedIds);
+        const liveId = this.#insertLiveMarker(Episode1, 'intro', 0, 5000);
+
+        const result = await this.#previewAndCommit();
+        TestHelpers.verify(result.insertedMarkers === 1, `Expected one inserted marker, found ${JSON.stringify(result)}.`);
+        const live = this.#liveMarkers(Episode1);
+        TestHelpers.verify(live.length === 2 && live.every(marker => marker.start === 0 && marker.end === 5000),
+            `Expected two identical markers in live, found ${JSON.stringify(live)}.`);
+        const liveIds = live.map(marker => marker.id);
+
+        // First marker add, second marker add, second marker shift.
+        const committedIds = this.backupDb.all('SELECT marker_id FROM actions WHERE id>? ORDER BY id;', [checkpoint])
+            .map(action => action.marker_id);
+        TestHelpers.verify(committedIds.length === 3 && committedIds[1] === committedIds[2] && new Set(committedIds).size === 2
+            && committedIds.every(id => liveIds.includes(id)),
+        `Expected backup actions to be split between ${JSON.stringify(liveIds)}, found ${JSON.stringify(committedIds)}.`);
+        await this.#verifyPurgedIds(Episode1, []);
+        await this.#plexDeletes(liveIds[0]);
+        await this.#plexDeletes(liveIds[1]);
+        await this.#verifyPurgedIds(Episode1, liveIds);
+        return { stagedIds : [first.id, second.id], liveId : liveId, committedIds : committedIds };
+    }
+
+    /**
+     * If there are multiple identical markers in live, only one of them should be used. */
+    async detachedCommitAdoptsOneOfManyLiveMarkersTest() {
+        const checkpoint = await this.#startSession();
+        await this.addMarker(Episode1, 1000, 5000, 'intro');
+        this.#useLiveIds(1);
+        const liveIds = [1, 2, 3].map(_ => this.#insertLiveMarker(Episode1, 'intro', 1000, 5000));
+
+        const result = await this.#previewAndCommit();
+        TestHelpers.verify(result.remappedMarkerIds === 1, `Expected one remapped id, found ${JSON.stringify(result)}.`);
+        TestHelpers.verify(this.#liveMarkers(Episode1).length === 3, 'Expected all live markers to be kept.');
+        const usedId = this.backupDb.get('SELECT marker_id FROM actions WHERE id>?;', [checkpoint]).marker_id;
+        TestHelpers.verify(liveIds.includes(usedId), `Expected one of ${JSON.stringify(liveIds)} to be used, found ${usedId}.`);
+        await this.#verifyPurgedIds(Episode1, []);
+
+        // We don't care if Plex deletes the markers we aren't using.
+        for (const unusedId of liveIds.filter(id => id !== usedId)) {
+            await this.#plexDeletes(unusedId);
+        }
+
+        await this.#verifyPurgeAndRestore(Episode1, usedId);
+    }
+
+    /**
+     * Live can have the same markers as the fork even if some of our changes weren't applied. Those still need
+     * to be committed, and a staged add can't use a live marker that we also want to delete. */
+    async detachedCommitDoesNotAdoptDeletedMarkerTest() {
+        const deleted = await this.addMarker(Episode1, 1000, 5000, 'intro');
+        const edited = await this.addMarker(Episode1, 60000, 65000, 'intro');
+        await this.#startSession();
+        await this.send(PostCommands.DeleteMarker, { id : deleted.id });
+        const added = await this.addMarker(Episode1, 1000, 5000, 'intro');
+        await this.editMarker(edited.id, 70000, 75000, 'intro');
+        this.testDb.run('UPDATE taggings SET time_offset=70000, end_time_offset=75000 WHERE id=?;', [edited.id]);
+
+        await this.#previewAndCommit();
+        this.#verifyLiveMarkers(Episode1, [
+            { id : added.id, text : 'intro', start : 1000, end : 5000 },
+            { id : edited.id, text : 'intro', start : 70000, end : 75000 },
+        ]);
+        await this.#verifyPurgeAndRestore(Episode1, added.id);
+    }
+
+    /**
+     * Same as above, but with a live marker that we want to edit. */
+    detachedCommitDoesNotAdoptEditedMarkerTest() {
+        return this.#verifyEditedMarkerNotAdopted(DetachedConflictResolution.Merge);
+    }
+
+    /**
+     * Same as above, but overwriting changes in the live database. */
+    detachedCommitOverwriteDoesNotAdoptEditedMarkerTest() {
+        return this.#verifyEditedMarkerNotAdopted(DetachedConflictResolution.Overwrite);
+    }
+
+    /**
+     * @param {string} resolution */
+    async #verifyEditedMarkerNotAdopted(resolution) {
+        const edited = await this.addMarker(Episode1, 1000, 5000, 'intro');
+        await this.#startSession();
+        await this.editMarker(edited.id, 10000, 15000, 'intro');
+        await this.addMarker(Episode1, 1000, 5000, 'intro');
+        this.#useLiveIds(2);
+        const liveId = this.#insertLiveMarker(Episode1, 'intro', 10000, 15000);
+
+        await this.#previewAndCommit(resolution);
+        const live = this.#liveMarkers(Episode1);
+        const added = live.find(marker => marker.start === 1000);
+        TestHelpers.verify(added && added.id !== edited.id, `Expected the new marker to be committed, found ${JSON.stringify(live)}.`);
+        TestHelpers.verify(live.some(marker => marker.id === edited.id && marker.start === 10000),
+            `Expected the edit to be committed, found ${JSON.stringify(live)}.`);
+        TestHelpers.verify(live.some(marker => marker.id === liveId) === (resolution === DetachedConflictResolution.Merge),
+            `Expected Plex's marker to only be kept when merging, found ${JSON.stringify(live)}.`);
+        await this.#verifyPurgeAndRestore(Episode1, added.id);
+    }
+
+    /**
+     * Only this session's actions for the added marker should be updated, not anything else that happens to have the same id. */
+    async detachedCommitAdoptKeepsUnrelatedActionsTest() {
+        // Having older actions with these ids isn't normally possible, unless the Plex database was restored from a backup.
+        const stagedId = TestBase.NextMarkerIndex;
+        const liveId = stagedId + 1;
+        const movieId = TestBase.DefaultMetadata.Movie1.Id;
+        this.#insertAction(1 /*Add*/, liveId, Episode1, LocalUuid);
+        this.#insertAction(3 /*Delete*/, liveId, Episode1, LocalUuid);
+        this.#insertAction(3 /*Delete*/, stagedId, Episode3, LocalUuid);
+        const checkpoint = await this.#startSession();
+        for (const markerId of [stagedId, liveId]) {
+            this.#insertAction(1 /*Add*/, markerId, Episode1, 'foreign-server-uuid');
+            this.#insertAction(3 /*Delete*/, markerId, Episode1, 'foreign-server-uuid');
+        }
+
+        const unrelatedActions = () => JSON.stringify(
+            this.backupDb.all('SELECT * FROM actions WHERE id<=? OR section_uuid=? ORDER BY id;', [checkpoint, 'foreign-server-uuid']));
+        const before = unrelatedActions();
+        const added = await this.addMarker(Episode1, 1000, 5000, 'intro');
+        const movieMarker = await this.addMarker(movieId, 1000, 5000, 'intro');
+        this.#useLiveIds(1);
+        TestHelpers.verify(this.#insertLiveMarker(Episode1, 'intro', 1000, 5000) === liveId,
+            `Expected the live marker to have id ${liveId}.`);
+        TestHelpers.verify(added.id === stagedId && movieMarker.id === liveId,
+            `Expected staged markers to have ids ${stagedId} and ${liveId}, found ${added.id} and ${movieMarker.id}.`);
+
+        await this.#previewAndCommit();
+        TestHelpers.verify(unrelatedActions() === before,
+            `Expected unrelated actions to stay the same. Before: ${before}, after: ${unrelatedActions()}.`);
+        const [liveMovieMarker] = this.#liveMarkers(movieId);
+        this.#verifySessionActions(checkpoint, [liveId, liveMovieMarker.id]);
+        await this.#verifyPurgeAndRestore(Episode1, liveId);
+        await this.#verifyPurgeAndRestore(movieId, liveMovieMarker.id, 2 /*sectionId*/);
+    }
+
+    /**
+     * If a commit is interrupted before the backup database is updated, committing again should update it. */
+    async detachedCommitRetryRemapsMarkerIdsTest() {
+        const checkpoint = await this.#startSession();
+        const first = await this.addMarker(Episode1, 1000, 5000, 'intro');
+        await this.editMarker(first.id, 2000, 5000, 'intro');
+        await this.addMarker(Episode3, 2000, 5000, 'intro');
+        this.#useLiveIds(2);
+        await this.#failCommit(BackupManager, 'remapMarkerIdsSince');
+        const expected = [...this.#liveMarkers(Episode1), ...this.#liveMarkers(Episode3)];
+        TestHelpers.verify(expected.length === 2, `Expected markers to be added to live, found ${JSON.stringify(expected)}.`);
+
+        // Plex making other changes before we try again shouldn't make a difference.
+        const creditsId = this.#insertLiveMarker(Episode3, 'credits', 500000, 590000);
+        await this.send(PostCommands.ServerRestart);
+        await this.#waitForDetachedStatus();
+
+        const result = await this.#previewAndCommit();
+        TestHelpers.verify(result.insertedMarkers === 0 && result.remappedMarkerIds === 2,
+            `Expected retry to only remap markers, found ${JSON.stringify(result)}.`);
+        this.#verifyLiveMarkers(Episode1, [expected[0]]);
+        this.#verifyLiveMarkers(Episode3, [expected[1], { id : creditsId, text : 'credits', start : 500000, end : 590000 }]);
+        this.#verifySessionActions(checkpoint, [expected[0].id, expected[0].id, expected[1].id]);
+        await this.#verifyPurgeAndRestore(Episode1, expected[0].id);
+        await this.#verifyPurgeAndRestore(Episode3, expected[1].id);
+    }
+
+    /**
+     * If a commit is interrupted after the backup database is updated, committing again shouldn't change it any further. */
+    async detachedCommitRetryDoesNotRemapTwiceTest() {
+        const checkpoint = await this.#startSession();
+        await this.addMarker(Episode1, 1000, 5000, 'intro');
+        const second = await this.addMarker(Episode3, 1000, 5000, 'intro');
+        this.#useLiveIds(1);
+        await this.#failCommit(DetachedSession, 'finish');
+        const [liveFirst] = this.#liveMarkers(Episode1);
+        const [liveSecond] = this.#liveMarkers(Episode3);
+        TestHelpers.verify(liveFirst.id === second.id,
+            `Expected the first marker to have the second's old id (${second.id}), found ${liveFirst.id}.`);
+        this.#verifySessionActions(checkpoint, [liveFirst.id, liveSecond.id]);
+
+        await this.send(PostCommands.ServerRestart);
+        await this.#waitForDetachedStatus();
+        await this.#previewAndCommit();
+        this.#verifyLiveMarkers(Episode1, [liveFirst]);
+        this.#verifyLiveMarkers(Episode3, [liveSecond]);
+        this.#verifySessionActions(checkpoint, [liveFirst.id, liveSecond.id]);
+        this.#verifyActionParents(checkpoint, { [liveFirst.id] : Episode1, [liveSecond.id] : Episode3 });
+        await this.#verifyPurgeAndRestore(Episode1, liveFirst.id);
+        await this.#verifyPurgeAndRestore(Episode3, liveSecond.id);
+    }
+
+    /**
+     * Same as above, but when the ids are swapped, or belonged to a marker that was deleted during the session. */
+    async detachedCommitRetryDoesNotRemapTwiceAfterAdoptTest() {
+        const checkpoint = await this.#startSession();
+        const ids = [];
+        for (const episodeId of [Episode1, Episode3, Episode1, Episode3]) {
+            const start = ids.length * 10000;
+            ids.push((await this.addMarker(episodeId, start, start + 5000, 'intro')).id);
+        }
+
+        await this.send(PostCommands.DeleteMarker, { id : ids[3] });
+        this.#insertLiveMarker(Episode3, 'intro', 10000, 15000);
+        this.#insertLiveMarker(Episode1, 'intro', 0, 5000);
+        this.#useLiveIds(1);
+        this.#insertLiveMarker(Episode1, 'intro', 20000, 25000);
+        await this.#failCommit(DetachedSession, 'finish');
+        this.#verifySessionActions(checkpoint, [ids[1], ids[0], ids[3]]);
+
+        await this.#previewAndCommit();
+        this.#verifySessionActions(checkpoint, [ids[1], ids[0], ids[3]]);
+        await this.#verifyPurgeAndRestore(Episode3, ids[0]);
+        await this.#verifyPurgeAndRestore(Episode1, ids[1]);
+        await this.#verifyPurgeAndRestore(Episode1, ids[3]);
+    }
+
+    /**
      * With writeExtraData enabled, committing should also update media_parts.extra_data in live. */
     async detachedCommitWritesExtraDataTest() {
         const episodeId = TestBase.DefaultMetadata.Show1.Season1.Episode1.Id;
@@ -1400,11 +1945,154 @@ INSERT INTO actions (
      * @param {number} parentId
      * @param {string} markerType
      * @param {number} start
-     * @param {number} end */
-    #insertLiveMarker(parentId, markerType, start, end) {
+     * @param {number} end
+     * @param {boolean} [final=false]
+     * @returns {number} The new marker's id. */
+    #insertLiveMarker(parentId, markerType, start, end, final=false) {
         this.testDb.run(`INSERT INTO taggings
             (metadata_item_id, tag_id, \`index\`, text, time_offset, end_time_offset, thumb_url, created_at, extra_data)
-            VALUES (?, 1, 99, ?, ?, ?, '', (strftime('%s','now')), ?);`, [parentId, markerType, start, end, ExtraData.get(markerType, 0)]);
+            VALUES (?, 1, 99, ?, ?, ?, '', (strftime('%s','now')), ?);`,
+        [parentId, markerType, start, end, ExtraData.get(markerType, final)]);
+        return this.testDb.get('SELECT last_insert_rowid() AS id;').id;
+    }
+
+    /**
+     * Start a detached session.
+     * @returns {Promise<number>} The id of the last backup action recorded before the session started. */
+    async #startSession() {
+        await this.send(PostCommands.DetachedStart);
+        return (await this.send(PostCommands.DetachedStatus)).actionCheckpoint;
+    }
+
+    /**
+     * Commit the current session, ensuring the preview matches what was actually done.
+     * @param {string} [resolution] */
+    async #previewAndCommit(resolution=DetachedConflictResolution.Merge) {
+        const preview = (await this.send(PostCommands.DetachedCommitPreview, { includeLive : 1, resolution : resolution })).commit;
+        const result = (await this.send(PostCommands.DetachedCommit, { resolution })).commit;
+        const expected = { ...preview, conflicts : preview.conflicts.length, remappedMarkerIds : preview.potentialRemappedMarkerIds };
+        for (const [key, value] of Object.entries(result)) {
+            TestHelpers.verify(value === expected[key],
+                `Expected commit ${key} to match preview (${JSON.stringify(preview)}), found ${JSON.stringify(result)}.`);
+        }
+
+        return result;
+    }
+
+    /**
+     * Attempt to commit, with the given method failing after the live database has been updated.
+     * @param {any} object
+     * @param {string} method */
+    async #failCommit(object, method) {
+        using _expectFailure = new ExpectLog(ConsoleLog.Level.Error);
+        object[method] = () => { throw new Error(`Simulated ${method} failure`); };
+
+        try {
+            const response = await this.send(PostCommands.DetachedCommit, {}, true /*raw*/);
+            await TestHelpers.verifyError(response, 500, 'interrupted detached commit');
+        } finally {
+            // Removing our override goes back to the class's method.
+            delete object[method];
+        }
+    }
+
+    /**
+     * Simulate Plex using taggings ids for something other than markers.
+     * @param {number} count */
+    #useLiveIds(count) {
+        for (let i = 0; i < count; ++i) {
+            this.testDb.run(`INSERT INTO taggings (metadata_item_id, tag_id, \`index\`, text, created_at)
+                VALUES (?, 2, 0, 'not a marker', (strftime('%s','now')));`, [Episode1]);
+        }
+    }
+
+    /**
+     * Simulate Plex deleting the given marker.
+     * @param {number} markerId */
+    async #plexDeletes(markerId) {
+        this.testDb.run('DELETE FROM taggings WHERE id=?;', [markerId]);
+        await this.send(PostCommands.ServerReload);
+    }
+
+    /**
+     * Verify the marker ids of all of our backup actions since the given checkpoint.
+     * @param {number} checkpoint
+     * @param {number[]} expectedIds */
+    #verifySessionActions(checkpoint, expectedIds) {
+        const ids = this.backupDb.all('SELECT marker_id FROM actions WHERE id>? AND section_uuid<>? ORDER BY id;',
+            [checkpoint, 'foreign-server-uuid']).map(action => action.marker_id);
+        TestHelpers.verify(JSON.stringify(ids) === JSON.stringify(expectedIds),
+            `Expected session actions for markers ${JSON.stringify(expectedIds)}, found ${JSON.stringify(ids)}.`);
+    }
+
+    /**
+     * Verify that all of a marker's backup actions since the given checkpoint are for the right item.
+     * @param {number} checkpoint
+     * @param {{[markerId: number]: number}} expectedParents */
+    #verifyActionParents(checkpoint, expectedParents) {
+        for (const [markerId, parentId] of Object.entries(expectedParents)) {
+            const parents = this.backupDb.all('SELECT parent_id FROM actions WHERE id>? AND marker_id=?;', [checkpoint, markerId])
+                .map(action => action.parent_id);
+            TestHelpers.verify(parents.length > 0 && parents.every(id => id === parentId),
+                `Expected all actions for marker ${markerId} to be for item ${parentId}, found ${JSON.stringify(parents)}.`);
+        }
+    }
+
+    /**
+     * Verify an item's purged markers, both when looking at just the item and at the entire section.
+     * @param {number} metadataId
+     * @param {number[]} expectedIds
+     * @param {number} [sectionId=1] */
+    async #verifyPurgedIds(metadataId, expectedIds, sectionId=1) {
+        // Flatten the show > season > episode > marker (or movie > marker) hierarchy.
+        const flatten = obj => obj.marker_id ? [obj] : Object.values(obj).flatMap(flatten);
+        const itemPurges = await this.send(PostCommands.PurgeCheck, { id : metadataId });
+        const sectionPurges = flatten(await this.send(PostCommands.AllPurges, { sectionId }))
+            .filter(action => action.parent_id === metadataId);
+        const toString = ids => JSON.stringify([...ids].sort((a, b) => a - b));
+        for (const purges of [itemPurges, sectionPurges]) {
+            const ids = purges.map(action => action.marker_id);
+            TestHelpers.verify(toString(ids) === toString(expectedIds),
+                `Expected purged markers ${toString(expectedIds)} for ${metadataId}, found ${toString(ids)}.`);
+        }
+    }
+
+    /**
+     * Verify that an item has no purged markers, recognizes when the given marker is purged, and can restore it.
+     * @param {number} metadataId
+     * @param {number} markerId
+     * @param {number} [sectionId=1]
+     * @returns {Promise<number>} The id of the restored marker. */
+    async #verifyPurgeAndRestore(metadataId, markerId, sectionId=1) {
+        await this.#verifyPurgedIds(metadataId, [], sectionId);
+        const before = this.#liveMarkers(metadataId);
+        const marker = before.find(live => live.id === markerId);
+        TestHelpers.verify(marker, `Expected marker ${markerId} to exist in live, found ${JSON.stringify(before)}.`);
+
+        await this.#plexDeletes(markerId);
+        await this.#verifyPurgedIds(metadataId, [markerId], sectionId);
+
+        await this.#restorePurgedMarker(markerId, sectionId);
+        await this.#verifyPurgedIds(metadataId, [], sectionId);
+        const restored = this.#liveMarkers(metadataId).filter(live => !before.some(old => old.id === live.id));
+        TestHelpers.verify(restored.length === 1 && restored[0].text === marker.text
+            && restored[0].start === marker.start && restored[0].end === marker.end,
+        `Expected ${JSON.stringify(marker)} to be restored, found ${JSON.stringify(restored)}.`);
+        return restored[0].id;
+    }
+
+    /**
+     * Add an action for a 1000-5000 intro marker directly to the backup database.
+     * @param {number} op
+     * @param {number} markerId
+     * @param {number} parentId
+     * @param {string} sectionUuid */
+    #insertAction(op, markerId, parentId, sectionUuid) {
+        this.backupDb.run(`
+INSERT INTO actions (
+    op, marker_id, parent_id, season_id, show_id, section_id,
+    start, end, created_at, extra_data, section_uuid, marker_type, final, user_created
+) VALUES (?, ?, ?, 2, 1, 1, 1000, 5000, (strftime('%s','now')), '', ?, 'intro', 0, 1);`, [op, markerId, parentId, sectionUuid]);
     }
 
     /**
@@ -1420,11 +2108,12 @@ INSERT INTO actions (
     }
 
     /**
-     * @param {number} purgedMarkerId */
-    #restorePurgedMarker(purgedMarkerId) {
+     * @param {number} purgedMarkerId
+     * @param {number} [sectionId=1] */
+    #restorePurgedMarker(purgedMarkerId, sectionId=1) {
         return this.sendBody(PostCommands.RestorePurges, {
             restoreInfo : JSON.stringify({ restoreIds : [purgedMarkerId], redeleteIds : [] }),
-            sectionId : 1,
+            sectionId : sectionId,
             resolveType : MarkerConflictResolution.Overwrite,
         });
     }

@@ -976,8 +976,20 @@ $extraData, $sectionUUID, $restoresId, $parentGuid, $markerType, $final, $userCr
     }
 
     /**
+     * Retrieve the latest action for the given marker that was recorded after the given checkpoint, if any.
+     * @param {number} checkpointActionId
+     * @param {number} markerId
+     * @returns {MarkerAction|undefined} */
+    latestActionSince(checkpointActionId, markerId) {
+        const uuidQuery = this.#sectionUuidQuery();
+        return this.#actions.get(
+            `SELECT * FROM actions WHERE id>? AND marker_id=? AND ${uuidQuery.clause} ORDER BY id DESC LIMIT 1;`,
+            [checkpointActionId, markerId, ...uuidQuery.parameters]);
+    }
+
+    /**
      * Remap marker ids in backup actions after a detached commit, for markers that were created in the
-     * fork but couldn't keep their id in the live database.
+     * fork but have a different id in the live database.
      *
      * marker_id/restores_id are only remapped for in-session actions, but restored_id is remapped for
      * all rows, since restoring a purged marker during the session sets restored_id on the *original*

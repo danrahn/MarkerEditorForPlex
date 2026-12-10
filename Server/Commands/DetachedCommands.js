@@ -3,7 +3,7 @@ import { DetachedBaselineTable, DetachedSession } from '../DetachedSession.js';
 import { GetServerState, ServerState } from '../ServerState.js';
 import { ServerEvents, waitForServerEvent } from '../ServerEvents.js';
 
-import { BackupManager } from '../MarkerBackupManager.js';
+import { BackupManager, MarkerOp } from '../MarkerBackupManager.js';
 import { ContextualLog } from '../../Shared/ConsoleLog.js';
 import { DetachedConflictResolution } from '../../Shared/PlexTypes.js';
 import LegacyMarkerBreakdown from '../LegacyMarkerBreakdown.js';
@@ -52,6 +52,7 @@ import SqliteDatabase from '../SqliteDatabase.js';
  *  deletes: number[],
  *  updates: MarkerRow[],
  *  inserts: MarkerRow[],
+ *  adopted: {[forkId: number]: number},
  * }} ParentCommitPlan
  */
 
@@ -506,19 +507,48 @@ function planParentCommit(liveDb, forkDb, tagId, parentId, parentChanges, resolu
     const baselineRows = markersForParent(forkDb, tagId, parentId, DetachedBaselineTable);
 
     /** @type {ParentCommitPlan} */
-    const plan = { parentId : parentId, conflict : false, alreadyApplied : false, deletes : [], updates : [], inserts : [] };
+    const plan = {
+        parentId : parentId, conflict : false, alreadyApplied : false, deletes : [], updates : [], inserts : [], adopted : {} };
 
     plan.conflict = !sameMarkerSet(liveRows, baselineRows);
+
+    const liveById = new Map(liveRows.map(row => [row.id, row]));
+    const forkById = new Map(forkRows.map(row => [row.id, row]));
+    const sameInLive = row => liveById.has(row.id) && sameContent(row, liveById.get(row.id));
+    const sameInFork = row => forkById.has(row.id) && sameContent(row, forkById.get(row.id));
+
+    // Markers that only exist in live. Staged edits/deletes don't count, since those markers are about to change.
+    const changedIds = new Set(parentChanges.filter(change => change.operation !== 'add').map(change => change.markerId));
+    const liveOnlyRows = liveRows.filter(row => !changedIds.has(row.id) && !sameInFork(row));
+
+    // If an identical marker is already in live for the given staged add, use it instead of adding a duplicate. This can
+    // happen if Plex added the same marker, or if we're retrying a commit that was interrupted.
+    const useLiveMarker = marker => {
+        if (sameInLive(marker)) {
+            return true;
+        }
+
+        const match = liveOnlyRows.findIndex(row => sameContent(row, marker));
+        if (match === -1) {
+            return false;
+        }
+
+        // Remove the match, since a live marker can only take the place of a single staged one.
+        plan.adopted[marker.id] = liveOnlyRows.splice(match, 1)[0].id;
+        return true;
+    };
 
     // Live already has exactly what we want (e.g. we're retrying a commit that was interrupted), nothing to do.
     // If live still matches the baseline then nothing has been applied, and identical content just means that
     // markers were replaced with identical ones. Those still need to be committed, since their ids are different.
-    if (plan.conflict && sameMarkerContent(liveRows, forkRows)) {
+    // The same goes for any edited or deleted markers that haven't changed in live.
+    const changesPending = liveRows.some(row => changedIds.has(row.id) && !sameInFork(row));
+    if (plan.conflict && !changesPending && sameMarkerContent(liveRows, forkRows)) {
         plan.alreadyApplied = true;
+        parentChanges.filter(change => change.operation === 'add').forEach(change => useLiveMarker(change.fork));
         return plan;
     }
 
-    const liveById = new Map(liveRows.map(row => [row.id, row]));
     if (plan.conflict && resolution === DetachedConflictResolution.Overwrite) {
         // Make live look exactly like the fork, touching as few rows as possible.
         const forkIds = new Set(forkRows.map(row => row.id));
@@ -537,8 +567,6 @@ function planParentCommit(liveDb, forkDb, tagId, parentId, parentChanges, resolu
 
     // No conflict (live still matches the baseline, so this is equivalent to copying the fork), or merging
     // with changes made in live: apply each staged change individually.
-    const changedIds = new Set(parentChanges.filter(change => change.operation !== 'add').map(change => change.markerId));
-    const unchangedLiveRows = liveRows.filter(row => !changedIds.has(row.id));
     for (const change of parentChanges) {
         switch (change.operation) {
             case 'delete':
@@ -555,9 +583,7 @@ function planParentCommit(liveDb, forkDb, tagId, parentId, parentChanges, resolu
                 }
                 break;
             case 'add':
-                // Skip if an identical marker is already there, so retrying an interrupted commit doesn't add duplicates.
-                // Markers we're about to edit or delete don't count, since they won't be there after the commit.
-                if (!unchangedLiveRows.some(row => sameContent(row, change.fork))) {
+                if (!useLiveMarker(change.fork)) {
                     plan.inserts.push(change.fork);
                 }
                 break;
@@ -693,6 +719,7 @@ function detachedCommitPreview(includeLiveImpact, resolution) {
                 planParentCommit(liveDb, forkDb, tagId, parentId, parentChanges, resolution));
 
             for (const plan of plans) {
+                commit.potentialRemappedMarkerIds += Object.keys(plan.adopted).length;
                 if (plan.alreadyApplied) {
                     continue;
                 }
@@ -875,6 +902,37 @@ async function detachedDiscard(response) {
 }
 
 /**
+ * After a commit, update this session's backup actions to use the ids that staged markers have in the live database.
+ * @param {SqliteDatabase} forkDb
+ * @param {number} checkpoint
+ * @param {{[forkId: number]: number}} markerIdMap */
+function remapBackupActions(forkDb, checkpoint, markerIdMap) {
+    /** @type {{[forkId: number]: number}} */
+    const remaps = {};
+    for (const [key, liveId] of Object.entries(markerIdMap)) {
+        // If we're retrying a commit that was interrupted after this step, this id was already remapped. Any actions
+        // it has now are for a different marker that was remapped _to_ this id, and shouldn't be touched.
+        const forkId = parseInt(key);
+        const marker = toMarkerRow(forkDb.get(`SELECT ${markerColumns('f')} FROM taggings f WHERE f.id=?;`, [forkId]));
+        const action = BackupManager.latestActionSince(checkpoint, forkId);
+        if (action && action.parent_id === marker.parentId && action.start === marker.start && action.end === marker.end) {
+            remaps[forkId] = liveId;
+        }
+    }
+
+    for (const liveId of Object.values(remaps)) {
+        // A marker that was both added and deleted during the session might have had this id. It never made
+        // it to live, so get rid of its actions, otherwise we'll think that the live marker was deleted.
+        const action = liveId in remaps ? null : BackupManager.latestActionSince(checkpoint, liveId);
+        if (action?.op === MarkerOp.Delete) {
+            BackupManager.clearSessionActionsForMarker(liveId, action.section_id, checkpoint);
+        }
+    }
+
+    BackupManager.remapMarkerIdsSince(checkpoint, remaps);
+}
+
+/**
  * @param {ExpressResponse} response
  * @param {string} [resolution] */
 async function detachedCommit(response, resolution) {
@@ -898,6 +956,7 @@ async function detachedCommit(response, resolution) {
             try {
                 for (const [parentId, parentChanges] of byParent) {
                     const plan = planParentCommit(liveDb, forkDb, tagId, parentId, parentChanges, resolution);
+                    Object.assign(markerIdMap, plan.adopted);
                     if (plan.alreadyApplied) {
                         continue;
                     }
@@ -917,7 +976,8 @@ async function detachedCommit(response, resolution) {
             }
         });
 
-        result.remappedMarkerIds = BackupManager.remapMarkerIdsSince(checkpoint, markerIdMap);
+        remapBackupActions(forkDb, checkpoint, markerIdMap);
+        result.remappedMarkerIds = Object.keys(markerIdMap).length;
     }
 
     const status = DetachedSession.finish();
