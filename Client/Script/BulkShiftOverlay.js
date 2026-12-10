@@ -363,6 +363,7 @@ class BulkShiftOverlay {
         const endShift = this.shiftEndValue();
         if (isNaN(startShift) || isNaN(endShift) || (!startShift && !endShift)) {
             $('.shiftForceApply').forEach(f => BulkActionCommon.flashButton(f, ThemeColors.Red));
+            return;
         }
 
         // Brute force through everything, applying to all checked items (or all items if the conflict table isn't showing)
