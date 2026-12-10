@@ -341,5 +341,78 @@ describe('DetachedModeManager (overlay)', () => {
         expect(updated.querySelector('#reloadDetachedButton')).not.toBeNull();
         expect(updated.textContent).toContain('Some changes were undone');
     });
+
+    const conflict = {
+        parentId : 3, mediaTitle : 'Show', episodeTitle : 'Pilot', seasonIndex : 1, episodeIndex : 1, sectionName : 'TV',
+    };
+
+    /**
+     * Select the 'overwrite' conflict resolution, and return the overlay content after the resulting refresh.
+     * @param {HTMLElement} content
+     * @returns {Promise<HTMLElement>} */
+    async function chooseOverwrite(content) {
+        const select = content.querySelector('#detachedConflictResolution');
+        select.value = 'overwrite';
+        select.dispatchEvent(new Event('change'));
+        await vi.waitFor(() => expect(overlayReplace).toHaveBeenCalled());
+        return overlayReplace.mock.calls.at(-1)[0];
+    }
+
+    it('commits with the conflict resolution that is displayed', async () => {
+        detachedCommitPreview.mockResolvedValue(previewWith([pendingAdd], [conflict]));
+        const content = await openOverlay(true /*includePreview*/);
+        const updated = await chooseOverwrite(content);
+
+        // The refreshed overlay (and its impact numbers) should reflect the choice.
+        expect(detachedCommitPreview).toHaveBeenLastCalledWith(true, 'overwrite');
+        expect(updated.querySelector('#detachedConflictResolution').value).toBe('overwrite');
+
+        updated.querySelector('#commitDetachedButton').click();
+        expect(detachedCommit).toHaveBeenCalledExactlyOnceWith('overwrite');
+    });
+
+    it('does not keep the conflict resolution after reopening the overlay without a preview', async () => {
+        detachedCommitPreview.mockResolvedValue(previewWith([pendingAdd], [conflict]));
+        await chooseOverwrite(await openOverlay(true /*includePreview*/));
+
+        // Status-only, like clicking on the indicator.
+        const { DetachedMode : liveBinding } = await import('../../Client/Script/DetachedModeManager.js');
+        await liveBinding.showOverlay();
+        /** @type {HTMLElement} */
+        const reopened = overlayBuild.mock.calls.at(-1)[1];
+        expect(reopened.querySelector('#detachedConflictResolution')).toBeNull();
+
+        reopened.querySelector('#commitDetachedButton').click();
+        expect(detachedCommit).toHaveBeenCalledExactlyOnceWith('merge');
+
+        // Asking for a preview again should also start over.
+        await liveBinding.showOverlay(undefined, true /*includePreview*/);
+        expect(detachedCommitPreview).toHaveBeenLastCalledWith(true, 'merge');
+        expect(overlayBuild.mock.calls.at(-1)[1].querySelector('#detachedConflictResolution').value).toBe('merge');
+    });
+
+    it('does not keep the conflict resolution if refreshing the preview fails', async () => {
+        detachedCommitPreview.mockResolvedValue(previewWith([pendingAdd], [conflict]));
+        const content = await openOverlay(true /*includePreview*/);
+
+        detachedCommitPreview.mockRejectedValue(new Error('Live database is busy'));
+        const updated = await chooseOverwrite(content);
+        expect(updated.querySelector('#detachedConflictResolution')).toBeNull();
+
+        updated.querySelector('#commitDetachedButton').click();
+        expect(detachedCommit).toHaveBeenCalledExactlyOnceWith('merge');
+    });
+
+    it('does not keep the conflict resolution if the refreshed preview has no conflicts', async () => {
+        detachedCommitPreview.mockResolvedValue(previewWith([pendingAdd], [conflict]));
+        const content = await openOverlay(true /*includePreview*/);
+
+        detachedCommitPreview.mockResolvedValue(previewWith([pendingAdd]));
+        const updated = await chooseOverwrite(content);
+        expect(updated.querySelector('#detachedConflictResolution')).toBeNull();
+
+        updated.querySelector('#commitDetachedButton').click();
+        expect(detachedCommit).toHaveBeenCalledExactlyOnceWith('merge');
+    });
 });
 

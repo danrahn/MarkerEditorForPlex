@@ -310,6 +310,9 @@ class DetachedModeManager {
         scrollBody.appendChild(summary);
         if (conflicts.length > 0) {
             scrollBody.appendChild(this.#buildConflictsView(conflicts));
+        } else {
+            // The selected resolution isn't visible without conflicts, so don't let an earlier choice carry over.
+            this.#resolution = DetachedConflictResolution.Merge;
         }
 
         if (this.#hasUndoneChanges) {
