@@ -1,4 +1,5 @@
-import { GetServerState, ServerState } from '../../Server/ServerState.js';
+import { getServer, getServerSSL, setServer, setServerSSL, shouldCreateServer } from '../../Server/ServerLifecycle.js';
+import { GetServerState, ServerState, SetServerState } from '../../Server/ServerState.js';
 import { ServerEvents, waitForServerEvent } from '../../Server/ServerEvents.js';
 import { PostCommands } from '../../Shared/PostCommands.js';
 
@@ -14,6 +15,7 @@ class LifecycleTest extends TestBase {
             this.suspendBlocksRequestsUntilResume,
             this.resumeWhileRunningIsNoOp,
             this.autoSuspendAutoResumesOnRequest,
+            this.resumeWithOnlyHttpsServer,
             this.reloadRestoresService,
             this.restartRestoresService,
             this.concurrentSuspendRequestsAreSafe,
@@ -78,6 +80,39 @@ class LifecycleTest extends TestBase {
         await this.#verifyLibraryQueryAvailable('after auto-resume request');
         TestHelpers.verify(GetServerState() === ServerState.Running,
             `Expected server state=${ServerState.Running} after auto-resume, found ${GetServerState()}.`);
+    }
+
+    /**
+     * Ensure resuming when the HTTPS server is the only one running (sslOnly) reuses that server instead of trying to
+     * launch a second one on the same port. Uses the HTTP server as a stand-in for the HTTPS one to avoid the need for
+     * a real certificate, as resuming only cares about which servers exist. */
+    async resumeWithOnlyHttpsServer() {
+        const server = getServer();
+        TestHelpers.verify(server && !getServerSSL(), 'Expected only the HTTP server to be running.');
+
+        await this.send(PostCommands.ServerSuspend);
+        setServer(null);
+        setServerSSL(server);
+        try {
+            // Check this directly first, as binding the same port twice takes down the entire test process.
+            const shouldCreate = shouldCreateServer();
+            SetServerState(ServerState.Suspended);
+            TestHelpers.verify(!shouldCreate, 'Expected the existing HTTPS server to be reused when resuming.');
+
+            const resume = await this.send(PostCommands.ServerResume);
+            TestHelpers.verify(resume?.message === 'Server resumed',
+                `Expected resume to report 'Server resumed', found ${JSON.stringify(resume)}.`);
+            await this.#verifyLibraryQueryAvailable('after resuming with only HTTPS');
+
+            await waitForServerEvent(ServerEvents.AutoSuspend);
+            await this.#verifyLibraryQueryAvailable('after auto-resuming with only HTTPS');
+            TestHelpers.verify(GetServerState() === ServerState.Running,
+                `Expected server state=${ServerState.Running} after auto-resume, found ${GetServerState()}.`);
+            TestHelpers.verify(!getServer() && getServerSSL() === server, 'Expected the running server to be left as-is.');
+        } finally {
+            setServer(server);
+            setServerSSL(null);
+        }
     }
 
     /**

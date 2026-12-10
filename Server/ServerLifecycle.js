@@ -291,7 +291,8 @@ export async function autoResume() {
  * if we're resuming from a previous suspension.
  * @returns {boolean} */
 export function shouldCreateServer() {
-    if (!Server) {
+    // Check both, as only the HTTPS server will exist if sslOnly is set.
+    if (!Server && !ServerSSL) {
         return true;
     }
 
