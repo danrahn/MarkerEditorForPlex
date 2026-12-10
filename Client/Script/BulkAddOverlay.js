@@ -98,6 +98,8 @@ class BulkAddOverlay {
     show(focusBack) {
         // Any time we're showing the dialog we should reset any marker data we've accumulated
         this.#serverResponse = undefined;
+        this.#table?.remove();
+        this.#table = undefined;
         const container = $div({ id : 'bulkAddContainer', class : 'bulkActionContainer' });
         const title = $h(1, 'Bulk Add Markers');
         this.#startInput = new TimeInput(
@@ -751,7 +753,7 @@ class BulkAddOverlay {
      * to let the user know when a marker add will fail/be merged with existing markers. */
     async #showCustomizeTable() {
         this.#table?.remove();
-        this.#table = new BulkActionTable();
+        const table = this.#table = new BulkActionTable();
 
         this.#table.buildTableHead('Episode', 'Title', TableElements.shortTimeColumn('Start'), TableElements.shortTimeColumn('End'));
 
@@ -778,6 +780,11 @@ class BulkAddOverlay {
             }
 
             ButtonCreator.setIcon($('#bulkAddCustomize'), Icons.Table, ThemeColors.Primary);
+
+            // The dialog was reset or a newer table was created while we were waiting.
+            if (this.#table !== table) {
+                return;
+            }
         }
 
         for (const episodeInfo of episodeData) {
