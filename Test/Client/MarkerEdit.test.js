@@ -1,16 +1,51 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
+vi.mock('../../Client/Script/AnimationHelpers.js', () => ({
+    animateOpacity : vi.fn(),
+    slideDown : vi.fn(),
+    slideUp : vi.fn(),
+}));
+
+vi.mock('../../Client/Script/ClientSettings.js', () => ({
+    ClientSettings : {
+        useThumbnails : vi.fn(),
+        collapseThumbnails : () => false,
+        autoLoadThumbnails : () => false,
+    },
+}));
+
 vi.mock('../../Client/Script/Commands.js', () => ({
-    ServerCommands : {},
+    ServerCommands : { add : vi.fn(), edit : vi.fn() },
+}));
+
+vi.mock('../../Client/Script/ErrorHandling.js', () => ({
+    errorResponseOverlay : vi.fn(),
+    errorToast : vi.fn(),
 }));
 
 vi.mock('../../Client/Script/SVGHelper.js', () => ({
     getSvgIcon : () => document.createElementNS('http://www.w3.org/2000/svg', 'svg'),
 }));
 
+vi.mock('../../Client/Script/Tooltip.js', () => ({
+    default : {
+        dismiss : vi.fn(),
+        removeTooltip : vi.fn(),
+        setText : vi.fn(),
+        setTooltip : vi.fn(),
+    },
+    TooltipTextSize : {},
+}));
+
+import { animateOpacity, slideUp } from '../../Client/Script/AnimationHelpers.js';
+import { errorResponseOverlay, errorToast } from '../../Client/Script/ErrorHandling.js';
+import { Attributes } from '../../Client/Script/DataAttributes.js';
+import { ClientSettings } from '../../Client/Script/ClientSettings.js';
 import { MarkerAddStickySettings } from '../../Client/Script/StickySettings/index.js';
 import { MarkerEdit } from '../../Client/Script/MarkerTable/MarkerEdit.js';
+import { MarkerTable } from '../../Client/Script/MarkerTable/MarkerTable.js';
 import { MarkerType } from '../../Shared/MarkerType.js';
+import { ServerCommands } from '../../Client/Script/Commands.js';
 
 /**
  * Create a minimal in-progress marker add, attached to the document.
@@ -72,4 +107,288 @@ describe('MarkerEdit marker type shortcuts', () => {
 
         expect(setSticky).not.toHaveBeenCalled();
     });
+});
+
+describe('MarkerEdit repeated confirmation', () => {
+    const markerId = 100;
+    const request = { add : ServerCommands.add, edit : ServerCommands.edit };
+
+    /** @type {MarkerTable} */
+    let table;
+
+    /** If set, animations don't complete until this is resolved. */
+    let fade;
+
+    const navTarget = name => document.querySelector(`[${Attributes.TableNav}="${name}"]`);
+    const timeInput = end => document.querySelector(`.timeInput${end ? 'End' : 'Start'}`);
+    const inSession = () => !!document.querySelector('.inlineMarkerType');
+
+    /** Let all pending promise callbacks run. Requests and animations are mocked, so nothing else needs to be waited on. */
+    const flush = () => new Promise(r => { setTimeout(r); });
+
+    /** Press and release Enter. */
+    const enter = (target, modifiers={}) => {
+        for (const type of ['keydown', 'keyup']) {
+            target.dispatchEvent(new KeyboardEvent(type, { key : 'Enter', bubbles : true, cancelable : true, ...modifiers }));
+        }
+    };
+
+    /** All the different ways to confirm a marker add/edit. */
+    const confirmBy = {
+        click : () => navTarget('edit-confirm').click(),
+        Enter : () => enter(navTarget('edit-confirm')),
+        'Ctrl+Enter' : () => enter(timeInput(false /*end*/), { ctrlKey : true }),
+        'Shift+Enter' : () => enter(timeInput(true /*end*/), { shiftKey : true }),
+    };
+
+    /** All the different ways to cancel a marker add/edit. */
+    const cancelBy = {
+        click : () => navTarget('edit-cancel').click(),
+        Escape : () => timeInput(false /*end*/).dispatchEvent(new KeyboardEvent('keydown', { key : 'Escape', bubbles : true })),
+    };
+
+    /** Attempt to confirm the current add/edit in every way possible. */
+    const tryConfirmAll = () => {
+        for (const confirm of Object.values(confirmBy)) {
+            confirm();
+        }
+
+        return flush();
+    };
+
+    const variants = ['standard', 'thumbnails', 'chapters'];
+    const sessions = ['add', 'edit'].flatMap(operation => variants.map(variant => [operation, variant]));
+    const confirmSessions = sessions.flatMap(session => Object.keys(confirmBy).map(confirm => [...session, confirm]));
+    const cancelSessions = sessions.flatMap(session => Object.keys(cancelBy).map(cancel => [...session, cancel]));
+
+    /** Create a marker table with a single marker. */
+    const createTable = variant => {
+        const thumbnails = variant === 'thumbnails';
+        ClientSettings.useThumbnails.mockReturnValue(thumbnails);
+
+        const mediaItem = { duration : 600000, metadataId : 1, hasThumbnails : thumbnails, markerTable : () => table };
+        const parentRow = { baseItem : () => mediaItem, mediaItem : () => mediaItem, updateMarkerBreakdown : vi.fn() };
+        const marker = { id : markerId, start : 60000, end : 120000, markerType : MarkerType.Intro, createDate : 0, modifiedDate : null };
+        const chapters = [{ name : 'One', start : 0, end : 30000 }, { name : 'Two', start : 65000, end : 125000 }];
+        table = MarkerTable.CreateMarkerTable([marker], parentRow, variant === 'chapters' ? chapters : []);
+        document.body.appendChild(table.table());
+    };
+
+    const enterTimes = (start, end) => {
+        timeInput(false /*end*/).value = start;
+        timeInput(true /*end*/).value = end;
+    };
+
+    /** The values initially entered by startSession. */
+    const initialTimes = { add : [0, 30000], edit : [65000, 125000] };
+
+    /** Start a new session with valid values. */
+    const startSession = (operation, variant) => {
+        const chapterMode = variant === 'chapters';
+        navTarget(operation === 'add' ? 'new-marker' : 'edit').dispatchEvent(new MouseEvent('click', { shiftKey : chapterMode }));
+        expect(inSession()).toBe(true);
+        if (!chapterMode) { // Chapter mode will automatically set these values.
+            enterTimes(...initialTimes[operation]);
+        }
+    };
+
+    /** Keep the next add/edit request pending until it's explicitly completed. */
+    const deferRequest = operation => {
+        const deferred = Promise.withResolvers();
+        request[operation].mockReturnValueOnce(deferred.promise);
+        return deferred;
+    };
+
+    /** The server's response to the most recent add/edit request. */
+    const response = operation => {
+        const [markerType, id, start, end] = request[operation].mock.lastCall;
+        const newId = operation === 'add' ? markerId + 1 : id;
+        return { id : newId, start : start, end : end, markerType : markerType, createDate : 0, modifiedDate : null };
+    };
+
+    /** Verify that the marker was added/edited exactly once, without any errors. */
+    const verifySuccess = (operation, start, end) => {
+        expect(inSession()).toBe(false);
+        expect(errorResponseOverlay).not.toHaveBeenCalled();
+        const markers = table.markers().map(m => [m.start, m.end]);
+        expect(markers).toEqual(operation === 'add' ? [[start, end], [60000, 120000]] : [[start, end]]);
+        expect(document.querySelectorAll(`[${Attributes.TableNav}="edit"]`).length).toBe(markers.length);
+    };
+
+    beforeEach(() => {
+        fade = null;
+        for (const mock of [ServerCommands.add, ServerCommands.edit, errorResponseOverlay, errorToast]) {
+            mock.mockReset();
+        }
+
+        const finish = async callback => {
+            await fade?.promise;
+            await callback?.();
+        };
+
+        animateOpacity.mockImplementation((_ele, _start, _end, _options, callback) => finish(callback));
+        slideUp.mockImplementation((_ele, _options, callback) => finish(callback));
+    });
+
+    it.each(confirmSessions)('%s (%s): ignores additional attempts after a pending %s', async (operation, variant, confirm) => {
+        createTable(variant);
+        startSession(operation, variant);
+        const deferred = deferRequest(operation);
+        confirmBy[confirm]();
+        confirmBy[confirm](); // Immediate double-click/keypress
+        await tryConfirmAll();
+        expect(request[operation]).toHaveBeenCalledOnce();
+
+        deferred.resolve(response(operation));
+        await flush();
+        expect(request[operation]).toHaveBeenCalledOnce();
+        verifySuccess(operation, ...initialTimes[operation]);
+    });
+
+    it.each(confirmSessions)('%s (%s): ignores additional attempts while fading out after a successful %s',
+        async (operation, variant, confirm) => {
+            createTable(variant);
+            startSession(operation, variant);
+            const deferred = deferRequest(operation);
+            confirmBy[confirm]();
+            fade = Promise.withResolvers();
+            deferred.resolve(response(operation));
+            await flush();
+            expect(inSession()).toBe(true);
+            await tryConfirmAll();
+            expect(request[operation]).toHaveBeenCalledOnce();
+
+            fade.resolve();
+            await flush();
+            expect(request[operation]).toHaveBeenCalledOnce();
+            verifySuccess(operation, ...initialTimes[operation]);
+        });
+
+    it.each(sessions)('%s (%s): does not validate ignored attempts', async (operation, variant) => {
+        createTable(variant);
+        startSession(operation, variant);
+        deferRequest(operation);
+        confirmBy.click();
+        enterTimes('abc', '');
+        await tryConfirmAll();
+        expect(errorToast).not.toHaveBeenCalled();
+    });
+
+    it.each(confirmSessions)('%s (%s): allows another %s after invalid times', async (operation, variant, confirm) => {
+        createTable(variant);
+        startSession(operation, variant);
+        enterTimes('abc', '');
+        confirmBy[confirm]();
+        await flush();
+        expect(errorToast).toHaveBeenCalledOnce();
+        expect(request[operation]).not.toHaveBeenCalled();
+
+        enterTimes('1000', '2000');
+        const deferred = deferRequest(operation);
+        confirmBy[confirm]();
+        expect(request[operation]).toHaveBeenCalledOnce();
+        deferred.resolve(response(operation));
+        await flush();
+        verifySuccess(operation, 1000, 2000);
+    });
+
+    it.each(confirmSessions)('%s (%s): allows another %s after a failed request', async (operation, variant, confirm) => {
+        createTable(variant);
+        startSession(operation, variant);
+        for (let attempt = 1; attempt <= 2; ++attempt) {
+            const failure = deferRequest(operation);
+            confirmBy[confirm]();
+            failure.reject(new Error('Request failed'));
+            await flush();
+            expect(request[operation]).toHaveBeenCalledTimes(attempt);
+            expect(errorResponseOverlay).toHaveBeenCalledTimes(attempt);
+
+            // Failing to add a marker leaves the current session open, but failing to edit a marker closes it.
+            expect(inSession()).toBe(operation === 'add');
+            if (operation === 'edit') {
+                startSession(operation, variant);
+            }
+        }
+
+        // Duplicate requests are still ignored when retrying.
+        errorResponseOverlay.mockClear();
+        const deferred = deferRequest(operation);
+        confirmBy[confirm]();
+        await tryConfirmAll();
+        expect(request[operation]).toHaveBeenCalledTimes(3);
+        deferred.resolve(response(operation));
+        await flush();
+        verifySuccess(operation, ...initialTimes[operation]);
+    });
+
+    it.each(variants)('edit (%s): ignores additional attempts while fading out after failure', async variant => {
+        createTable(variant);
+        startSession('edit', variant);
+        const failure = deferRequest('edit');
+        confirmBy.click();
+        fade = Promise.withResolvers();
+        failure.reject(new Error('Request failed'));
+        await flush();
+        expect(inSession()).toBe(true);
+        await tryConfirmAll();
+        expect(ServerCommands.edit).toHaveBeenCalledOnce();
+    });
+
+    it.each(variants)('edit (%s): allows later edits of the same marker', async variant => {
+        createTable(variant);
+        for (let attempt = 1; attempt <= 3; ++attempt) {
+            startSession('edit', variant);
+            const deferred = deferRequest('edit');
+            confirmBy.click();
+            expect(ServerCommands.edit).toHaveBeenCalledTimes(attempt);
+            deferred.resolve(response('edit'));
+            await flush();
+            verifySuccess('edit', ...initialTimes.edit);
+        }
+    });
+
+    it.each(cancelSessions)('%s (%s): ignores additional attempts after canceling a pending request with %s',
+        async (operation, variant, cancel) => {
+            createTable(variant);
+            startSession(operation, variant);
+            deferRequest(operation);
+            confirmBy.click();
+            fade = Promise.withResolvers();
+            cancelBy[cancel]();
+            await tryConfirmAll();
+            expect(request[operation]).toHaveBeenCalledOnce();
+        });
+
+    const outcomes = {
+        success : (deferred, data) => deferred.resolve(data),
+        failure : deferred => deferred.reject(new Error('Request failed')),
+    };
+
+    const cancelOutcomes = cancelSessions.flatMap(session => Object.keys(outcomes).map(outcome => [...session, outcome]));
+
+    it.each(cancelOutcomes)('%s (%s): a pending request canceled with %s does not affect a new session (%s)',
+        async (operation, variant, cancel, outcome) => {
+            createTable(variant);
+            startSession(operation, variant);
+            const canceled = deferRequest(operation);
+            confirmBy.click();
+            const canceledResponse = response(operation);
+            cancelBy[cancel]();
+            await flush();
+            expect(inSession()).toBe(false);
+
+            // The canceled request doesn't block the new one.
+            startSession(operation, variant);
+            deferRequest(operation);
+            confirmBy.click();
+            expect(request[operation]).toHaveBeenCalledTimes(2);
+
+            // The canceled request completing doesn't allow for duplicates of the new one.
+            fade = Promise.withResolvers();
+            outcomes[outcome](canceled, canceledResponse);
+            await flush();
+            expect(inSession()).toBe(true);
+            await tryConfirmAll();
+            expect(request[operation]).toHaveBeenCalledTimes(2);
+        });
 });

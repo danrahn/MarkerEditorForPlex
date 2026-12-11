@@ -46,6 +46,12 @@ class MarkerEdit {
     editing = false;
 
     /**
+     * Whether this edit session's changes have been sent to the server. Only cleared by a failed add or a new session.
+     * Any other response closes this session, but it can still be interacted with until it finishes fading out.
+     * @type {boolean} */
+    #committing = false;
+
+    /**
      * Chapters associated with this marker's media item.
      * @type {ChapterData[]} */
     #chapters;
@@ -86,6 +92,7 @@ class MarkerEdit {
         this.#stickyAddSettings = new MarkerAddStickySettings();
         startInChapterMode ||= (this.markerRow.forAdd() && this.#stickyAddSettings.chapterMode());
         this.editing = true;
+        this.#committing = false;
         this.#buildMarkerType();
         this.#buildTimeEdit();
         this.#buildConfirmCancel();
@@ -308,9 +315,13 @@ class MarkerEdit {
     }
 
     /**
-     * Relay a marker add/edit confirmation to the right handler.
+     * Relay a marker add/edit confirmation to the right handler, ignoring duplicate attempts.
      * @param {Event} event */
     #onMarkerActionConfirm(event) {
+        if (this.#committing) {
+            return;
+        }
+
         if (this.markerRow.forAdd()) {
             return this.#onMarkerAddConfirm(event);
         }
@@ -342,6 +353,7 @@ class MarkerEdit {
         /** @type {MediaItemWithMarkerTable} */
         const mediaItem = this.markerRow.baseItemRow().mediaItem();
         const metadataId = mediaItem.metadataId;
+        this.#committing = true;
         try {
             const rawMarkerData = await ServerCommands.add(markerType, metadataId, startTime, endTime, +final);
             const newMarker = new MarkerData().setFromJson(rawMarkerData);
@@ -352,6 +364,7 @@ class MarkerEdit {
             Tooltip.dismiss();
             mediaItem.markerTable().addMarker(newMarker, this.markerRow.row());
         } catch (err) {
+            this.#committing = false; // The row is still editable, let the user try again.
             errorResponseOverlay('Sorry, something went wrong trying to add the marker. Please try again later.', err);
         }
     }
@@ -373,6 +386,7 @@ class MarkerEdit {
             return;
         }
 
+        this.#committing = true;
         try {
             const rawMarkerData = await ServerCommands.edit(markerType, markerId, startTime, endTime, +final);
             const editedMarker = new MarkerData().setFromJson(rawMarkerData);
