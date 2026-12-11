@@ -1,8 +1,9 @@
 import { readFileSync, rmSync, writeFileSync } from 'fs';
+import { inspect } from 'util';
 import { join } from 'path';
 import { tmpdir } from 'os';
 
-import { ConsoleLog } from '../../Shared/ConsoleLog.js';
+import { BaseLog, ConsoleLog } from '../../Shared/ConsoleLog.js';
 import { PostCommands } from '../../Shared/PostCommands.js';
 
 import TestBase, { ExpectLog } from '../TestBase.js';
@@ -42,7 +43,7 @@ const TestPfxPath = join(tmpdir(), `MarkerEditorTest-${process.pid}.pfx`);
  * The server for these tests is started with HTTPS disabled, but sslOnly still set, which
  * is the state the config is left in after turning off HTTPS that used to be forced.
  *
- * Also tests that the PFX passphrase saved in the config file is used, but never sent to the client.
+ * Also tests that the PFX passphrase saved in the config file is used, but never sent to the client or logged.
  */
 class SslConfigTest extends TestBase {
     constructor() {
@@ -57,6 +58,7 @@ class SslConfigTest extends TestBase {
             this.newPassphraseIsValidatedAndSaved,
             this.wrongPassphraseIsRejected,
             this.validatedConfigCanBeSaved,
+            this.passphraseIsNotLogged,
         ];
     }
 
@@ -208,6 +210,66 @@ class SslConfigTest extends TestBase {
         const result = await Config.trySetConfig(await this.#validateConfig(await this.#getSslConfig(true)));
         TestHelpers.verify(result.success, `Expected a validated config to be saved, found '${result.message}'.`);
         this.#verifySavedSsl(true);
+    }
+
+    /**
+     * The passphrase shouldn't be logged when loading, validating, or saving the config, regardless of log level. */
+    async passphraseIsNotLogged() {
+        const config = await this.#getSslConfig(true);
+        config.pfxPassphrase.value = TestPassphrase;
+
+        const load = await this.#captureLogs(() => {
+            new SslConfig({ pfxPassphrase : TestPassphrase });
+            new SslConfig({ pfxPassphrase : 8675309 }); // Coerced
+            new SslConfig({ pfxPassphrase : [TestPassphrase] }); // Can't be coerced
+        });
+        const validate = await this.#captureLogs(() => this.#validateConfig(config));
+        const save = await this.#captureLogs(async () => {
+            // With HTTPS off, the saved passphrase is kept
+            config.sslEnabled.value = false;
+            const result = await Config.trySetConfig(config);
+            TestHelpers.verify(result.success, `Expected config to be saved, found '${result.message}'.`);
+        });
+
+        for (const [context, logs, marker] of [
+            ['load', load, 'pfxPassphrase'],
+            ['validate', validate, 'pfxPassphrase'],
+            ['save', save, 'Setting new Config'],
+        ]) {
+            TestHelpers.verify(logs.includes(marker), `Expected to capture logs containing '${marker}' during ${context}.`);
+            for (const secret of [TestPassphrase, '8675309']) {
+                TestHelpers.verify(!logs.includes(secret), `Expected passphrase to be hidden from logs during ${context}.`);
+            }
+        }
+
+        // Hiding the passphrase from logs shouldn't affect what's saved.
+        this.#verifySavedSsl(false);
+    }
+
+    /**
+     * Retrieve everything that's logged while running the given function, with all logging enabled.
+     * @param {() => any} fn
+     * @returns {Promise<string>} */
+    async #captureLogs(fn) {
+        // The log used by tests discards everything, so temporarily override its methods.
+        const methods = ['tmi', 'verbose', 'info', 'warn', 'error', 'critical'];
+        const logs = [];
+        const capture = (obj, description) => { logs.push(`${description}: ${inspect(obj, { depth : null })}`); };
+
+        try {
+            BaseLog.getLevel = () => ConsoleLog.Level.TMI;
+            for (const method of methods) {
+                BaseLog[method] = capture;
+            }
+
+            await fn();
+        } finally {
+            for (const method of [...methods, 'getLevel']) {
+                delete BaseLog[method];
+            }
+        }
+
+        return logs.join('\n');
     }
 
     /**

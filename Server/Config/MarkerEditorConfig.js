@@ -27,6 +27,7 @@ import { ServerEvents, waitForServerEvent } from '../ServerEvents.js';
 import AuthenticationConfig from './AuthenticationConfig.js';
 import ConfigBase from './ConfigBase.js';
 import PlexFeatures from './FeaturesConfig.js';
+import { redactSecrets } from './LogRedaction.js';
 import { saveFile } from '../FileHelpers.js';
 import ServerError from '../ServerError.js';
 import SslConfig from './SslConfig.js';
@@ -460,7 +461,7 @@ class MarkerEditorConfig extends ConfigBase {
             }
         }
 
-        Log.info(newJson, 'Setting new Config');
+        Log.info(JSON.parse(JSON.stringify(newJson, redactSecrets)), 'Setting new Config');
 
         // Try to change the internal state first, that way we don't write the config to disk if
         // we failed to update things internally for whatever reason.

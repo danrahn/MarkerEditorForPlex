@@ -1,4 +1,5 @@
 import { ContextualLog } from '../../Shared/ConsoleLog.js';
+import { redactSecrets } from './LogRedaction.js';
 import { Setting } from '../../Shared/ServerConfig.js';
 
 const Log = ContextualLog.Create('EditorConfig');
@@ -74,6 +75,7 @@ export default class ConfigBase {
      * @param {string?} defaultType */
     #checkType(key, value, defaultValue, defaultType) {
         const vt = typeof value;
+        const loggedValue = redactSecrets(key, value);
         let dt = typeof defaultValue;
 
         if (dt === 'function') {
@@ -82,7 +84,7 @@ export default class ConfigBase {
         }
 
         if (defaultValue === null || vt === dt || defaultType === 'any') {
-            Log.verbose(`Setting ${key} to ${dt === 'object' ? JSON.stringify(value) : value}`);
+            Log.verbose(`Setting ${key} to ${dt === 'object' ? JSON.stringify(loggedValue) : loggedValue}`);
             return new Setting(value, defaultValue);
         }
 
@@ -108,7 +110,7 @@ export default class ConfigBase {
                 switch (vt) {
                     case 'boolean':
                     case 'number':
-                        Log.warn(`${space}Coerced to string value '${value.toString()}'`);
+                        Log.warn(`${space}Coerced to string value '${loggedValue.toString()}'`);
                         return new Setting(value.toString(), defaultValue);
                 }
                 break;
@@ -123,7 +125,7 @@ export default class ConfigBase {
         }
 
         const ret = (typeof defaultValue === 'function') ? defaultValue() : defaultValue;
-        Log.error(`${space}Could not coerce. Ignoring value '${value}' and setting to '${ret}'`);
+        Log.error(`${space}Could not coerce. Ignoring value '${loggedValue}' and setting to '${ret}'`);
         return new Setting(null, ret);
     }
 }

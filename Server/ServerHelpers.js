@@ -10,6 +10,7 @@ export { isBinary, testFfmpeg, testHostPort } from './RuntimeChecks.js';
 import { ServerEventHandler, ServerEvents, waitForServerEvent } from './ServerEvents.js';
 import { ServerState, SetServerState } from './ServerState.js';
 import { Config } from './Config/MarkerEditorConfig.js';
+import { redactSecrets } from './Config/LogRedaction.js';
 import ServerError from './ServerError.js';
 
 
@@ -57,7 +58,7 @@ export function sendJsonError(res, error, code) {
 export function sendJsonSuccess(res, data) {
     // TMI logging, post the entire response, for verbose just indicate we succeeded.
     if (Log.getLevel() <= ConsoleLog.Level.TMI) {
-        Log.tmi(data ? JSON.parse(JSON.stringify(data)) : 'true', 'Success');
+        Log.tmi(data ? JSON.parse(JSON.stringify(data, redactSecrets)) : 'true', 'Success');
     } else {
         Log.verbose(true, 'Success');
     }
