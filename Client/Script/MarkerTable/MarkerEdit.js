@@ -1,5 +1,5 @@
 import { $, $$, $append, $clear, $divHolder, $label, $option, $select, $span } from '../HtmlHelpers.js';
-import { msToHms, realMs, timeToMs } from '../Common.js';
+import { ctrlOrMeta, msToHms, realMs, timeToMs } from '../Common.js';
 import { ContextualLog } from '/Shared/ConsoleLog.js';
 
 import { addWindowResizedListener, isSmallScreen } from '../WindowResizeEventHandler.js';
@@ -154,7 +154,7 @@ class MarkerEdit {
      * and changing the marker type.
      * @param {KeyboardEvent} e */
     #timeInputEditShortcutHandler(e) {
-        if (e.shiftKey || e.ctrlKey || e.altKey) {
+        if (e.shiftKey || ctrlOrMeta(e) || e.altKey) {
             return;
         }
 
