@@ -25,7 +25,11 @@ const badStateWhitelist = new Set([
     PostCommands.GetConfig,
     PostCommands.ValidateConfig,
     PostCommands.ValidateConfigValue,
-    PostCommands.SetConfig]
+    PostCommands.SetConfig,
+    // If authentication is enabled, users still need to be able to sign in to fix the config.
+    PostCommands.Login,
+    PostCommands.Logout,
+    PostCommands.NeedsPassword]
 );
 
 /** Subset of server commands that are accepted when the user is not signed in (and auth is enabled). */

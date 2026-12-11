@@ -69,6 +69,8 @@ class AuthTest extends TestBase {
             this.loginWithMismatchedUsernameRejected,
             this.loginAllowedWhileServerSuspended,
             this.coreCommandsBlockedWhileSuspendedEvenWhenAuthenticated,
+            this.loginAllowedWithInvalidConfig,
+            this.loginRateLimitedWithInvalidConfig,
             this.multipleConcurrentSessionsAreValidTest,
             this.expiredOrInvalidSessionDoesNotAffectOtherSessionsTest,
             this.activeSessionIsExtendedTest,
@@ -742,6 +744,81 @@ class AuthTest extends TestBase {
     }
 
     /**
+     * If the config is invalid, users still need to be able to sign in to fix it, but nothing else should be exposed. */
+    async loginAllowedWithInvalidConfig() {
+        await this.#setInitialPassword();
+        this.#verifySuccess(await this.send(PostCommands.Logout), 'logout before invalidating config');
+        try {
+            await this.#restartWithInvalidDatabase();
+
+            const needsPassword = await this.send(PostCommands.NeedsPassword);
+            TestHelpers.verify(needsPassword?.value === false,
+                `Expected check_password to return false with an invalid config, found ${JSON.stringify(needsPassword)}.`);
+
+            await this.#verifyBlocked(401, 'while signed out with an invalid config', [
+                PostCommands.GetConfig,
+                PostCommands.SetConfig,
+                PostCommands.ValidateConfig,
+                PostCommands.ChangePassword,
+                PostCommands.Logout,
+                PostCommands.GetLibraries,
+            ]);
+
+            await this.#verifyLoginRejected('WrongUser', 'login as the wrong user with an invalid config');
+            await this.#verifyLogin(AuthTest.#username, 'login with an invalid config');
+            await this.#verifyBlocked(503, 'while signed in with an invalid config', [
+                PostCommands.ChangePassword,
+                PostCommands.GetLibraries,
+            ]);
+
+            this.#verifySuccess(await this.send(PostCommands.Logout), 'logout with an invalid config');
+            await this.#verifyBlocked(401, 'after signing out with an invalid config', [PostCommands.GetConfig]);
+
+            // Make sure signing in actually lets us fix things.
+            await this.#verifyLogin(AuthTest.#username, 'second login with an invalid config');
+            const config = await this.send(PostCommands.GetConfig);
+            TestHelpers.verify(config.state === ServerConfigState.Invalid,
+                `Expected get_config state=${ServerConfigState.Invalid}, found ${config.state}.`);
+            config.database.value = TestBase.testDbPath;
+            this.#verifySuccess(
+                await this.sendBody(PostCommands.SetConfig, { config : JSON.stringify(config) }), 'fixing an invalid config');
+            await this.#waitForRunning();
+            TestHelpers.verify(Array.isArray(await this.send(PostCommands.GetLibraries)),
+                'Expected the session to still be valid after fixing the config.');
+        } finally {
+            await this.#restoreDatabase();
+        }
+    }
+
+    /**
+     * Login attempts should still be rate limited when the config is invalid. */
+    async loginRateLimitedWithInvalidConfig() {
+        await this.#setInitialPassword();
+        this.#verifySuccess(await this.send(PostCommands.Logout), 'logout before invalidating config');
+        try {
+            await this.#restartWithInvalidDatabase();
+
+            using _expectFailure = new ExpectLog(ConsoleLog.Level.Error);
+            const statuses = [];
+            for (let i = 0; i < 6; ++i) {
+                const form = new FormData();
+                form.append('username', AuthTest.#username);
+                form.append('password', 'WrongPassword!');
+
+                // No harness header, since that bypasses rate limiting.
+                const response = await fetch(`http://localhost:3233/${PostCommands.Login}`, { method : 'POST', body : form });
+                await response.arrayBuffer();
+                statuses.push(response.status);
+            }
+
+            TestHelpers.verify(statuses.join() === '401,401,401,401,401,429',
+                `Expected five rejected logins followed by a rate limited one, found ${statuses.join()}.`);
+        } finally {
+            await this.#restoreDatabase();
+        }
+    }
+
+    /**
      * Two sessions for the same user (e.g. different browser tabs) should both be valid concurrently.
      * Verifies the session store doesn't invalidate prior sessions on new login. */
     async multipleConcurrentSessionsAreValidTest() {
@@ -895,12 +972,37 @@ class AuthTest extends TestBase {
     }
 
     /** Wait for the server to be running again after a restart. */
-    async #waitForRunning() {
-        for (let i = 0; i < 50 && GetServerState() !== ServerState.Running; ++i) {
+    async #waitForRunning(expectedState=ServerState.Running) {
+        for (let i = 0; i < 50 && GetServerState() !== expectedState; ++i) {
             await new Promise(resolve => { setTimeout(resolve, 100); });
         }
 
-        TestHelpers.verify(GetServerState() === ServerState.Running, `Timed out waiting for the server to restart.`);
+        TestHelpers.verify(GetServerState() === expectedState, `Timed out waiting for the server to restart.`);
+    }
+
+    /** Restart the server with a database path that doesn't exist. */
+    async #restartWithInvalidDatabase() {
+        const config = JSON.parse(readFileSync(TestBase.testConfig).toString());
+        config.database = join(TestBase.root, 'missing-plex-db.db');
+        fs.writeFileSync(TestBase.testConfig, JSON.stringify(config));
+        await this.send(PostCommands.ServerRestart);
+        await this.#waitForRunning(ServerState.RunningWithoutConfig);
+    }
+
+    /** Restart the server with a valid database path, regardless of whether the config is currently valid. */
+    async #restoreDatabase() {
+        this.#writeConfig(AuthTest.#defaultTimeout);
+        await this.send(PostCommands.ServerRestart);
+        await this.#waitForRunning();
+    }
+
+    /** Verify that all of the given commands fail with the given status. */
+    async #verifyBlocked(status, action, commands) {
+        using _expectFailure = new ExpectLog(ConsoleLog.Level.Error);
+        for (const command of commands) {
+            const response = await this.sendBody(command, {}, true /*raw*/);
+            await TestHelpers.verifyError(response, status, `${command} ${action}`);
+        }
     }
 
     /** Verify that a request with the given session succeeds, and that the session and its cookie now expire after the given timeout. */
