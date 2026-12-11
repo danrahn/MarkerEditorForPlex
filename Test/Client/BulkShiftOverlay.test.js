@@ -6,6 +6,7 @@ vi.mock('../../Client/Script/Overlay.js', () => ({
         build : (_options, container) => document.body.appendChild(container),
         dismiss : vi.fn(),
         get : () => null,
+        show : vi.fn(),
         showing : () => true,
     },
 }));
@@ -15,7 +16,7 @@ vi.mock('../../Client/Script/AnimationHelpers.js', () => ({
 }));
 
 vi.mock('../../Client/Script/Commands.js', () => ({
-    ServerCommands : { shift : vi.fn() },
+    ServerCommands : { shift : vi.fn(), checkShift : vi.fn() },
 }));
 
 vi.mock('../../Client/Script/PlexClientState.js', () => ({
@@ -547,3 +548,66 @@ describe('BulkShiftOverlay warning messages', () => {
         expect(message()).toBe('unresolvedPlus');
     });
 });
+
+describe('BulkShiftOverlay customize failures', () => {
+    const marker = { id : 5, parentId : 10, seasonId : 2, showId : 1, start : 10_000, end : 20_000, markerType : 'intro' };
+    const checkResult = {
+        applied : false,
+        conflict : false,
+        overflow : false,
+        allMarkers : [marker],
+        episodeData : { 10 : { metadataId : 10, seasonIndex : 1, index : 1, duration : 100_000 } },
+    };
+
+    const flush = () => new Promise(r => { setTimeout(r); });
+
+    /** @type {HTMLElement} */
+    let focusBack;
+    beforeEach(() => {
+        document.body.innerHTML = '';
+        focusBack = document.body.appendChild(document.createElement('button'));
+        Overlay.show.mockClear();
+        ServerCommands.checkShift.mockReset();
+    });
+
+    afterEach(() => {
+        vi.restoreAllMocks();
+    });
+
+    /** Verify that an error overlay is shown, and that dismissing it reshows the bulk shift overlay with the original focus target. */
+    const expectErrorOverlay = () => {
+        expect(Overlay.show).toHaveBeenCalledOnce();
+        const showSpy = vi.spyOn(BulkShiftOverlay.prototype, 'show');
+        Overlay.show.mock.calls[0][2]();
+        expect(showSpy).toHaveBeenCalledExactlyOnceWith(focusBack);
+    };
+
+    it('shows an error if the customize request fails', async () => {
+        new BulkShiftOverlay({ metadataId : 1, title : 'Show' }).show(focusBack);
+        ServerCommands.checkShift.mockRejectedValueOnce(new Error('Request failed'));
+        $customize().click();
+        await flush();
+        expect(ServerCommands.checkShift).toHaveBeenCalledOnce();
+        expectErrorOverlay();
+    });
+
+    it('shows an error if refreshing the table after changing the marker type fails', async () => {
+        new BulkShiftOverlay({ metadataId : 1, title : 'Show' }).show(focusBack);
+        ServerCommands.checkShift.mockResolvedValueOnce(checkResult);
+        $customize().click();
+        await flush();
+        expect(Overlay.show).not.toHaveBeenCalled();
+
+        ServerCommands.checkShift.mockRejectedValueOnce(new Error('Request failed'));
+        const select = document.getElementById('markerTypeSelect');
+        select.value = select.options[1].value;
+        select.dispatchEvent(new Event('change'));
+        await flush();
+        expectErrorOverlay();
+    });
+});
+
+/** Find the Customize button. */
+function $customize() {
+    return [...document.querySelectorAll('#bulkActionButtons .buttonText')].find(b => b.textContent === 'Customize').parentElement;
+}

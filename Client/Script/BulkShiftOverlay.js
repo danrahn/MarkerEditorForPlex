@@ -2,12 +2,12 @@ import { $, $append, $br, $div, $divHolder, $h, $hr, $label, $textSpan, toggleCl
 import { msToHms, pad0, toggleVisibility } from './Common.js';
 
 import { BulkActionCommon, BulkActionRow, BulkActionTable, BulkActionType } from './BulkActionCommon.js';
+import { errorMessage, errorResponseOverlay } from './ErrorHandling.js';
 import { Attributes } from './DataAttributes.js';
 import { BulkShiftStickySettings } from 'StickySettings';
 import ButtonCreator from './ButtonCreator.js';
 import { ContextualLog } from '/Shared/ConsoleLog.js';
 import { customCheckbox } from './CommonUI.js';
-import { errorMessage } from './ErrorHandling.js';
 import Icons from './Icons.js';
 import { MarkerEnum } from '/Shared/MarkerType.js';
 import Overlay from './Overlay.js';
@@ -82,6 +82,11 @@ class BulkShiftOverlay {
     #stickySettings = new BulkShiftStickySettings();
 
     /**
+     * The element to set focus back to after the overlay is dismissed.
+     * @type {HTMLElement} */
+    #focusBack;
+
+    /**
      * Construct a new shift overlay.
      * @param {ShowData|SeasonData} mediaItem */
     constructor(mediaItem) {
@@ -92,6 +97,7 @@ class BulkShiftOverlay {
      * Launch the bulk shift overlay.
      * @param {HTMLElement} focusBack The element to set focus back to after the bulk overlay is dismissed. */
     show(focusBack) {
+        this.#focusBack = focusBack;
         const container = $div({ id : 'bulkShiftContainer', class : 'bulkActionContainer' });
         const title = $h(1, `Shift Markers for ${this.#mediaItem.title}`);
         this.#startTime = new TimeInput(
@@ -436,10 +442,19 @@ class BulkShiftOverlay {
     }
 
     /**
-     * Retrieves marker information for the current metadata id and displays it in a table for the user. */
+     * Retrieves marker information for the current metadata id and displays it in a table for the user.
+     * @returns {Promise<boolean>} Whether the table was successfully retrieved. */
     async #check() {
-        const shiftResult = await ServerCommands.checkShift(this.#mediaItem.metadataId, this.#applyTo());
+        let shiftResult;
+        try {
+            shiftResult = await ServerCommands.checkShift(this.#mediaItem.metadataId, this.#applyTo());
+        } catch (err) {
+            errorResponseOverlay('Unable to retrieve markers to shift, please try again later', err, () => this.show(this.#focusBack));
+            return false;
+        }
+
         this.#showCustomizeTable(shiftResult);
+        return true;
     }
 
     /**
