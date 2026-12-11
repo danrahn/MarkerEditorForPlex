@@ -1,7 +1,6 @@
 import { Store } from 'express-session';
 
 import { AuthDB } from './AuthDatabase.js';
-import { Config } from '../Config/MarkerEditorConfig.js';
 import { ContextualLog } from '../../Shared/ConsoleLog.js';
 import ServerError from '../ServerError.js';
 import { SessionSecretTableName } from './AuthenticationConstants.js';
@@ -11,6 +10,7 @@ import { SessionSecretTableName } from './AuthenticationConstants.js';
 
 /**
  * @typedef {Object} SessionStoreOptions
+ * @property {number} expire The session timeout, in seconds.
  * @property {boolean?} clear Whether to clear expired sessions after a given interval
  * @property {number?} clearIntervalMs The interval to check for cleared sessions, in milliseconds.
  */
@@ -73,6 +73,7 @@ export default class Sqlite3Store extends Store {
         }
 
         this.#options = {
+            expire : options.expire,
             clear : options.clear === undefined ? true : options.clear,
             clearIntervalMs : options.intervalMs || ExpireCheckDefaultInterval,
         };
@@ -88,7 +89,7 @@ export default class Sqlite3Store extends Store {
      * @param {Session} session
      * @param {EmptyStoreCallback} callback */
     set(sessionId, session, callback=doNothing) {
-        const maxAge = session.cookie?.maxAge || this.#expire(); // One day default
+        const maxAge = session.cookie?.maxAge || this.#expire();
         const expireTime = Math.floor(new Date(new Date().getTime() + maxAge).getTime() / 1000);
         try {
             this.#db().run(`INSERT OR REPLACE INTO sessions VALUES(?, ?, ?)`, [sessionId, JSON.stringify(session), expireTime]);
@@ -101,19 +102,33 @@ export default class Sqlite3Store extends Store {
     }
 
     /**
-     * Retrieve an existing session
+     * Retrieve an existing session, switching it over to the current session timeout if that has changed.
      * @param {string} sessionId
      * @param {(err?: any, session?: SessionData| null) => null} callback */
     get(sessionId, callback=doNothing) {
         let session;
         try {
             session = this.#db().get(
-                `SELECT session FROM sessions WHERE session_id=? AND strftime('%s', 'now') < expire`, [sessionId]);
+                `SELECT session, expire FROM sessions WHERE session_id=? AND strftime('%s', 'now') < expire`, [sessionId]);
         } catch (ex) {
             callback(ex);
         }
 
-        callback(null, session ? JSON.parse(session.session) : null);
+        const data = session ? JSON.parse(session.session) : null;
+        if (data) {
+            // If the timeout was shortened, the stored expiration is too far in the future. Don't
+            // let a session that's been idle for longer than the new timeout become active again.
+            const shortenedBy = data.cookie.originalMaxAge - this.#expire();
+            if (shortenedBy > 0 && session.expire * 1000 - shortenedBy <= Date.now()) {
+                this.destroy(sessionId, err => callback(err, null));
+                return;
+            }
+
+            // express-session uses this to renew the session and its cookie.
+            data.cookie.originalMaxAge = this.#expire();
+        }
+
+        callback(null, data);
     }
 
     /**
@@ -176,7 +191,7 @@ export default class Sqlite3Store extends Store {
     }
 
     /**
-     * Update the expiration time of the given session.
+     * Update the expiration time of the given session, along with the timeout it's based on.
      * @param {string} sessionId
      * @param {SessionData} session
      * @param {EmptyStoreCallback} callback */
@@ -184,8 +199,9 @@ export default class Sqlite3Store extends Store {
         const expireTime = new Date(session?.cookie?.expires || (new Date().getTime() + this.#expire())).getTime();
         try {
             this.#db().run(
-                `UPDATE sessions SET expire=? WHERE session_id=? AND strftime('%s', 'now') < expire;`,
-                [Math.floor(expireTime / 1000), sessionId]
+                `UPDATE sessions SET expire=?, session=json_set(session, '$.cookie.originalMaxAge', ?)
+                WHERE session_id=? AND strftime('%s', 'now') < expire;`,
+                [Math.floor(expireTime / 1000), session?.cookie?.originalMaxAge ?? this.#expire(), sessionId]
             );
         } catch (ex) {
             callback(ex);
@@ -208,7 +224,8 @@ export default class Sqlite3Store extends Store {
         }
     }
 
-    #expire() { return Config.authSessionTimeout() * 1000; }
+    /** The current session timeout, in milliseconds. */
+    #expire() { return this.#options.expire * 1000; }
 
     #db() { return AuthDB?.db(); }
 }

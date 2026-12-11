@@ -6,6 +6,7 @@ import { tmpdir } from 'os';
 import TestBase, { ExpectLog } from '../TestBase.js';
 import TestHelpers from '../TestHelpers.js';
 
+import { GetServerState, ServerState } from '../../Server/ServerState.js';
 import { getTestHarnessToken, TestHarnessHeader } from '../../Server/CLIHandler.js';
 import { SessionTableName, UserTableName } from '../../Server/Authentication/AuthenticationConstants.js';
 import { AuthDB } from '../../Server/Authentication/AuthDatabase.js';
@@ -24,6 +25,7 @@ class AuthTest extends TestBase {
     static #initialPassword = 'Password123!';
     static #nextPassword = 'Password456!';
     static #nextUsername = 'NewAuthUser';
+    static #defaultTimeout = 3600;
 
     constructor() {
         super();
@@ -60,20 +62,13 @@ class AuthTest extends TestBase {
             this.expiredOrInvalidSessionDoesNotAffectOtherSessionsTest,
             this.activeSessionIsExtendedTest,
             this.inactiveSessionIsNotRevivedTest,
+            this.timeoutChangeAppliesToExistingSessionsTest,
         ];
     }
 
     className() { return 'AuthTest'; }
 
-    setupConfig() {
-        this.createConfig({
-            authentication : {
-                enabled : true,
-                sessionTimeout : 3600,
-                trustProxy : false,
-            }
-        });
-    }
+    setupConfig() { this.#writeConfig(AuthTest.#defaultTimeout); }
 
     /**
      * When auth is enabled without a password, the server should require initial setup. */
@@ -673,6 +668,82 @@ class AuthTest extends TestBase {
             TestHelpers.verify(expire === expected,
                 `Expected ${description} session's expiration to be ${expected}, found ${expire}.`);
         }
+    }
+
+    /**
+     * Existing sessions should switch to a new session timeout (shorter or longer) the next time they're used,
+     * unless they've already been idle for longer than the new timeout. */
+    async timeoutChangeAppliesToExistingSessionsTest() {
+        try {
+            // Restart before logging in, since the current session secret was removed from the database
+            // during test setup, which means sessions signed with it wouldn't survive a restart.
+            await this.#restartWithTimeout(7200);
+            await this.#setInitialPassword();
+            const idle = await this.#sessionCookieFromLogin();
+            const active = await this.#sessionCookieFromLogin();
+            const now = Math.floor(Date.now() / 1000);
+            this.#setSessionExpiration(idle, now + 7200 - 3700); // Last used 3700 seconds ago
+            this.#setSessionExpiration(active, now + 7200 - 3500); // Last used 3500 seconds ago
+
+            // Make multiple requests, to ensure the session is still considered active after switching to the new timeout.
+            await this.#restartWithTimeout(3600);
+            await this.#verifySessionTimeout(active, 3600);
+            await this.#verifySessionTimeout(active, 3600);
+            await this.#verifySessionRejected(idle, 'idle session after shortening timeout');
+
+            // Once it's been rejected, going back to the old timeout shouldn't bring the idle session back.
+            await this.#restartWithTimeout(7200);
+            await this.#verifySessionTimeout(active, 7200);
+            await this.#verifySessionTimeout(active, 7200);
+            await this.#verifySessionRejected(idle, 'idle session after restoring timeout');
+        } finally {
+            await this.#restartWithTimeout(AuthTest.#defaultTimeout);
+        }
+    }
+
+    /** Write the test config with the given session timeout. */
+    #writeConfig(sessionTimeout) {
+        this.createConfig({
+            authentication : {
+                enabled : true,
+                sessionTimeout : sessionTimeout,
+                trustProxy : false,
+            }
+        });
+    }
+
+    /** Change the session timeout and do a full restart, which is what happens when it's changed via set_config. */
+    async #restartWithTimeout(sessionTimeout) {
+        this.#writeConfig(sessionTimeout);
+        await this.send(PostCommands.ServerRestart);
+        for (let i = 0; i < 50 && GetServerState() !== ServerState.Running; ++i) {
+            await new Promise(resolve => { setTimeout(resolve, 100); });
+        }
+
+        TestHelpers.verify(GetServerState() === ServerState.Running, `Timed out waiting for the server to restart.`);
+    }
+
+    /** Verify that a request with the given session succeeds, and that the session and its cookie now expire after the given timeout. */
+    async #verifySessionTimeout(cookie, timeout) {
+        const now = Math.floor(Date.now() / 1000);
+        const response = await this.#fetchWithCookie(PostCommands.GetLibraries, cookie);
+        await response.arrayBuffer(); // The session is updated before the response ends, but potentially after headers are sent.
+        TestHelpers.verify(response.status === 200, `Expected session to be valid (200), found ${response.status}.`);
+
+        const cookieExpire = /Expires=(?<expires>[^;]+)/i.exec(response.headers.get('set-cookie') || '')?.groups.expires;
+        const expirations = { session : this.#sessionExpiration(cookie), cookie : Math.floor(Date.parse(cookieExpire) / 1000) };
+        for (const [description, expire] of Object.entries(expirations)) {
+            const remaining = expire - now;
+            TestHelpers.verify(remaining >= timeout && remaining < timeout + 60,
+                `Expected ${description} to expire in ${timeout} seconds, found ${remaining}.`);
+        }
+    }
+
+    /** Verify that a request with the given session is not authorized. */
+    async #verifySessionRejected(cookie, action) {
+        using _expectFailure = new ExpectLog(ConsoleLog.Level.Error);
+        const response = await this.#fetchWithCookie(PostCommands.GetLibraries, cookie);
+        await TestHelpers.verifyError(response, 401, action);
     }
 
     /** Extract the session id from a (signed) session cookie. */
