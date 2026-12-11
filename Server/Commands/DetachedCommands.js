@@ -902,7 +902,8 @@ async function detachedDiscard(response) {
 }
 
 /**
- * After a commit, update this session's backup actions to use the ids that staged markers have in the live database.
+ * Update this session's backup actions to use the ids that staged markers have in the live database.
+ * Must be called inside a backup database transaction.
  * @param {SqliteDatabase} forkDb
  * @param {number} checkpoint
  * @param {{[forkId: number]: number}} markerIdMap */
@@ -950,7 +951,10 @@ async function detachedCommit(response, resolution) {
     if (byParent.size > 0) {
         /** @type {{[oldId: number]: number}} */
         const markerIdMap = {};
-        withLiveDatabase(false /*readonly*/, liveDb => {
+
+        // Commit to the live database from inside of the backup database's transaction, so that if
+        // either one can't be updated, we don't end up with only half of the changes.
+        BackupManager.runInTransaction(() => withLiveDatabase(false /*readonly*/, liveDb => {
             // Grab the write lock up front, so we fail fast if PMS is using the database.
             liveDb.exec('BEGIN IMMEDIATE TRANSACTION;');
             try {
@@ -969,18 +973,25 @@ async function detachedCommit(response, resolution) {
                     result.insertedMarkers += plan.inserts.length;
                 }
 
+                remapBackupActions(forkDb, checkpoint, markerIdMap);
                 liveDb.exec('COMMIT TRANSACTION;');
             } catch (err) {
                 liveDb.rollbackIfActive();
                 throw err;
             }
-        });
+        }));
 
-        remapBackupActions(forkDb, checkpoint, markerIdMap);
         result.remappedMarkerIds = Object.keys(markerIdMap).length;
     }
 
-    const status = DetachedSession.finish();
+    let status;
+    try {
+        status = DetachedSession.finish();
+    } catch (err) {
+        throw new ServerError('Changes were written to the Plex database, but detached mode could not be turned off. ' +
+            `Commit again to finish, without discarding or making other changes first. ${err.message}`, 500);
+    }
+
     MarkerEditorConfig.SetRuntimeDatabasePath(null);
     await waitForServerEvent(ServerEvents.SoftRestart, response, {
         message : 'Detached mode committed.',

@@ -103,6 +103,10 @@ class DetachedModeTest extends TestBase {
             this.detachedCommitRetryRemapsMarkerIdsTest,
             this.detachedCommitRetryDoesNotRemapTwiceTest,
             this.detachedCommitRetryDoesNotRemapTwiceAfterAdoptTest,
+            this.detachedCommitEditAfterBackupFailureTest,
+            this.detachedCommitDiscardAfterBackupFailureTest,
+            this.detachedCommitSessionFileWriteFailureTest,
+            this.detachedDiscardSessionFileWriteFailureTest,
             this.detachedCommitWritesExtraDataTest,
             this.detachedDatabasePathChangeRejectedTest,
             this.detachedStartCreatesBaselineAndBackupSnapshotTest,
@@ -1695,14 +1699,23 @@ INSERT INTO actions (
     }
 
     /**
-     * If a commit is interrupted before the backup database is updated, committing again should update it. */
+     * If a commit is interrupted after writing to the live database, but before the backup
+     * database is updated, committing again should update it. */
     async detachedCommitRetryRemapsMarkerIdsTest() {
         const checkpoint = await this.#startSession();
         const first = await this.addMarker(Episode1, 1000, 5000, 'intro');
         await this.editMarker(first.id, 2000, 5000, 'intro');
-        await this.addMarker(Episode3, 2000, 5000, 'intro');
+        const second = await this.addMarker(Episode3, 2000, 5000, 'intro');
         this.#useLiveIds(2);
-        await this.#failCommit(BackupManager, 'remapMarkerIdsSince');
+        const { runInTransaction } = BackupManager;
+        await this.#failCommit(BackupManager, 'runInTransaction', operation => {
+            runInTransaction.call(BackupManager, () => {
+                operation();
+                throw new Error('Simulated interruption before saving to the backup database');
+            });
+        });
+
+        this.#verifySessionActions(checkpoint, [first.id, first.id, second.id]);
         const expected = [...this.#liveMarkers(Episode1), ...this.#liveMarkers(Episode3)];
         TestHelpers.verify(expected.length === 2, `Expected markers to be added to live, found ${JSON.stringify(expected)}.`);
 
@@ -1769,6 +1782,108 @@ INSERT INTO actions (
         await this.#verifyPurgeAndRestore(Episode3, ids[0]);
         await this.#verifyPurgeAndRestore(Episode1, ids[1]);
         await this.#verifyPurgeAndRestore(Episode1, ids[3]);
+    }
+
+    /**
+     * If we can't update the backup database, nothing should be written to live, so that
+     * markers can still be changed before trying again. */
+    async detachedCommitEditAfterBackupFailureTest() {
+        const { checkpoint, added } = await this.#failBackupUpdate();
+        await this.editMarker(added.id, 2000, 6000, 'intro');
+
+        await this.#previewAndCommit();
+        const live = this.#liveMarkers(Episode1);
+        TestHelpers.verify(live.length === 1 && live[0].id !== added.id && live[0].start === 2000 && live[0].end === 6000,
+            `Expected only the edited marker to be committed, found ${JSON.stringify(live)}.`);
+        this.#verifySessionActions(checkpoint, [live[0].id, live[0].id]);
+        await this.#verifyPurgeAndRestore(Episode1, live[0].id);
+    }
+
+    /**
+     * Same as above, but the user decides to throw away their changes instead. */
+    async detachedCommitDiscardAfterBackupFailureTest() {
+        const { checkpoint } = await this.#failBackupUpdate();
+        await this.send(PostCommands.DetachedDiscard);
+        this.#verifyLiveMarkers(Episode1, []);
+        this.#verifySessionActions(checkpoint, []);
+        await this.#verifyPurgedIds(Episode1, []);
+    }
+
+    /**
+     * Stage a marker that needs a new id, and attempt to commit it, with something going wrong after updating its id. */
+    async #failBackupUpdate() {
+        const checkpoint = await this.#startSession();
+        const added = await this.addMarker(Episode1, 1000, 5000, 'intro');
+        this.#useLiveIds(1);
+        const { remapMarkerIdsSince } = BackupManager;
+        await this.#failCommit(BackupManager, 'remapMarkerIdsSince', (...args) => remapMarkerIdsSince.apply(BackupManager, args));
+
+        this.#verifyLiveMarkers(Episode1, []);
+        this.#verifySessionActions(checkpoint, [added.id]);
+        const status = await this.send(PostCommands.DetachedStatus);
+        TestHelpers.verify(status.active, 'Expected detached mode to still be active after a failed commit.');
+        return { checkpoint, added };
+    }
+
+    /**
+     * If we can't save that the session ended after a commit, it should stay active so that it can be committed again. */
+    async detachedCommitSessionFileWriteFailureTest() {
+        const checkpoint = await this.#startSession();
+        await this.addMarker(Episode1, 1000, 5000, 'intro');
+        this.#useLiveIds(1);
+        const message = await this.#failSessionFileWrite(PostCommands.DetachedCommit);
+        TestHelpers.verify(message.includes('Commit again'), `Expected instructions for how to recover, found "${message}".`);
+        const live = this.#liveMarkers(Episode1);
+        TestHelpers.verify(live.length === 1, `Expected the marker to be committed, found ${JSON.stringify(live)}.`);
+
+        const result = await this.#previewAndCommit();
+        TestHelpers.verify(result.insertedMarkers === 0, `Expected nothing new to be committed, found ${JSON.stringify(result)}.`);
+        this.#verifyLiveStatus(await this.send(PostCommands.DetachedStatus));
+        this.#verifyLiveMarkers(Episode1, live);
+        this.#verifySessionActions(checkpoint, [live[0].id]);
+        await this.#verifyPurgeAndRestore(Episode1, live[0].id);
+    }
+
+    /**
+     * Same as above, but discarding changes. */
+    async detachedDiscardSessionFileWriteFailureTest() {
+        const checkpoint = await this.#startSession();
+        await this.addMarker(Episode1, 1000, 5000, 'intro');
+        await this.#failSessionFileWrite(PostCommands.DetachedDiscard);
+
+        await this.send(PostCommands.DetachedDiscard);
+        this.#verifyLiveStatus(await this.send(PostCommands.DetachedStatus));
+        this.#verifyLiveMarkers(Episode1, []);
+        this.#verifySessionActions(checkpoint, []);
+    }
+
+    /**
+     * Send a command that ends the session, but with a full disk preventing that from being saved.
+     * @param {string} command
+     * @returns {Promise<string>} The error message. */
+    async #failSessionFileWrite(command) {
+        const { renameSync } = fs;
+        const setRename = method => {
+            fs.renameSync = method;
+
+            // Update what the session manager sees when it imports renameSync.
+            syncBuiltinESMExports();
+        };
+
+        let message;
+        try {
+            using _expectFailure = new ExpectLog(ConsoleLog.Level.Error);
+            setRename(() => { throw Object.assign(new Error('ENOSPC: simulated rename failure'), { code : 'ENOSPC' }); });
+            const response = await this.send(command, {}, true /*raw*/);
+            TestHelpers.verify(response.status === 500, `Expected ${command} to fail, found status ${response.status}.`);
+            message = (await response.json()).Error;
+        } finally {
+            setRename(renameSync);
+        }
+
+        const status = await this.send(PostCommands.DetachedStatus);
+        TestHelpers.verify(status.active, `Expected detached mode to still be active after ${command} failed.`);
+        return message;
     }
 
     /**
@@ -2077,12 +2192,16 @@ INSERT INTO actions (
     }
 
     /**
-     * Attempt to commit, with the given method failing after the live database has been updated.
+     * Attempt to commit, with the given method failing.
      * @param {any} object
-     * @param {string} method */
-    async #failCommit(object, method) {
+     * @param {string} method
+     * @param {(...args: any) => void} [beforeFailure] Called with the method's arguments before failing. */
+    async #failCommit(object, method, beforeFailure=() => {}) {
         using _expectFailure = new ExpectLog(ConsoleLog.Level.Error);
-        object[method] = () => { throw new Error(`Simulated ${method} failure`); };
+        object[method] = (...args) => {
+            beforeFailure(...args);
+            throw new Error(`Simulated ${method} failure`);
+        };
 
         try {
             const response = await this.send(PostCommands.DetachedCommit, {}, true /*raw*/);

@@ -237,19 +237,21 @@ class DetachedSessionManager {
     }
 
     /**
-     * End detached mode and return to live mode. The fork database is marked for deferred cleanup. */
+     * End detached mode and return to live mode. The fork database is marked for deferred cleanup.
+     * @throws {Error} If the new state can't be saved, in which case detached mode stays active. */
     finish() {
         if (!this.active()) {
             return this.status();
         }
 
         const oldFork = this.#state.forkDatabasePath;
-        this.#state = {
+        const newState = {
             ...DetachedSessionManager.#defaultState(),
             staleForks : [...this.#state.staleForks, ...(oldFork ? [oldFork] : [])],
         };
 
-        this.#writeToDisk();
+        this.#writeToDisk(newState);
+        this.#state = newState;
         return this.status();
     }
 
@@ -477,11 +479,13 @@ FROM taggings WHERE tag_id=?;`, [markerTagId]);
         };
     }
 
-    /** Atomically persist the current state to disk. */
-    #writeToDisk() {
+    /**
+     * Atomically persist the given state to disk.
+     * @param {DetachedSessionState} [state] */
+    #writeToDisk(state=this.#state) {
         mkdirSync(this.#backupRoot, { recursive : true });
         const tempPath = `${this.#sessionFile}.tmp`;
-        writeFileSync(tempPath, JSON.stringify(this.#state, null, 2), { encoding : 'utf-8' });
+        writeFileSync(tempPath, JSON.stringify(state, null, 2), { encoding : 'utf-8' });
         this.#replaceSessionFile(tempPath);
     }
 

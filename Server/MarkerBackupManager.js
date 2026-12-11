@@ -988,8 +988,22 @@ $extraData, $sectionUUID, $restoresId, $parentGuid, $markerType, $final, $userCr
     }
 
     /**
-     * Remap marker ids in backup actions after a detached commit, for markers that were created in the
-     * fork but have a different id in the live database.
+     * Run the given (synchronous) operation in a transaction. If it fails, any changes it made to the backup database are undone.
+     * @param {() => void} operation Can't start its own backup database transactions. */
+    runInTransaction(operation) {
+        this.#actions.exec('BEGIN IMMEDIATE TRANSACTION;');
+        try {
+            operation();
+            this.#actions.exec('COMMIT TRANSACTION;');
+        } catch (err) {
+            this.#actions.rollbackIfActive();
+            throw err;
+        }
+    }
+
+    /**
+     * Remap marker ids in backup actions for a detached commit, for markers that were created in the
+     * fork but have a different id in the live database. Must be called inside a transaction.
      *
      * marker_id/restores_id are only remapped for in-session actions, but restored_id is remapped for
      * all rows, since restoring a purged marker during the session sets restored_id on the *original*
@@ -1010,17 +1024,16 @@ $extraData, $sectionUUID, $restoresId, $parentGuid, $markerType, $final, $userCr
         // move A's actions to C. Offset by 10 so we never collide with the -1/-2 restored_id sentinels.
         const tempId = id => -(id + 10);
         const uuidQuery = this.#sectionUuidQuery();
-        const transaction = new TransactionBuilder(this.#actions);
 
         // Phase 1: old ids -> temporary ids. marker_id/restores_id are scoped to in-session actions.
         for (const [oldId] of remapEntries) {
             for (const column of ['marker_id', 'restores_id']) {
-                transaction.addStatement(
+                this.#actions.run(
                     `UPDATE actions SET ${column}=? WHERE id>? AND ${column}=? AND ${uuidQuery.clause};`,
                     [tempId(oldId), checkpointActionId, oldId, ...uuidQuery.parameters]);
             }
 
-            transaction.addStatement(
+            this.#actions.run(
                 `UPDATE actions SET restored_id=? WHERE restored_id=? AND ${uuidQuery.clause};`,
                 [tempId(oldId), oldId, ...uuidQuery.parameters]);
         }
@@ -1028,13 +1041,12 @@ $extraData, $sectionUUID, $restoresId, $parentGuid, $markerType, $final, $userCr
         // Phase 2: temporary ids -> new ids. Temporary ids only exist where phase 1 put them.
         for (const [oldId, newId] of remapEntries) {
             for (const column of ['marker_id', 'restores_id', 'restored_id']) {
-                transaction.addStatement(
+                this.#actions.run(
                     `UPDATE actions SET ${column}=? WHERE ${column}=? AND ${uuidQuery.clause};`,
                     [newId, tempId(oldId), ...uuidQuery.parameters]);
             }
         }
 
-        transaction.exec();
         return remapEntries.length;
     }
 
