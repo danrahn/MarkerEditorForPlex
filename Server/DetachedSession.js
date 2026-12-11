@@ -24,6 +24,16 @@ export const DetachedBaselineTable = 'marker_editor_detached_baseline';
 const CurrentSessionVersion = 2;
 
 /**
+ * Error codes that can indicate something else (e.g. antivirus or a search indexer) temporarily locked a file we want to replace.
+ * @readonly */
+const FileLockedErrors = new Set(['EPERM', 'EACCES', 'EBUSY']);
+
+/**
+ * How long to wait before each attempt to replace a locked file, in milliseconds. This blocks the server, so keep the total short.
+ * @readonly */
+const FileLockedRetryDelays = [10, 25, 50, 100, 200, 400];
+
+/**
  * @typedef {{
  *  version: number,
  *  mode: 'live'|'detached',
@@ -472,6 +482,30 @@ FROM taggings WHERE tag_id=?;`, [markerTagId]);
         mkdirSync(this.#backupRoot, { recursive : true });
         const tempPath = `${this.#sessionFile}.tmp`;
         writeFileSync(tempPath, JSON.stringify(this.#state, null, 2), { encoding : 'utf-8' });
+        this.#replaceSessionFile(tempPath);
+    }
+
+    /**
+     * Replace the session file with the given file, retrying for a short time if something else is using it. Intentionally
+     * synchronous, since callers rely on nothing else being able to run between changing the state and saving it.
+     * @param {string} tempPath
+     * @throws {Error} If the file couldn't be replaced. The existing session file won't have been changed. */
+    #replaceSessionFile(tempPath) {
+        for (const delay of FileLockedRetryDelays) {
+            try {
+                renameSync(tempPath, this.#sessionFile);
+                return;
+            } catch (err) {
+                if (!FileLockedErrors.has(err.code)) {
+                    throw err;
+                }
+
+                Log.verbose(`Failed to save detached session file (${err.code}), trying again in ${delay}ms.`);
+                Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, delay);
+            }
+        }
+
+        // Last attempt. If it's still locked, let the caller deal with it.
         renameSync(tempPath, this.#sessionFile);
     }
 }

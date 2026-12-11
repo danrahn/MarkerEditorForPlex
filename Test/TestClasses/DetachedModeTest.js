@@ -1,5 +1,6 @@
-import { existsSync, readFileSync, writeFileSync } from 'fs';
+import fs, { existsSync, readFileSync, rmSync, writeFileSync } from 'fs';
 import { join } from 'path';
+import { syncBuiltinESMExports } from 'module';
 
 import TestBase, { ExpectLog } from '../TestBase.js';
 import TestHelpers from '../TestHelpers.js';
@@ -7,13 +8,14 @@ import TestHelpers from '../TestHelpers.js';
 import { ConsoleLog } from '../../Shared/ConsoleLog.js';
 
 import { DetachedConflictResolution, MarkerConflictResolution } from '../../Shared/PlexTypes.js';
+import { DetachedSession, DetachedSessionManager } from '../../Server/DetachedSession.js';
 import { GetServerState, ServerState } from '../../Server/ServerState.js';
 import { ServerEvents, waitForServerEvent } from '../../Server/ServerEvents.js';
 import { BackupManager } from '../../Server/MarkerBackupManager.js';
-import { DetachedSession } from '../../Server/DetachedSession.js';
 import { ExtraData } from '../../Server/PlexQueryManager.js';
 import { MarkerEnum } from '../../Shared/MarkerType.js';
 import { PostCommands } from '../../Shared/PostCommands.js';
+import { ProjectRoot } from '../../Server/Config/MarkerEditorConfig.js';
 import SqliteDatabase from '../../Server/SqliteDatabase.js';
 
 /**
@@ -104,6 +106,9 @@ class DetachedModeTest extends TestBase {
             this.detachedCommitWritesExtraDataTest,
             this.detachedDatabasePathChangeRejectedTest,
             this.detachedStartCreatesBaselineAndBackupSnapshotTest,
+            this.detachedSessionFileLockedTemporarilyTest,
+            this.detachedSessionFileUnexpectedErrorTest,
+            this.detachedSessionFileLockedPermanentlyTest,
         ];
     }
 
@@ -1832,6 +1837,98 @@ INSERT INTO actions (
                 `Expected ${liveMarkerCount} baseline markers, found ${baselineCount}.`);
         } finally {
             fork.close();
+        }
+    }
+
+    /**
+     * Something else (e.g. antivirus) temporarily locking the session file shouldn't stop us from loading the session. */
+    detachedSessionFileLockedTemporarilyTest() {
+        for (const code of ['EPERM', 'EACCES', 'EBUSY']) {
+            // The first write saves that we need to recover, and the second saves that we got rid of the missing fork.
+            const result = this.#loadSessionWithFailingRename(code, 2 /*failures*/);
+            TestHelpers.verify(!result.error, `Expected loading the session to succeed after ${code}, found "${result.error?.message}".`);
+            TestHelpers.verify(result.renames === 6, `Expected 2 writes with 3 attempts each after ${code}, found ${result.renames}.`);
+            const session = JSON.parse(result.after);
+            TestHelpers.verify(session.mode === 'live' && session.recoveryPending && session.staleForks.length === 0,
+                `Expected the recovered session to be saved after ${code}, found ${result.after}.`);
+            TestHelpers.verify(!result.tempExists, `Expected no temporary session file to be left behind after ${code}.`);
+        }
+    }
+
+    /**
+     * Errors that won't go away on their own shouldn't be retried. */
+    detachedSessionFileUnexpectedErrorTest() {
+        const result = this.#loadSessionWithFailingRename('ENOSPC');
+        TestHelpers.verify(result.error?.code === 'ENOSPC', `Expected the original error, found "${result.error?.message}".`);
+        TestHelpers.verify(result.renames === 1 && result.waited === 0,
+            `Expected no retries, found ${result.renames} attempts (waited ${result.waited}ms).`);
+        TestHelpers.verify(result.after === result.before, `Expected the existing session file to be untouched, found ${result.after}.`);
+    }
+
+    /**
+     * If the session file never becomes available, we should eventually give up without losing what's already there. */
+    detachedSessionFileLockedPermanentlyTest() {
+        const result = this.#loadSessionWithFailingRename('EPERM');
+        TestHelpers.verify(result.error?.code === 'EPERM', `Expected the original error, found "${result.error?.message}".`);
+        TestHelpers.verify(result.renames > 1 && result.waited > 0 && result.waited < 2000,
+            `Expected a limited number of retries, found ${result.renames} attempts (waited ${result.waited}ms).`);
+        TestHelpers.verify(result.after === result.before, `Expected the existing session file to be untouched, found ${result.after}.`);
+    }
+
+    /**
+     * Load a session whose fork is missing (which makes us save the session), with attempts to replace the session file failing.
+     * @param {string} code The error code to fail with.
+     * @param {number} failures The number of times to fail before each successful attempt. */
+    #loadSessionWithFailingRename(code, failures=Infinity) {
+        const sessionFile = join(TestBase.root, 'Backup', 'detachedSession.json');
+        const before = JSON.stringify({
+            mode : 'detached',
+            liveDatabasePath : TestBase.testDbPath,
+            forkDatabasePath : join(TestBase.root, 'Backup', 'Detached', 'missing.db'),
+        });
+
+        let renames = 0;
+        let failed = 0;
+        let waited = 0;
+        let error = null;
+        const { renameSync } = fs;
+        const { wait } = Atomics;
+        try {
+            writeFileSync(sessionFile, before);
+            fs.renameSync = (...args) => {
+                ++renames;
+                if (failed++ < failures) {
+                    throw Object.assign(new Error(`${code}: simulated rename failure`), { code });
+                }
+
+                failed = 0;
+                renameSync(...args);
+            };
+
+            // Update what the session manager sees when it imports renameSync.
+            syncBuiltinESMExports();
+            Atomics.wait = (_array, _index, _value, timeout) => {
+                waited += timeout;
+                return 'timed-out';
+            };
+
+            try {
+                DetachedSessionManager.CreateInstance(ProjectRoot());
+            } catch (err) {
+                error = err;
+            } finally {
+                fs.renameSync = renameSync;
+                syncBuiltinESMExports();
+                Atomics.wait = wait;
+            }
+
+            const after = readFileSync(sessionFile, { encoding : 'utf-8' });
+            const tempExists = existsSync(`${sessionFile}.tmp`);
+            return { error, renames, waited, before, after, tempExists };
+        } finally {
+            rmSync(sessionFile, { force : true });
+            rmSync(`${sessionFile}.tmp`, { force : true });
+            DetachedSessionManager.CreateInstance(ProjectRoot());
         }
     }
 
