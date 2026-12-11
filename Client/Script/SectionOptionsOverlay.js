@@ -251,9 +251,9 @@ class SectionOptionsOverlay {
         try {
             const result = await ServerCommands.sectionDelete(PlexClientState.activeSection(), deleteType);
             await Overlay.show(
-                `<h2>Section Delete Succeeded</h2><hr>` +
-                    `Markers Deleted: ${result.deleted}<br>` +
-                    `Backup Entries Removed: ${result.backupDeleted}<br>`,
+                $plainDivHolder($h(2, `Section Delete Succeeded`), $hr(),
+                    `Markers Deleted: ${result.deleted}`, $br(),
+                    `Backup Entries Removed: ${result.backupDeleted}`, $br()),
                 'Reload',
                 // Easier to just reload the page instead of reconciling all the newly deleted markers
                 () => { window.location.reload(); },

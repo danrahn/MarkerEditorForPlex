@@ -53,7 +53,7 @@ const svgFetchMap = new Map();
  * @param {string} iconName
  * @param {string} svgString */
 function setCache(iconName, svgString) {
-    svgCache.set(iconName, $div(0, svgString).firstChild);
+    svgCache.set(iconName, $div(0, svgString, 0, { rawHtml : true }).firstChild);
 }
 
 /**

@@ -107,6 +107,20 @@ describe('Tooltip', () => {
         expect(tooltip.classList.contains('tooltipSticky')).toBe(false);
     });
 
+    it('never parses string tooltips as HTML', () => {
+        const target = createTarget();
+        const text = `<img src="x" onerror="alert('pwned')">`;
+        Tooltip.setTooltip(target, text, { delay : 0 });
+
+        const setter = vi.spyOn(Element.prototype, 'innerHTML', 'set');
+        hover(target);
+        vi.runOnlyPendingTimers();
+
+        expect(Tooltip.active()).toBe(true);
+        expect(document.querySelector('#tooltipInner')?.innerText).toBe(text);
+        expect(setter).not.toHaveBeenCalled();
+    });
+
     it('updates active sticky tooltips and only dismisses after leaving the tooltip', () => {
         const target = createTarget('stickyTarget');
         Tooltip.setTooltip(target, 'Initial tooltip', { delay : 0, sticky : true });

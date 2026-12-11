@@ -82,7 +82,7 @@ export default class Overlay {
             $clear(div);
             div.appendChild(message);
         } else {
-            div.innerHTML = message;
+            div.textContent = message;
         }
     }
 
@@ -297,7 +297,7 @@ export default class Overlay {
         if (newContent instanceof HTMLElement || newContent instanceof SVGElement) {
             container.appendChild(newContent);
         } else {
-            container.innerHTML = newContent;
+            container.textContent = newContent;
         }
 
         // If we have a close button, remove and re-add it to ensure tab navigation gets reset.

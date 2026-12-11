@@ -56,7 +56,7 @@ export function errorMessage(error) {
 
         if (error instanceof TypeError && error.message === 'Failed to fetch') {
             // Special handling of what's likely a server-side exit.
-            return error.toString() + '<br><br>The server may have exited unexpectedly, please check the console.';
+            return error.toString() + '. The server may have exited unexpectedly, please check the console.';
         }
 
         return error.toString();

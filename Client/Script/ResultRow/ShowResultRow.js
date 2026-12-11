@@ -286,7 +286,7 @@ export class ShowResultRow extends ShowResultRowBase {
         // Clear any existing tooltip to be safe
         Tooltip.removeTooltip(seasons);
         if (this.#seasonsFiltered === 0) {
-            seasons.innerHTML = baseText;
+            seasons.textContent = baseText;
         } else {
             Tooltip.setTooltip(seasons, `Current filter is hiding ${plural(this.#seasonsFiltered, 'season')}.`);
             $clear(seasons);

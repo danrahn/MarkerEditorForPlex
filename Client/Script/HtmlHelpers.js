@@ -5,6 +5,10 @@ import { addLongPressListener } from './LongPressHandler.js';
  * around document.buildNode[NS], making it easier to create large trees of elements and applying arbitrary attributes
  * to them in a single call (because why use a library when you can build it worse yourself?).
  *
+ * String content is always treated as plain text, as it often comes from the Plex database or the server. To get
+ * markup, build it out of elements. If that's not possible, $div accepts a `rawHtml` option, but it should only be
+ * used for static content that's shipped with the application.
+ *
  * All externally visible methods here should start with a '$' as an indication that it's specific
  * to Element creation/manipulation. No strong reason why this is the case, I just created a '$' method to
  * poorly mimic jQuery over 10 years ago and I like the consistency.
@@ -71,7 +75,7 @@ export function $code(content, attributes={}, events={}) {
  * @param {{[attribute: string]: string}} [attributes] Attributes to apply to the element (e.g. class, id, or custom attributes).
  * @param {string|HTMLElement|SVGElement} [content] The inner content of the element, either a string or an element.
  * @param {{[event: string]: EventListener|EventListener[]}} [events] Map of events (click/keyup/etc) to attach to the element.
- * @param {object} [options={}] Additional options
+ * @param {BuildNodeOptions} [options={}] Additional options
  * @returns {HTMLDivElement} */
 export function $div(attributes, content, events, options={}) {
     return buildNode('div', attributes, content, events, options);
@@ -449,12 +453,19 @@ export function $append(parent, ...elements) {
 ///
 
 /**
+ * @typedef {Object} BuildNodeOptions
+ * @property {any} [thisArg] The object to bind event listeners to.
+ * @property {boolean} [rawHtml=false] Parse string content as HTML instead of plain text. Must never be used
+ *                                     with data that comes from the Plex database, the server, or the user.
+ */
+
+/**
  * Helper method to create DOM elements.
  * @param {string} type The TAG to create.
  * @param {{[attribute: string]: string}} [attrs] Attributes to apply to the element (e.g. class, id, or custom attributes).
- * @param {string|HTMLElement|SVGElement} [content] The inner content of the element, either a string or an element.
+ * @param {string|Node} [content] The inner content of the element, either a plain text string or a node.
  * @param {{[event: string]: EventListener|EventListener[]}} [events] Map of events (click/keyup/etc) to attach to the element.
- * @param {object} [options={}] Additional options */
+ * @param {BuildNodeOptions} [options={}] Additional options */
 function buildNode(type, attrs, content, events, options={}) {
     const ele = document.createElement(type);
     return _buildNode(ele, attrs, content, events, options);
@@ -465,8 +476,9 @@ function buildNode(type, attrs, content, events, options={}) {
  * @param {string} ns The namespace to create the element under.
  * @param {string} type The type of element to create.
  * @param {{[attribute: string]: string}} [attrs] Attributes to apply to the element (e.g. class, id, or custom attributes).
- * @param {string|HTMLElement|SVGElement} [content] The inner content of the element, either a string or an element.
- * @param {{[event: string]: EventListener|EventListener[]}} [events] Map of events (click/keyup/etc) to attach to the element. */
+ * @param {string|Node} [content] The inner content of the element, either a plain text string or a node.
+ * @param {{[event: string]: EventListener|EventListener[]}} [events] Map of events (click/keyup/etc) to attach to the element.
+ * @param {BuildNodeOptions} [options={}] Additional options */
 function buildNodeNS(ns, type, attrs, content, events, options={}) {
     const ele = document.createElementNS(ns, type);
     return _buildNode(ele, attrs, content, events, options);
@@ -476,9 +488,9 @@ function buildNodeNS(ns, type, attrs, content, events, options={}) {
  * "Private" core method for buildNode and buildNodeNS, that handles both namespaced and non-namespaced elements.
  * @param {HTMLElement} ele The HTMLElement to attach the given properties to.
  * @param {{[attribute: string]: string}} [attrs] Attributes to apply to the element (e.g. class, id, or custom attributes).
- * @param {string|HTMLElement|SVGElement} [content] The inner content of the element, either a string or an element.
+ * @param {string|Node} [content] The inner content of the element, either a plain text string or a node.
  * @param {{[event: string]: EventListener|EventListener[]}} [events] Map of events (click/keyup/etc) to attach to the element.
- * @param {object} [options] */
+ * @param {BuildNodeOptions} [options] */
 function _buildNode(ele, attrs, content, events, options) {
     if (attrs) {
         for (const [key, value] of Object.entries(attrs)) {
@@ -491,10 +503,12 @@ function _buildNode(ele, attrs, content, events, options) {
     }
 
     if (content) {
-        if (content instanceof Element) {
+        if (content instanceof Node) {
             ele.appendChild(content);
-        } else {
+        } else if (options.rawHtml) {
             ele.innerHTML = content;
+        } else {
+            ele.textContent = content;
         }
     }
 
