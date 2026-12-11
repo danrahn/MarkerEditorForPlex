@@ -3,10 +3,15 @@ import TestHelpers from '../TestHelpers.js';
 
 import { ConsoleLog } from '../../Shared/ConsoleLog.js';
 
+import { GetServerState, ServerState } from '../../Server/ServerState.js';
+import { MarkerCache, MarkerCacheManager } from '../../Server/MarkerCacheManager.js';
+import { MarkerBackupManager } from '../../Server/MarkerBackupManager.js';
 import MarkerBreakdown from '../../Shared/MarkerBreakdown.js';
-import { MarkerCache } from '../../Server/MarkerCacheManager.js';
 import { MarkerEnum } from '../../Shared/MarkerType.js';
 import { PostCommands } from '../../Shared/PostCommands.js';
+import { ServerConfigState } from '../../Shared/ServerConfig.js';
+
+import { readFileSync } from 'fs';
 
 /**
  * Tests for MarkerCacheManager. The cache is built at server startup when extendedMarkerStats is enabled,
@@ -30,6 +35,9 @@ export default class MarkerCacheManagerTest extends TestBase {
             this.getSectionOverviewMatchesAggregateStats,
             this.nukeSectionRemovesAllMatchingMarkers,
             this.reinitializeRebuildsFromDatabase,
+            this.cacheBuildFailureFallsBack,
+            this.purgeBuildFailureFallsBack,
+            this.extendedStatsCanBeDisabledAfterFallback,
         ];
     }
 
@@ -43,6 +51,9 @@ export default class MarkerCacheManagerTest extends TestBase {
             }
         });
     }
+
+    /** Reset the config file, as some tests modify it. The server rereads it when resuming for the next test. */
+    testMethodTeardown() { this.setupConfig(); }
 
     /**
      * The cache should be populated with the seeded markers at server startup.
@@ -258,5 +269,105 @@ export default class MarkerCacheManagerTest extends TestBase {
 
         TestHelpers.verify(!MarkerCache.markerExists(markerId),
             `Expected ${markerId} to be absent after reinitialize() following a direct db delete.`);
+    }
+
+    /**
+     * If the marker cache can't be built on startup, extended stats should only be disabled for the current run. */
+    async cacheBuildFailureFallsBack() {
+        await this.#restartWithFailure(MarkerCacheManager, 'Create');
+        await this.#verifyFallback();
+    }
+
+    /**
+     * If purges can't be found on startup, extended stats should only be disabled for the current run,
+     * including when extended stats are enabled by default, and not explicitly set in the config file. */
+    async purgeBuildFailureFallsBack() {
+        this.createConfig({});
+        await this.#restartWithFailure(MarkerBackupManager.prototype, 'buildAllPurges');
+        await this.#verifyFallback();
+    }
+
+    /**
+     * The user should still be able to permanently disable extended stats after failing to build the marker cache. */
+    async extendedStatsCanBeDisabledAfterFallback() {
+        await this.#restartWithFailure(MarkerCacheManager, 'Create');
+        const config = await this.#getConfig();
+        config.extendedMarkerStats.value = false;
+
+        const result = await this.sendBody(PostCommands.SetConfig, { config : JSON.stringify(config) });
+        TestHelpers.verify(result.config?.state === ServerConfigState.ReloadNeeded,
+            `Expected disabling extended stats to require a reload, found ${JSON.stringify(result)}.`);
+        TestHelpers.verify(this.#extendedStatsInFile() === false,
+            `Expected extendedMarkerStats=false in the config file, found ${this.#extendedStatsInFile()}.`);
+
+        const newConfig = await this.#getConfig();
+        TestHelpers.verify(newConfig.extendedMarkerStats.value === false && newConfig.extendedStatsUnavailable === false,
+            `Expected extended stats to be disabled by the user, found ${JSON.stringify(newConfig.extendedMarkerStats)}, ` +
+            `extendedStatsUnavailable=${newConfig.extendedStatsUnavailable}.`);
+    }
+
+    /**
+     * Reconnect to the database, throwing when `method` is called during initialization.
+     * @param {object} target The class/prototype that owns `method`.
+     * @param {string} method */
+    async #restartWithFailure(target, method) {
+        const original = target[method];
+        target[method] = () => { throw new Error(`Test failure in ${method}`); };
+
+        try {
+            using _expectFailure = new ExpectLog(ConsoleLog.Level.Error);
+            await this.suspend();
+            await this.resume();
+        } finally {
+            target[method] = original; // eslint-disable-line require-atomic-updates
+        }
+    }
+
+    /**
+     * Verify that everything but extended stats still works after failing to build the marker cache during startup. */
+    async #verifyFallback() {
+        TestHelpers.verify(GetServerState() === ServerState.Running,
+            `Expected server to be running after fallback, found ${GetServerState()}.`);
+        TestHelpers.verify(!MarkerCache, 'Expected no marker cache after fallback.');
+
+        const config = await this.#getConfig();
+        TestHelpers.verify(config.extendedStatsUnavailable === true,
+            `Expected get_config to indicate that extended stats aren't available, found ${config.extendedStatsUnavailable}.`);
+        TestHelpers.verify((config.extendedMarkerStats.value ?? config.extendedMarkerStats.defaultValue) === true,
+            `Expected get_config to return the user's setting, found ${JSON.stringify(config.extendedMarkerStats)}.`);
+
+        const stats = new MarkerBreakdown().initFromRawBreakdown(await this.send(PostCommands.GetStats, { id : 1 }));
+        TestHelpers.verify(stats.totalMarkers() === 6, `Expected 6 markers in TV section, found ${stats.totalMarkers()}.`);
+
+        // Adjusting other settings shouldn't change whether extended stats are enabled.
+        const initialInFile = this.#extendedStatsInFile();
+        config.autoOpen.value = !config.autoOpen.value;
+        const result = await this.sendBody(PostCommands.SetConfig, { config : JSON.stringify(config) });
+        TestHelpers.verify(result.success && result.config.state === ServerConfigState.Valid,
+            `Expected set_config to succeed without a reload, found ${JSON.stringify(result)}.`);
+        TestHelpers.verify(result.config.extendedMarkerStats.unchanged,
+            `Expected extendedMarkerStats to be unchanged, found ${JSON.stringify(result.config.extendedMarkerStats)}.`);
+        TestHelpers.verify(this.#extendedStatsInFile() === initialInFile,
+            `Expected extendedMarkerStats=${initialInFile} in the config file, found ${this.#extendedStatsInFile()}.`);
+
+        // Extended stats should be available again after a successful restart.
+        await this.suspend();
+        await this.resume();
+        TestHelpers.verify(MarkerCache, 'Expected marker cache to be available after restarting.');
+        const newConfig = await this.#getConfig();
+        TestHelpers.verify(newConfig.extendedStatsUnavailable === false,
+            `Expected extended stats to be available after restarting, found ${newConfig.extendedStatsUnavailable}.`);
+    }
+
+    /** Retrieve the current config, verifying that the request succeeds. */
+    async #getConfig() {
+        const config = await this.send(PostCommands.GetConfig);
+        TestHelpers.verify(config.extendedMarkerStats, `Expected get_config to succeed, found ${JSON.stringify(config)}.`);
+        return config;
+    }
+
+    /** Return the raw extendedMarkerStats value from the config file. */
+    #extendedStatsInFile() {
+        return JSON.parse(readFileSync(TestBase.testConfig, { encoding : 'utf-8' })).features?.extendedMarkerStats;
     }
 }

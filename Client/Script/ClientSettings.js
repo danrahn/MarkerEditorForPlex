@@ -1127,8 +1127,8 @@ class SettingsManager {
             this.#settings.previewThumbnails.block();
         }
 
-        if (!extendedStats.value()) {
-            // Similarly, don't allow extended marker information if the server isn't set to collect it.
+        if (!extendedStats.value() || serverConfig.extendedStatsUnavailable) {
+            // Similarly, don't allow extended marker information if the server isn't set to collect it (or failed to do so).
             this.#settings.extendedMarkerStats.block();
         }
 

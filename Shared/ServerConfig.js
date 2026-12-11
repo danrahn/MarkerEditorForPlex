@@ -97,6 +97,7 @@ isDefault means value is the default value
  * @property {TypedSetting<string>?} authUsername The username, if authentication is enabled.
  * @property {TypedSetting<string>?} authPassword The user password. Used to authenticate requests to disable authentication.
  * @property {number} state
+ * @property {boolean} extendedStatsUnavailable Whether extended stats are off for this run, even if extendedMarkerStats is enabled.
  * @property {boolean} isDocker
  */
 

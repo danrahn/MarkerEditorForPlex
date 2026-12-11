@@ -154,6 +154,10 @@ class MarkerEditorConfig extends ConfigBase {
     /** @type {number} */
     #configState;
 
+    /** Whether extended marker stats couldn't be initialized, and are off for this run regardless of the user's setting.
+     * @type {boolean} */
+    #extendedStatsUnavailable = false;
+
     /** @type {boolean} */
     #allowInvalid = true;
 
@@ -320,8 +324,11 @@ class MarkerEditorConfig extends ConfigBase {
     useThumbnails() { return this.#features.previewThumbnails.value(); }
     usePreciseThumbnails() { return this.#features.preciseThumbnails.value(); }
     metadataPath() { return this.#dataPath.value(); }
-    extendedMarkerStats() { return this.#features.extendedMarkerStats.value(); }
-    disableExtendedMarkerStats() { this.#features.extendedMarkerStats = false; }
+    extendedMarkerStats() { return !this.#extendedStatsUnavailable && this.#features.extendedMarkerStats.value(); }
+    /**
+     * Disable extended marker stats for this run. The setting itself is left alone, so that
+     * this isn't treated as a user change, or saved to config.json alongside other settings. */
+    disableExtendedMarkerStats() { this.#extendedStatsUnavailable = true; }
     writeExtraData() { return this.#features.writeExtraData.value(); }
     autoSuspend() { return this.#features.autoSuspend.value(); }
     autoSuspendTimeout() { return this.#features.autoSuspendTimeout.value(); }
@@ -365,6 +372,7 @@ class MarkerEditorConfig extends ConfigBase {
             authUsername : this.#pseudoSetting(User.username()),
             authPassword : this.#pseudoSetting(User.passwordSet() ? '' : null),
             state : this.#configState,
+            extendedStatsUnavailable : this.#extendedStatsUnavailable,
             isDocker : !!process.env.IS_DOCKER,
         };
     }
@@ -878,7 +886,7 @@ class MarkerEditorConfig extends ConfigBase {
                 setting.setUnchanged(setting.value() === this.autoOpen());
                 return setValidBoolean(setting);
             case ServerSettings.ExtendedStats:
-                setting.setUnchanged(setting.value() === this.extendedMarkerStats());
+                setting.setUnchanged(setting.value() === this.#features.extendedMarkerStats.value());
                 return setValidBoolean(setting);
             case ServerSettings.PreviewThumbnails:
                 setting.setUnchanged(setting.value() === this.useThumbnails());
