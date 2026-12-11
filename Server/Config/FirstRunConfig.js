@@ -267,7 +267,8 @@ async function setupUserPass() {
         return false;
     }
 
-    if (!User.changePassword(username, password, password)) {
+    // If there's an existing user, the current password has to be verified against the current username.
+    if (!User.changePassword(User.username() || username, existingPass, password, username)) {
         console.log('\n!!! ERROR - auth setup failed !!!\n');
         if (await askUserYesNo('Would you like to continue setup with auth disabled', false)) {
             return false;

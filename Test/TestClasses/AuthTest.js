@@ -1,9 +1,17 @@
+import { existsSync, mkdtempSync, readFileSync, rmSync } from 'fs';
+import { PassThrough, Writable } from 'stream';
+import { join } from 'path';
+import { tmpdir } from 'os';
+
 import TestBase, { ExpectLog } from '../TestBase.js';
 import TestHelpers from '../TestHelpers.js';
 
 import { getTestHarnessToken, TestHarnessHeader } from '../../Server/CLIHandler.js';
 import { SessionTableName, UserTableName } from '../../Server/Authentication/AuthenticationConstants.js';
 import { AuthDB } from '../../Server/Authentication/AuthDatabase.js';
+import FirstRunConfig from '../../Server/Config/FirstRunConfig.js';
+import { User } from '../../Server/Authentication/Authentication.js';
+
 import { ConsoleLog } from '../../Shared/ConsoleLog.js';
 import { PostCommands } from '../../Shared/PostCommands.js';
 import { ServerConfigState } from '../../Shared/ServerConfig.js';
@@ -33,6 +41,14 @@ class AuthTest extends TestBase {
             this.changeUsernameCasing,
             this.changeUsernameRejectsInvalidNames,
             this.changeUsernameFailureKeepsOldName,
+            this.cliSetupCreatesUser,
+            this.cliSetupChangesPassword,
+            this.cliSetupChangesUsername,
+            this.cliSetupChangesUsernameAndPassword,
+            this.cliSetupUnchangedCredentials,
+            this.cliSetupWrongPasswordChangesNothing,
+            this.cliSetupAbandonedChangesNothing,
+            this.cliSetupFailedUpdateChangesNothing,
             this.tamperedSessionCookieRejected,
             this.emptyCredentialsRejected,
             this.veryLongPasswordHandledSafely,
@@ -320,6 +336,93 @@ class AuthTest extends TestBase {
         this.#verifySuccess(await this.send(PostCommands.Logout), 'logout after failed username change');
         await this.#verifyLoginRejected(AuthTest.#nextUsername, 'login with new username after failed change');
         await this.#verifyLogin(AuthTest.#username, 'login with old username after failed change');
+    }
+
+    /**
+     * CLI setup can create the initial username and password. */
+    async cliSetupCreatesUser() {
+        const config = await this.#runCliSetup({
+            Username : [AuthTest.#username],
+            Password : [AuthTest.#initialPassword],
+            'Confirm password' : [AuthTest.#initialPassword],
+        });
+
+        TestHelpers.verify(config.authentication.enabled === true, 'Expected auth to be enabled after initial CLI setup.');
+        this.#verifyUser(AuthTest.#username, AuthTest.#initialPassword);
+    }
+
+    /**
+     * CLI setup can change the password of an existing user. */
+    cliSetupChangesPassword() {
+        return this.#cliCredentialChange(AuthTest.#username, AuthTest.#nextPassword);
+    }
+
+    /**
+     * CLI setup can change the username of an existing user. */
+    cliSetupChangesUsername() {
+        return this.#cliCredentialChange(AuthTest.#nextUsername, AuthTest.#initialPassword);
+    }
+
+    /**
+     * CLI setup can change the username and password of an existing user at the same time. */
+    cliSetupChangesUsernameAndPassword() {
+        return this.#cliCredentialChange(AuthTest.#nextUsername, AuthTest.#nextPassword);
+    }
+
+    /**
+     * Entering the existing credentials during CLI setup is allowed. */
+    cliSetupUnchangedCredentials() {
+        return this.#cliCredentialChange(AuthTest.#username, AuthTest.#initialPassword);
+    }
+
+    /**
+     * CLI setup shouldn't ask for new credentials if the current password is wrong. */
+    async cliSetupWrongPasswordChangesNothing() {
+        await this.#setInitialPassword();
+
+        // No answers for the new username/password, so this will fail if we're asked for them.
+        await this.#runCliSetup({ 'Current password' : ['', AuthTest.#nextPassword, '-1'] });
+        this.#verifyUser(AuthTest.#username, AuthTest.#initialPassword);
+    }
+
+    /**
+     * Giving up on a new password during CLI setup shouldn't change the username or password. */
+    async cliSetupAbandonedChangesNothing() {
+        await this.#setInitialPassword();
+        await this.#runCliSetup({
+            'Current password' : [AuthTest.#initialPassword],
+            Username : [AuthTest.#nextUsername],
+            Password : [AuthTest.#nextPassword, '-1'],
+            'Confirm password' : ['a', 'b', 'c'],
+        });
+
+        this.#verifyUser(AuthTest.#username, AuthTest.#initialPassword);
+    }
+
+    /**
+     * If new credentials can't be saved, the old username and password should both still be in effect,
+     * and we shouldn't write a config file that disables authentication. */
+    async cliSetupFailedUpdateChangesNothing() {
+        await this.#setInitialPassword();
+
+        const db = AuthDB.db();
+        const errorMessage = 'Blocked user update';
+        for (const column of ['username', 'password']) {
+            db.exec(`CREATE TEMP TRIGGER block_user_update BEFORE UPDATE OF ${column} ON ${UserTableName}
+                BEGIN SELECT RAISE(ABORT, '${errorMessage}'); END;`);
+            let message = '';
+            try {
+                await this.#runCliSetup(AuthTest.#cliAnswers(AuthTest.#nextUsername, AuthTest.#nextPassword));
+            } catch (err) {
+                message = err.message;
+            } finally {
+                db.exec(`DROP TRIGGER block_user_update;`);
+            }
+
+            TestHelpers.verify(message.includes(errorMessage),
+                `Expected CLI setup to fail when ${column} can't be updated, found '${message}'.`);
+            this.#verifyUser(AuthTest.#username, AuthTest.#initialPassword);
+        }
     }
 
     /**
@@ -660,6 +763,99 @@ class AuthTest extends TestBase {
             password : AuthTest.#initialPassword,
         }, true /*raw*/);
         await TestHelpers.verifyError(response, 401, action);
+    }
+
+    /** CLI setup answers that change the initial credentials to the given username/password. */
+    static #cliAnswers(username, password) {
+        return {
+            'Current password' : [AuthTest.#initialPassword],
+            Username : [username],
+            Password : [password],
+            'Confirm password' : [password],
+        };
+    }
+
+    /** Change the initial credentials via CLI setup, verifying that only the new ones work. */
+    async #cliCredentialChange(username, password) {
+        await this.#setInitialPassword();
+        const config = await this.#runCliSetup(AuthTest.#cliAnswers(username, password));
+        TestHelpers.verify(config.authentication.enabled === true, 'Expected auth to be enabled after changing credentials.');
+        this.#verifyUser(username, password);
+    }
+
+    /** Verify that the given username and password are the only ones that can be used to log in. */
+    #verifyUser(username, password) {
+        const users = AuthDB.db().all(`SELECT username FROM ${UserTableName};`);
+        TestHelpers.verify(users.length === 1 && users[0].username === username && User.username() === username,
+            `Expected a single user named ${username}, found ${JSON.stringify(users)} (active: ${User.username()}).`);
+
+        for (const testUser of [AuthTest.#username, AuthTest.#nextUsername]) {
+            for (const testPass of [AuthTest.#initialPassword, AuthTest.#nextPassword]) {
+                const expected = testUser === username && testPass === password;
+                TestHelpers.verify(User.login(testUser, testPass) === expected,
+                    `Expected login with ${testUser}/${testPass} to ${expected ? 'succeed' : 'fail'}.`);
+            }
+        }
+    }
+
+    /**
+     * Run through CLI setup with a temporary data root, enabling authentication.
+     * @param {{ [prompt: string]: string[] }} answers Ordered answers to each credential prompt.
+     * @returns {Promise<any>} The config that was written to disk. */
+    async #runCliSetup(answers) {
+        const dataRoot = mkdtempSync(join(tmpdir(), 'MarkerEditorTest-'));
+        const configPath = join(dataRoot, 'config.json');
+        const stdin = Object.getOwnPropertyDescriptor(process, 'stdin');
+        const stdout = Object.getOwnPropertyDescriptor(process, 'stdout');
+        const isDocker = process.env.IS_DOCKER;
+        const consoleLog = console.log;
+
+        const input = new PassThrough();
+        const unexpectedPrompt = Promise.withResolvers();
+        const output = new Writable({
+            write(chunk, _encoding, callback) {
+                callback();
+                const prompt = chunk.toString().trim().replace(/:$/, '');
+                let answer = ''; // Use the default value for anything we don't care about.
+                if (/^Do you want to (?:require a username|change the existing)/.test(prompt)) {
+                    answer = 'y';
+                } else if (prompt.startsWith('Do you want to view preview thumbnails')) {
+                    answer = 'n';
+                } else if (/^(?:Current password|Username|Password|Confirm password)$/.test(prompt)) {
+                    answer = answers[prompt]?.shift();
+                    if (answer === undefined) {
+                        unexpectedPrompt.reject(new Error(`Unexpected CLI prompt '${prompt}'`));
+                        return;
+                    }
+                }
+
+                setImmediate(() => input.write(answer + '\n'));
+            }
+        });
+
+        try {
+            Object.defineProperty(process, 'stdin', { configurable : true, value : input });
+            Object.defineProperty(process, 'stdout', { configurable : true, value : output });
+            process.env.IS_DOCKER = '1'; // Avoids having to answer questions about local paths.
+            console.log = () => {};
+
+            await Promise.race([FirstRunConfig(dataRoot, true /*forceCli*/), unexpectedPrompt.promise]);
+            return JSON.parse(readFileSync(configPath));
+        } catch (err) {
+            TestHelpers.verify(!existsSync(configPath), 'Expected no config file after failed CLI setup.');
+            throw err;
+        } finally {
+            Object.defineProperty(process, 'stdin', stdin);
+            Object.defineProperty(process, 'stdout', stdout);
+            console.log = consoleLog; // eslint-disable-line require-atomic-updates
+            if (isDocker === undefined) {
+                delete process.env.IS_DOCKER;
+            } else {
+                process.env.IS_DOCKER = isDocker;
+            }
+
+            rmSync(dataRoot, { recursive : true });
+        }
     }
 
     #verifySuccess(result, action) {

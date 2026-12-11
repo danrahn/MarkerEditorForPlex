@@ -107,8 +107,9 @@ export class UserAuthentication {
      * @param {string} username
      * @param {string} oldPassword
      * @param {string} newPassword
+     * @param {string} [newUsername] The new username, if it should be changed along with an existing password.
      * @returns {boolean} False if the old password does not match.*/
-    changePassword(username, oldPassword, newPassword) {
+    changePassword(username, oldPassword, newPassword, newUsername=this.username()) {
         if (this.passwordSet() && !this.login(username, oldPassword)) {
             return false;
         }
@@ -119,7 +120,13 @@ export class UserAuthentication {
         const pass = `${salt}/${iterations}/${HASH_ALG}/${hash}`;
 
         if (this.passwordSet()) {
-            AuthDB.db().run(`UPDATE ${UserTableName} SET password=? WHERE user_norm=?`, [pass, this.usernameNorm()]);
+            // Update everything at once so that a failure can't leave us with mismatched credentials.
+            AuthDB.db().run(
+                `UPDATE ${UserTableName} SET username=?, user_norm=?, password=? WHERE user_norm=?`,
+                [newUsername, newUsername.toLowerCase(), pass, this.usernameNorm()]
+            );
+
+            this.#username = newUsername;
         } else {
             // Initial setup.
             this.#username = username;
