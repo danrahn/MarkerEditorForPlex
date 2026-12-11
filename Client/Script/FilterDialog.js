@@ -242,7 +242,7 @@ class FilterDialog {
 
         const filterRow = (text, selected, inputValue) =>
             $divHolder({ class : 'formInput' },
-                $label(`${text} markers `, { for : `${text}MarkerFilterType` }),
+                $label(`${text} markers `, `${text}MarkerFilterType`),
                 $divHolder({ class : 'filterMultiInput' },
                     buildSelect(text, selected),
                     $textInput(
@@ -430,13 +430,14 @@ class FilterDialog {
             },
         ];
 
+        // Validate every row before committing anything, so a failed apply leaves the current filter untouched.
+        const newValues = [];
         for (const markerFilter of markerFilters) {
             const text = $$('input[type=text]', markerFilter.filter);
             const count = parseInt(text.value);
             const condition = parseInt($$('select', markerFilter.filter).value);
-            markerFilter.setCondition(condition);
             if (text.value.length === 0) {
-                markerFilter.setLimit(-1);
+                newValues.push({ limit : -1, condition : condition });
                 continue;
             }
 
@@ -445,8 +446,13 @@ class FilterDialog {
                 return;
             }
 
-            markerFilter.setLimit(count);
+            newValues.push({ limit : count, condition : condition });
         }
+
+        markerFilters.forEach((markerFilter, i) => {
+            markerFilter.setCondition(newValues[i].condition);
+            markerFilter.setLimit(newValues[i].limit);
+        });
 
         FilterSettings.sortBy = parseInt($('#sortBy').value);
         FilterSettings.sortOrder = parseInt($('#sortOrder').value);
