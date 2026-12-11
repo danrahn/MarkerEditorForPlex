@@ -1006,6 +1006,11 @@ class ServerSettingsDialog {
         try {
             const serverConfig = await ServerCommands.validateConfig(newConfig);
             if (this.#checkNewConfig(serverConfig, button)) {
+                if (newConfig[ServerSettings.Password]) {
+                    // The password isn't part of the validated config, but it's needed to disable authentication.
+                    serverConfig[ServerSettings.Password] = newConfig[ServerSettings.Password];
+                }
+
                 const result = await ServerCommands.setServerConfig(serverConfig);
                 if (result.success) {
                     failed = false;

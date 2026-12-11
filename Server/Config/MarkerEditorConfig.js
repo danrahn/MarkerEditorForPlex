@@ -461,6 +461,14 @@ class MarkerEditorConfig extends ConfigBase {
             }
         }
 
+        // Being signed in isn't enough to disable authentication, also require the current password.
+        if (this.useAuth() && !settingValue(newConfig[ServerSettings.UseAuthentication])
+            && !this.#isPasswordValid(config[ServerSettings.Password]?.value)) {
+            result.message = 'Cannot disable authentication, password is incorrect.';
+            result.config.state = ServerConfigState.Invalid;
+            return result;
+        }
+
         Log.info(JSON.parse(JSON.stringify(newJson, redactSecrets)), 'Setting new Config');
 
         // Try to change the internal state first, that way we don't write the config to disk if
@@ -895,7 +903,7 @@ class MarkerEditorConfig extends ConfigBase {
                 // validation, but since we don't store the password in config.json (or in plaintext), it
                 // doesn't really belong here. Valid in this case means the correct password was entered,
                 // or no password is set (i.e. enabling auth for the first time).
-                const valid = this.#isPasswordValid(setting);
+                const valid = this.#isPasswordValid(setting.value());
                 setting.setUnchanged(valid);
                 return setting.setValid(valid, `Password is incorrect.`);
             }
@@ -939,9 +947,9 @@ class MarkerEditorConfig extends ConfigBase {
 
     /**
      * Return whether the given password is valid (or no password is set).
-     * @param {Setting<string>} setting */
-    #isPasswordValid(setting) {
-        return !User.passwordSet() || User.loginInternal(setting.value());
+     * @param {string} password */
+    #isPasswordValid(password) {
+        return !User.passwordSet() || User.loginInternal(password);
     }
 
     /**

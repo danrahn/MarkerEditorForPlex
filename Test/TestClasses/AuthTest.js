@@ -51,6 +51,7 @@ class AuthTest extends TestBase {
             this.changeUsernameWithRestart,
             this.changeUsernameWhileTogglingAuth,
             this.changeUsernameFailedSaveKeepsOldName,
+            this.disablingAuthRequiresPassword,
             this.cliSetupCreatesUser,
             this.cliSetupChangesPassword,
             this.cliSetupChangesUsername,
@@ -384,7 +385,8 @@ class AuthTest extends TestBase {
     async changeUsernameWhileTogglingAuth() {
         await this.#setInitialPassword();
         try {
-            let result = await this.#trySetUsername(AuthTest.#nextUsername, { authEnabled : false });
+            let result = await this.#trySetUsername(
+                AuthTest.#nextUsername, { authEnabled : false, authPassword : AuthTest.#initialPassword });
             this.#verifySuccess(result, 'disabling authentication');
             await this.#waitForRunning();
             this.#verifyUsername(AuthTest.#username);
@@ -395,6 +397,46 @@ class AuthTest extends TestBase {
             this.#verifyUsername(AuthTest.#nextUsername);
             await this.#verifyLoginRejected(AuthTest.#username, 'login with old username after enabling authentication');
             await this.#verifyLogin(AuthTest.#nextUsername, 'login with new username after enabling authentication');
+        } finally {
+            await this.#restartWithTimeout(AuthTest.#defaultTimeout);
+        }
+    }
+
+    /**
+     * Being signed in isn't enough to disable authentication, the current password is also required. */
+    async disablingAuthRequiresPassword() {
+        await this.#setInitialPassword();
+        const rawConfig = readFileSync(TestBase.testConfig).toString();
+        const tryDisable = (authEnabled, authPassword) => this.#trySetUsername(
+            AuthTest.#username, { authEnabled : authEnabled, authPassword : authPassword, autoOpen : true });
+
+        try {
+            // A null value means "use the default", which is also disabled.
+            for (const authEnabled of [false, null]) {
+                for (const password of [undefined, null, '', 'WrongPassword123!']) {
+                    const result = await tryDisable(authEnabled, password);
+                    await this.#waitForRunning();
+                    TestHelpers.verify(result?.success === false && /password/i.test(result.message),
+                        `Expected disabling auth (${authEnabled}) with password '${password}' to fail, found ${JSON.stringify(result)}.`);
+                    TestHelpers.verify(readFileSync(TestBase.testConfig).toString() === rawConfig,
+                        `Expected no settings to be saved after disabling auth (${authEnabled}) with password '${password}'.`);
+                }
+            }
+
+            // A missing password setting is no different than an incorrect one.
+            const config = await this.send(PostCommands.GetConfig);
+            config.authEnabled.value = false;
+            delete config.authPassword;
+            let result = await this.sendBody(PostCommands.SetConfig, { config : JSON.stringify(config) });
+            TestHelpers.verify(result?.success === false, 'Expected disabling auth without a password to fail.');
+
+            result = await tryDisable(false, AuthTest.#initialPassword);
+            this.#verifySuccess(result, 'disabling authentication with the correct password');
+            TestHelpers.verify(!JSON.stringify(result).includes(AuthTest.#initialPassword), 'Expected password to not be in the response.');
+            await this.#waitForRunning();
+            const saved = readFileSync(TestBase.testConfig).toString();
+            TestHelpers.verify(JSON.parse(saved).authentication.enabled === false, 'Expected auth to be disabled in the config file.');
+            TestHelpers.verify(!saved.includes(AuthTest.#initialPassword), 'Expected password to not be in the config file.');
         } finally {
             await this.#restartWithTimeout(AuthTest.#defaultTimeout);
         }
