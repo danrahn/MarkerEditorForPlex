@@ -99,6 +99,8 @@ function getLibrary(sectionId) {
         return [];
     }
 
+    // The library might have been created, or had items moved into/out of it, after we built the marker cache.
+    MarkerCache?.syncSection(sectionId);
     switch (section.type) {
         case SectionType.Movie:
             return getMovies(sectionId);
@@ -172,6 +174,7 @@ function allStats(sectionId) {
     if (Config.extendedMarkerStats()) {
         Log.verbose('Grabbing section data from the full marker cache.');
 
+        MarkerCache.syncSection(sectionId);
         const buckets = MarkerCache.getSectionOverview(sectionId);
         if (buckets) {
             return buckets;

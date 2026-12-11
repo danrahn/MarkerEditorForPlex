@@ -35,6 +35,8 @@ export default class MarkerCacheManagerTest extends TestBase {
             this.getSectionOverviewMatchesAggregateStats,
             this.newItemsAreCountedAfterReadingStats,
             this.untrackedItemsAreCountedInBreakdown,
+            this.newMovieSectionStatsTest,
+            this.newTVSectionStatsTest,
             this.nukeSectionRemovesAllMatchingMarkers,
             this.reinitializeRebuildsFromDatabase,
             this.cacheBuildFailureFallsBack,
@@ -311,6 +313,124 @@ export default class MarkerCacheManagerTest extends TestBase {
         verifyData(added, { 0 : 1, 1 : 3 });
         added.delta(0, 1);
         verifyData(added, { 1 : 4 });
+    }
+
+    /**
+     * Stats for movie libraries created after the server started, and for movies moved between libraries,
+     * should be correct without restarting. */
+    async newMovieSectionStatsTest() {
+        const sectionId = 4;
+        const movieId = TestBase.DefaultMetadata.Movie2.Id; // 4 markers
+        const before = await this.#getStats(2);
+        await this.#withNewSection(sectionId, 1 /*sectionType*/, async () => {
+            // A new movie with a marker added by Plex, and an existing movie that moved to the new library.
+            this.testDb.exec(`
+                INSERT INTO metadata_items (id, library_section_id, metadata_type, title, \`index\`, guid)
+                VALUES (300, ${sectionId}, 1, 'Movie4', 1, '300');
+                INSERT INTO media_items (metadata_item_id, duration) VALUES (300, 600000);
+                INSERT INTO taggings (metadata_item_id, tag_id, "index", text, time_offset, end_time_offset, created_at)
+                VALUES (300, 1, 0, 'intro', 1000, 5000, (strftime('%s','now')));`);
+            this.testDb.run('UPDATE metadata_items SET library_section_id=? WHERE id=?;', [sectionId, movieId]);
+            try {
+                this.#verifyStats('new section', await this.#getStats(sectionId), 2, 5);
+                this.#verifyStats('old section', await this.#getStats(2), before.totalItems() - 1, before.totalMarkers() - 4);
+
+                /** @type {{ metadataId: number, rawMarkerBreakdown: object }[]} */
+                const movies = await this.send(PostCommands.GetLibrary, { id : sectionId });
+                for (const [id, markers] of [[300, 1], [movieId, 4]]) {
+                    const movie = movies.find(m => m.metadataId === id);
+                    this.#verifyStats(`movie ${id}`, movie?.rawMarkerBreakdown, 1, markers);
+                }
+
+                TestHelpers.verify(MarkerCache.baseItemInSection(300, sectionId) && MarkerCache.baseItemInSection(movieId, sectionId),
+                    `Expected movies 300 and ${movieId} to be cached in section ${sectionId}.`);
+
+                /** @type {{ deleted : number, backupDeleted : number, cacheDeleted : number }} */
+                const data = await this.send(PostCommands.Nuke, { sectionId : sectionId, deleteType : MarkerEnum.All });
+                TestHelpers.verify(data.deleted === 5 && data.cacheDeleted === 5,
+                    `Expected 5 markers to be deleted from Plex and the cache, found ${JSON.stringify(data)}.`);
+                this.#verifyStats('new section', await this.#getStats(sectionId), 2, 0);
+            } finally {
+                this.testDb.run('UPDATE metadata_items SET library_section_id=2 WHERE id=?;', [movieId]);
+                this.testDb.run('DELETE FROM taggings WHERE metadata_item_id=300;');
+            }
+        });
+    }
+
+    /**
+     * Stats for TV libraries created after the server started, and for shows moved between libraries,
+     * should be correct without restarting. */
+    async newTVSectionStatsTest() {
+        const sectionId = 4;
+        const show = TestBase.DefaultMetadata.Show3; // 3 episodes, 5 markers
+        const showItems = [
+            show.Id, show.Season1.Id, show.Season1.Episode1.Id, show.Season1.Episode2.Id, show.Season2.Id, show.Season2.Episode1.Id];
+        const before = await this.#getStats(1);
+        await this.#withNewSection(sectionId, 2 /*sectionType*/, async () => {
+            this.testDb.run(`UPDATE metadata_items SET library_section_id=? WHERE id IN (${showItems.join(',')});`, [sectionId]);
+            try {
+                // Stats of the old library should be correct before the new library is used.
+                this.#verifyStats('old section', await this.#getStats(1), before.totalItems() - 3, before.totalMarkers() - 5);
+                this.#verifyStats('new section', await this.#getStats(sectionId), 3, 5);
+
+                /** @type {{ metadataId: number, rawMarkerBreakdown: object }[]} */
+                const shows = await this.send(PostCommands.GetLibrary, { id : sectionId });
+                TestHelpers.verify(shows.length === 1, `Expected 1 show in section ${sectionId}, found ${shows.length}.`);
+                this.#verifyStats('Show3', shows[0].rawMarkerBreakdown, 3, 5);
+                this.#verifyStats('Show3 Season2', MarkerCache.getSeasonStats(show.Id, show.Season2.Id), 1, 1);
+
+                // Markers added after the move should be added to the show in its new library.
+                await this.addMarker(show.Season2.Episode1.Id, 50000, 60000);
+                this.#verifyStats('new section', await this.#getStats(sectionId), 3, 6);
+                this.#verifyStats('old section', await this.#getStats(1), before.totalItems() - 3, before.totalMarkers() - 5);
+
+                // Moving the show back should also be found.
+                this.testDb.run(`UPDATE metadata_items SET library_section_id=1 WHERE id IN (${showItems.join(',')});`);
+                this.#verifyStats('old section', await this.#getStats(1), before.totalItems(), before.totalMarkers() + 1);
+                this.#verifyStats('new section', await this.#getStats(sectionId), 0, 0);
+            } finally {
+                this.testDb.run(`UPDATE metadata_items SET library_section_id=1 WHERE id IN (${showItems.join(',')});`);
+            }
+        });
+    }
+
+    /**
+     * Retrieve the marker stats for the given section.
+     * @param {number} sectionId */
+    async #getStats(sectionId) {
+        return new MarkerBreakdown().initFromRawBreakdown(await this.send(PostCommands.GetStats, { id : sectionId }));
+    }
+
+    /**
+     * Verify that the given breakdown has the expected number of items and markers.
+     * @param {string} name
+     * @param {MarkerBreakdown|object} breakdown
+     * @param {number} items
+     * @param {number} markers */
+    #verifyStats(name, breakdown, items, markers) {
+        if (!(breakdown instanceof MarkerBreakdown)) {
+            breakdown = new MarkerBreakdown().initFromRawBreakdown(breakdown ?? {});
+        }
+
+        TestHelpers.verify(breakdown.totalItems() === items && breakdown.totalMarkers() === markers,
+            `Expected ${items} items and ${markers} markers in ${name}, found ${JSON.stringify(breakdown.data())}.`);
+    }
+
+    /**
+     * Create a new library section that the server doesn't know about, removing it once `callback` completes.
+     * @param {number} sectionId
+     * @param {number} sectionType
+     * @param {() => Promise<void>} callback */
+    async #withNewSection(sectionId, sectionType, callback) {
+        this.testDb.run(`
+            INSERT INTO library_sections (id, library_id, name,  section_type, uuid)
+            VALUES                       (?,  ?,          'New', ?,            'b9f6cfe5-6a5d-4a5c-8f0c-3d0c6d3f6f4e');`,
+        [sectionId, sectionId, sectionType]);
+        try {
+            await callback();
+        } finally {
+            this.testDb.run('DELETE FROM library_sections WHERE id=?;', [sectionId]);
+        }
     }
 
     /**

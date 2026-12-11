@@ -29,6 +29,7 @@ import MarkerBreakdown from '../Shared/MarkerBreakdown.js';
  *     tag_id : number,
  *     section_id : number}} MarkerQueryResult
  * @typedef {{ id: number, season_id: number, show_id: number, section_id: number }} MediaItemQueryResult
+ * @typedef {{ section_id: number, show_id: number, season_id: number }} BaseItemLocation
  * @typedef {{ mainData: MarkerBreakdownMap, seasonData: { [seasonId: number]: MarkerBreakdownMap } }} TreeStats
  */
 
@@ -56,6 +57,11 @@ class ServerMarkerBreakdown extends MarkerBreakdown {
     initBase() {
         super.initBase();
         this.#parent?.markerBreakdown.initBase();
+    }
+
+    removeBase(bucket) {
+        super.removeBase(bucket);
+        this.#parent?.markerBreakdown.removeBase(bucket);
     }
 }
 
@@ -104,6 +110,12 @@ class BaseItemNode extends MarkerNodeBase {
      * @param {MarkerQueryResult} markerData */
     remove(markerData) {
         this.#deltaBase(markerData, -1);
+    }
+
+    /**
+     * Remove this item from its parents' breakdowns, e.g. because it moved to a different library. */
+    detach() {
+        this.markerBreakdown.removeBase(this.#currentKey);
     }
 
     /**
@@ -208,8 +220,8 @@ class MarkerCacheManager {
      * @type {MarkerSectionMap} */
     #markerHierarchy = {};
 
-    /** Ids of all movies/episodes in the database, along with the library section they belong to.
-     * @type {Map<number, number>} */
+    /** Ids of all movies/episodes in the database, along with the library section/show/season they belong to.
+     * @type {Map<number, BaseItemLocation>} */
     #allBaseItems = new Map();
 
     /** The tag_id in the Plex database that corresponds to markers.
@@ -255,7 +267,7 @@ class MarkerCacheManager {
         const mediaMap = {};
         for (const mediaItem of media) {
             mediaMap[mediaItem.id] = mediaItem;
-            this.#initializeHierarchy(mediaItem);
+            this.#baseItemNode(mediaItem.id, mediaItem);
         }
 
         let missingData = 0;
@@ -401,7 +413,7 @@ class MarkerCacheManager {
      * @param {number} metadataId
      * @param {number} sectionId */
     baseItemInSection(metadataId, sectionId) {
-        return this.#allBaseItems.get(metadataId) === sectionId;
+        return this.#allBaseItems.get(metadataId)?.section_id === sectionId;
     }
 
     /**
@@ -451,6 +463,66 @@ class MarkerCacheManager {
 
         Log.info(`Removed ${removed} markers from the cache due to section delete.`);
         return removed;
+    }
+
+    /**
+     * Make sure all movies/episodes in the given library section, along with their markers, are cached in the
+     * right place. The cache is only fully built at startup, so libraries created after that won't be cached,
+     * and items that moved between libraries will still be cached in their old library.
+     * @param {number} sectionId */
+    syncSection(sectionId) {
+        /** @type {MediaItemQueryResult[]} */
+        let items;
+        /** @type {MediaItemQueryResult[]} */
+        let movedOut = [];
+        /** @type {MarkerQueryResult[]} */
+        let markers;
+        try {
+            // Query everything before modifying the cache, so a failure doesn't leave it half-updated.
+            items = this.#database.all(MarkerCacheManager.#sectionMediaQuery, [sectionId]);
+            const inSection = new Set(items.map(item => item.id));
+            const missing = [];
+            for (const [id, location] of this.#allBaseItems) {
+                if (location.section_id === sectionId && !inSection.has(id)) {
+                    missing.push(id);
+                }
+            }
+
+            // Items that were deleted from Plex stay where they are, but items moved to another library are moved.
+            if (missing.length > 0) {
+                movedOut = this.#database.all(MarkerCacheManager.#mediaQueryBase + ` AND base.id IN (${missing.join(',')});`);
+            }
+
+            markers = this.#database.all(MarkerCacheManager.#sectionMarkerQuery, [this.#tagId, sectionId]);
+        } catch (err) {
+            Log.error(err.message, `Unable to update the marker cache for section ${sectionId}`);
+            return;
+        }
+
+        const itemMap = new Map();
+        for (const item of items.concat(movedOut)) {
+            itemMap.set(item.id, item);
+            this.#baseItemNode(item.id, item);
+        }
+
+        let added = 0;
+        for (const marker of markers) {
+            const item = itemMap.get(marker.parent_id);
+            if (!item || marker.id in this.#allMarkers) {
+                continue;
+            }
+
+            marker.season_id = item.season_id;
+            marker.show_id = item.show_id;
+            marker.tag_id = this.#tagId;
+            marker.section_id = item.section_id;
+            this.#addMarkerData(marker);
+            ++added;
+        }
+
+        if (added > 0) {
+            Log.info(`Cached ${added} new marker(s) for section ${sectionId}`);
+        }
     }
 
     /**
@@ -519,19 +591,7 @@ class MarkerCacheManager {
      * @param {MarkerQueryResult} tag The row to (potentially) add to our cache. */
     #addMarkerData(tag) {
         const isMarker = tag.tag_id === this.#tagId;
-        const isMovie = tag.show_id === -1;
-        const thisSection = this.#markerHierarchy[tag.section_id] ??= new MarkerSectionNode();
-        /** @type {BaseItemNode} */
-        let base;
-        if (isMovie) {
-            base = thisSection.items[tag.parent_id] ??= new MarkerMovieNode(thisSection);
-        } else {
-            /** @type {MarkerShowNode} */
-            const show = thisSection.items[tag.show_id] ??= new MarkerShowNode(thisSection);
-            const season = show.seasons[tag.season_id] ??= new MarkerSeasonNode(show);
-            base = season.episodes[tag.parent_id] ??= new MarkerEpisodeNode(season);
-        }
-
+        const base = this.#baseItemNode(tag.parent_id, tag);
         if (isMarker) {
             base.add(tag);
             base.markers.push(tag.id);
@@ -542,30 +602,84 @@ class MarkerCacheManager {
 
             this.#allMarkers[tag.id] = tag;
         }
-
-        // Core query includes episodes without markers, so this should
-        // cover all episodes, not just those with markers.
-        this.#allBaseItems.set(tag.parent_id, tag.section_id);
     }
 
     /**
-     * Seeds the section/show/season/episode (or section/movie) hierarchy to ensue
-     * we track all base media items, even if they currently don't have markers.
-     * @param {MediaItemQueryResult} mediaItem */
-    #initializeHierarchy(mediaItem) {
-        const isMovie = mediaItem.show_id === -1;
-        const thisSection = this.#markerHierarchy[mediaItem.section_id] ??= new MarkerSectionNode();
+     * Return the node for the given movie/episode, adding it to the hierarchy if it doesn't exist. This ensures
+     * we track all base media items, even if they currently don't have markers. If the item was cached in a
+     * different library/show/season, it (and its markers) are moved to the given location.
+     * @param {number} metadataId
+     * @param {BaseItemLocation} location
+     * @returns {BaseItemNode} */
+    #baseItemNode(metadataId, location) {
+        const cached = this.#allBaseItems.get(metadataId);
+        const moved = cached && (cached.section_id !== location.section_id
+            || cached.show_id !== location.show_id
+            || cached.season_id !== location.season_id);
+        const thisSection = this.#markerHierarchy[location.section_id] ??= new MarkerSectionNode();
         /** @type {BaseItemNode} */
-        if (isMovie) {
-            thisSection.items[mediaItem.id] ??= new MarkerMovieNode(thisSection);
+        let base;
+        if (location.show_id === -1) {
+            base = thisSection.items[metadataId] ??= new MarkerMovieNode(thisSection);
         } else {
             /** @type {MarkerShowNode} */
-            const show = thisSection.items[mediaItem.show_id] ??= new MarkerShowNode(thisSection);
-            const season = show.seasons[mediaItem.season_id] ??= new MarkerSeasonNode(show);
-            season.episodes[mediaItem.id] ??= new MarkerEpisodeNode(season);
+            const show = thisSection.items[location.show_id] ??= new MarkerShowNode(thisSection);
+            const season = show.seasons[location.season_id] ??= new MarkerSeasonNode(show);
+            base = season.episodes[metadataId] ??= new MarkerEpisodeNode(season);
         }
 
-        this.#allBaseItems.set(mediaItem.id, mediaItem.section_id);
+        if (moved) {
+            Log.verbose(`Item ${metadataId} moved from section ${cached.section_id} to ${location.section_id}, updating cache.`);
+            for (const markerId of this.#removeBaseItemNode(metadataId, cached)?.markers ?? []) {
+                const marker = this.#allMarkers[markerId];
+                marker.section_id = location.section_id;
+                marker.show_id = location.show_id;
+                marker.season_id = location.season_id;
+                base.add(marker);
+                base.markers.push(markerId);
+            }
+        }
+
+        if (!cached || moved) {
+            this.#allBaseItems.set(metadataId,
+                { section_id : location.section_id, show_id : location.show_id, season_id : location.season_id });
+        }
+
+        return base;
+    }
+
+    /**
+     * Remove the given movie/episode from the hierarchy, along with any show/season that no longer has any episodes.
+     * @param {number} metadataId
+     * @param {BaseItemLocation} location
+     * @returns {BaseItemNode|undefined} The removed node. */
+    #removeBaseItemNode(metadataId, location) {
+        const section = this.#markerHierarchy[location.section_id];
+        /** @type {BaseItemNode} */
+        let base;
+        if (location.show_id === -1) {
+            base = section?.items[metadataId];
+            if (base) {
+                delete section.items[metadataId];
+            }
+        } else {
+            /** @type {MarkerShowNode} */
+            const show = section?.items[location.show_id];
+            const season = show?.seasons[location.season_id];
+            base = season?.episodes[metadataId];
+            if (base) {
+                delete season.episodes[metadataId];
+                if (Object.keys(season.episodes).length === 0) {
+                    delete show.seasons[location.season_id];
+                    if (Object.keys(show.seasons).length === 0) {
+                        delete section.items[location.show_id];
+                    }
+                }
+            }
+        }
+
+        base?.detach();
+        return base;
     }
 
     /**
@@ -601,8 +715,8 @@ SELECT
 FROM taggings
 WHERE tag_id=?;`;
 
-    /** Query to grab all episodes and movies from the database. For episodes, also include season/show id (replaced with -1 for movies) */
-    static #mediaOnlyQuery = `
+    /** Query to grab episodes and movies from the database. For episodes, also include season/show id (replaced with -1 for movies) */
+    static #mediaQueryBase = `
 SELECT
     base.id AS id,
     (CASE WHEN season.id IS NULL THEN -1 ELSE season.id END) AS season_id,
@@ -610,7 +724,26 @@ SELECT
     base.library_section_id AS section_id
 FROM metadata_items base
     LEFT JOIN metadata_items season ON base.parent_id=season.id
-WHERE base.metadata_type=1 OR base.metadata_type=4;`;
+WHERE (base.metadata_type=1 OR base.metadata_type=4)`;
+
+    /** Query to grab all episodes and movies from the database. */
+    static #mediaOnlyQuery = MarkerCacheManager.#mediaQueryBase + ';';
+
+    /** Query to grab all episodes and movies in a single library section. */
+    static #sectionMediaQuery = MarkerCacheManager.#mediaQueryBase + `
+AND base.library_section_id=?;`;
+
+    /** Query to grab all intro/credits markers in a single library section. */
+    static #sectionMarkerQuery = `
+SELECT
+    taggings.id AS id,
+    taggings.text AS marker_type,
+    taggings.time_offset AS start,
+    taggings.end_time_offset AS end,
+    taggings.metadata_item_id AS parent_id
+FROM taggings
+    INNER JOIN metadata_items base ON taggings.metadata_item_id=base.id
+WHERE taggings.tag_id=? AND base.library_section_id=?;`;
 
     static #markerQuerySort = `
 ORDER BY base.id ASC;`;

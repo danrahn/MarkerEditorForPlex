@@ -230,6 +230,15 @@ class MarkerBreakdown {
         ++this.#counts[0];
     }
 
+    /**
+     * Handles a base item (movie/episode) that was removed, e.g. because it moved to a different library.
+     * @param {number} bucket The bucket the item was in. */
+    removeBase(bucket) {
+        if (this.#counts[bucket] > 0) {
+            --this.#counts[bucket];
+        }
+    }
+
     /** Removes any marker counts that have no episodes in `#counts` */
     #minify() {
         // Remove episode counts that have no episodes.

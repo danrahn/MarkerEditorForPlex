@@ -116,6 +116,9 @@ function nukeSection(sectionId, deleteType) {
         throw new ServerError(`Unable to delete markers - unexpected section id: ${sectionId}`, 400);
     }
 
+    // Make sure the cache knows about all markers in the section (e.g. if it's a new library) before deleting them.
+    MarkerCache.syncSection(sectionId);
+
     // Update our marker caches before touching the backup database. If we fail to delete from the
     // backup database, our caches should still reflect that the markers were removed from Plex.
     const dbDeleteCount = PlexQueries.nukeSection(sectionId, deleteType);

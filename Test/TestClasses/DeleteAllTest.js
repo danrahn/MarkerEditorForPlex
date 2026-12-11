@@ -388,13 +388,15 @@ class DeleteAllTest extends TestBase {
 
             /** @type {{ deleted : number, backupDeleted : number, cacheDeleted : number }} */
             const data = await this.send(PostCommands.Nuke, { sectionId : sectionId, deleteType : MarkerEnum.All });
-            TestHelpers.verify(data.deleted === 6 && data.backupDeleted === 1,
+            TestHelpers.verify(data.deleted === 6 && data.cacheDeleted === 6 && data.backupDeleted === 1,
                 `Expected 6 deleted markers and 1 deleted backup entry, found ${JSON.stringify(data)}`);
             this.#verifyNoMarkers(movieId);
             this.#verifyMarkerCount(TestBase.DefaultMetadata.Movie3.Id, 1);
             TestHelpers.verify(this.#backupCount(newMarker.id) === 0,
                 `Expected marker ${newMarker.id} to be removed from the backup database.`);
-            TestHelpers.verify(!MarkerCache.markerExists(newMarker.id), `Expected marker ${newMarker.id} to be removed from the cache.`);
+            for (const id of [oldMarker.id, newMarker.id]) {
+                TestHelpers.verify(!MarkerCache.markerExists(id), `Expected marker ${id} to be removed from the cache.`);
+            }
 
             // Backup entries recorded while the movie was in its old library belong to that library.
             for (const id of [oldMarker.id, showMarker.id]) {
