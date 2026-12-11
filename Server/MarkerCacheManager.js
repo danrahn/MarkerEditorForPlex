@@ -208,9 +208,9 @@ class MarkerCacheManager {
      * @type {MarkerSectionMap} */
     #markerHierarchy = {};
 
-    /** Ids of all episodes in the database.
-     * @type {Set<number>} */
-    #allBaseItems = new Set();
+    /** Ids of all movies/episodes in the database, along with the library section they belong to.
+     * @type {Map<number, number>} */
+    #allBaseItems = new Map();
 
     /** The tag_id in the Plex database that corresponds to markers.
      * @type {number} */
@@ -234,7 +234,7 @@ class MarkerCacheManager {
     reinitialize() {
         this.#allMarkers = {};
         this.#markerHierarchy = {};
-        this.#allBaseItems = new Set();
+        this.#allBaseItems = new Map();
         this.#init();
     }
 
@@ -397,6 +397,14 @@ class MarkerCacheManager {
     }
 
     /**
+     * Return whether the given base id (movie/episode) exists in the given library section.
+     * @param {number} metadataId
+     * @param {number} sectionId */
+    baseItemInSection(metadataId, sectionId) {
+        return this.#allBaseItems.get(metadataId) === sectionId;
+    }
+
+    /**
      * Create a map of existing markers relevant to the given deleted marker actions.
      * @param {MarkerAction[]} deletedMarkers */
     existingMarkerMapFromDeletes(deletedMarkers) {
@@ -547,7 +555,7 @@ class MarkerCacheManager {
 
         // Core query includes episodes without markers, so this should
         // cover all episodes, not just those with markers.
-        this.#allBaseItems.add(tag.parent_id);
+        this.#allBaseItems.set(tag.parent_id, tag.section_id);
     }
 
     /**
@@ -567,7 +575,7 @@ class MarkerCacheManager {
             season.episodes[mediaItem.id] ??= new MarkerEpisodeNode(season);
         }
 
-        this.#allBaseItems.add(mediaItem.id);
+        this.#allBaseItems.set(mediaItem.id, mediaItem.section_id);
     }
 
     /**

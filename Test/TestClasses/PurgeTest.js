@@ -1,7 +1,11 @@
+import TestBase, { ExpectLog } from '../TestBase.js';
+import TestHelpers from '../TestHelpers.js';
+
+import { ServerEvents, waitForServerEvent } from '../../Server/ServerEvents.js';
+import { Config } from '../../Server/Config/MarkerEditorConfig.js';
+import { ConsoleLog } from '../../Shared/ConsoleLog.js';
 import { MarkerConflictResolution } from '../../Shared/PlexTypes.js';
 import { PostCommands } from '../../Shared/PostCommands.js';
-import TestBase from '../TestBase.js';
-import TestHelpers from '../TestHelpers.js';
 
 /** @typedef {!import('../../Server/MarkerBackupManager').MarkerAction} MarkerAction */
 
@@ -28,6 +32,10 @@ class PurgeTest extends TestBase {
             this.readdedEpisodePurgeTest,
             this.readdedMoviePurgeTest,
             this.readdedItemWithCopyInOtherSectionTest,
+            this.deletedEpisodeWithCopyInOtherSectionTest,
+            this.deletedMovieWithCopyInOtherSectionTest,
+            this.movedShowTest,
+            this.restorePurgesOfMovedEpisodeTest,
         ];
     }
 
@@ -428,7 +436,7 @@ class PurgeTest extends TestBase {
 
     /**
      * Same as above, but the episode is re-added to a different library on the same server. The original
-     * actions are still associated with the old library's section_uuid, but should be updated. */
+     * actions still belong to the old library, so they shouldn't be updated. */
     async readdedEpisodeInNewSectionTest() {
         await this.#withNewSection(sectionId => this.#verifyReaddedEpisode(sectionId));
     }
@@ -489,8 +497,216 @@ class PurgeTest extends TestBase {
     }
 
     /**
+     * Ensure the purged markers of an episode that only exists in a different library aren't associated with it. */
+    async deletedEpisodeWithCopyInOtherSectionTest() {
+        const show = TestBase.DefaultMetadata.Show1;
+        await this.#verifyDeletedItemWithCopy(
+            1 /*sectionId*/,
+            { show_id : show.Id, season_id : show.Season1.Id, parent_id : show.Season1.Episode3.Id },
+            { show_id : 400, season_id : 401, parent_id : 402 },
+            { show_id : 500, season_id : 501, parent_id : 502 });
+    }
+
+    /**
+     * Same as above, but for a movie. */
+    async deletedMovieWithCopyInOtherSectionTest() {
+        await this.#verifyDeletedItemWithCopy(
+            2 /*sectionId*/,
+            { show_id : -1, season_id : -1, parent_id : TestBase.DefaultMetadata.Movie1.Id },
+            { show_id : -1, season_id : -1, parent_id : 402 },
+            { show_id : -1, season_id : -1, parent_id : 502 });
+    }
+
+    /**
+     * Ensure markers are handled correctly if a show is moved to a different library, but its metadata ids don't change. */
+    async movedShowTest() {
+        const show = TestBase.DefaultMetadata.Show1;
+        const season = show.Season1;
+        const episode1 = season.Episode1; // Shares its guid with Show1_1's episode, which isn't moved.
+        const episode3 = season.Episode3;
+        const { uuid } = this.testDb.get('SELECT uuid FROM library_sections WHERE id=1;');
+        const originalIds = { show_id : show.Id, season_id : season.Id, parent_id : episode1.Id };
+
+        const existing = await this.addMarker(episode1.Id, 5000, 15000);
+        await this.editMarker(existing.id, 6000, 16000);
+        // Modified dates are ignored if they're the same as the create date.
+        this.testDb.run('UPDATE taggings SET created_at=created_at-100 WHERE id=?;', [existing.id]);
+        const lost = await this.addMarker(episode3.Id, 5000, 15000);
+        const lostNoGuid = await this.addMarker(episode3.Id, 20000, 30000);
+        this.testDb.run('DELETE FROM taggings WHERE id IN (?, ?);', [lost.id, lostNoGuid.id]);
+        TestHelpers.checkError(await this.send(PostCommands.DeleteMarker, { id : season.Episode2.Marker1.Id }));
+
+        await this.#withNewSection(async sectionId => {
+            const verifyNoPurges = async () => {
+                await this.#verifyNoPurges(1);
+                await this.#verifyNoPurges(sectionId, show.Id);
+            };
+
+            this.testDb.run('UPDATE metadata_items SET library_section_id=? WHERE id BETWEEN 1 AND 7;', [sectionId]);
+            try {
+                await this.send(PostCommands.ServerReload);
+                // Disabled if we fail to find purged markers.
+                TestHelpers.verify(Config.extendedMarkerStats(), 'Expected extended marker stats to still be available.');
+                await verifyNoPurges();
+
+                // Existing markers are unaffected.
+                this.#verifyActionIds(existing.id, uuid, 2, originalIds);
+                const marker = (await this.send(PostCommands.Query, { keys : episode1.Id }))[episode1.Id][0];
+                TestHelpers.verify(marker?.id === existing.id && marker.createdByUser && marker.modifiedDate,
+                    `Expected marker ${existing.id} to be user created and modified, found ${JSON.stringify(marker)}.`);
+
+                // Don't permanently ignore markers without a guid if the item exists in another library. A full reload
+                // ignores all missing markers without a guid, so only rebuild purges.
+                this.backupDb.run('UPDATE actions SET parent_guid=NULL WHERE marker_id=?;', [lostNoGuid.id]);
+                await waitForServerEvent(ServerEvents.RebuildPurgedCache);
+                await verifyNoPurges();
+                const { restored_id } = this.backupDb.get('SELECT restored_id FROM actions WHERE marker_id=?;', [lostNoGuid.id]);
+                TestHelpers.verify(restored_id === null, `Expected marker without a guid to not be ignored, found ${restored_id}.`);
+
+                // New changes should be associated with the new library.
+                const newLost = await this.#createPurgedMarker(episode3.Id, 40000, 50000);
+                await this.#verifyNoPurges(1);
+                const purges = await this.send(PostCommands.AllPurges, { sectionId });
+                this.#verifyPurgedAction(purges[show.Id]?.[season.Id]?.[episode3.Id]?.[newLost.id],
+                    newLost.id, episode3.Id, sectionId, 'intro', 40000, 50000, false);
+                const restored = await this.#restorePurges([newLost.id], sectionId);
+                TestHelpers.checkError(restored);
+                TestHelpers.verify(restored.newMarkers[episode3.Id]?.length === 1,
+                    `Expected marker to be restored to ${episode3.Id}, found ${JSON.stringify(restored)}.`);
+                await verifyNoPurges();
+            } finally {
+                this.testDb.run('UPDATE metadata_items SET library_section_id=1 WHERE id BETWEEN 1 AND 7;');
+            }
+        });
+    }
+
+    /**
+     * Ensure we don't restore (or re-delete) markers if their episode was moved to a different library after we looked for purges. */
+    async restorePurgesOfMovedEpisodeTest() {
+        const episode = TestBase.DefaultMetadata.Show1.Season1.Episode3;
+        const show = TestBase.DefaultMetadata.Show2;
+        const season = show.Season1;
+        const moved = season.Episode1;
+        const newParents = { show_id : 500, season_id : 501, parent_id : 502 };
+
+        const purged = await this.#createPurgedMarker(episode.Id, 5000, 15000);
+        const movedPurged = await this.#createPurgedMarker(moved.Id, 5000, 15000);
+        const existing = await this.addMarker(moved.Id, 10000, 20000);
+        const readded = [{ oldId : movedPurged.id, newId : existing.id }];
+        const purges = await this.send(PostCommands.AllPurges, { sectionId : 1 });
+        TestHelpers.verify(purges[show.Id]?.[season.Id]?.[moved.Id]?.[movedPurged.id],
+            `Expected ${movedPurged.id} to be purged, found ${JSON.stringify(purges)}.`);
+
+        await this.#withNewSection(async sectionId => {
+            this.#insertShowAndSeason(newParents, sectionId);
+            this.testDb.run('UPDATE metadata_items SET library_section_id=?, parent_id=? WHERE id=?;',
+                [sectionId, newParents.season_id, moved.Id]);
+            try {
+                const verifyUnchanged = () => {
+                    const markers = this.testDb.all('SELECT id FROM taggings WHERE metadata_item_id=?;', [moved.Id]);
+                    TestHelpers.verify(markers.length === 1 && markers[0].id === existing.id,
+                        `Expected the moved episode's markers to not change, found ${JSON.stringify(markers)}.`);
+                    const { restored_id } = this.backupDb.get('SELECT restored_id FROM actions WHERE marker_id=?;', [movedPurged.id]);
+                    TestHelpers.verify(restored_id === null, `Expected purged marker to not be handled, found ${restored_id}.`);
+                };
+
+                const showPurges = await this.send(PostCommands.PurgeCheck, { id : show.Id });
+                TestHelpers.verify(showPurges.length === 0, `Expected no purges, found ${JSON.stringify(showPurges)}.`);
+
+                for (const [restoreIds, redeleteIds] of [[[movedPurged.id], []], [[], readded], [[movedPurged.id], readded]]) {
+                    await this.#verifyRestoreRejected(restoreIds, 1, redeleteIds);
+                    verifyUnchanged();
+                }
+
+                // Other markers should still be restored.
+                const response = await this.#restorePurges([movedPurged.id, purged.id], 1, readded);
+                TestHelpers.checkError(response);
+                const restored = response.newMarkers[episode.Id];
+                TestHelpers.verify(Object.keys(response.newMarkers).length === 1 && restored?.length === 1,
+                    `Expected a single restored marker for ${episode.Id}, found ${JSON.stringify(response.newMarkers)}.`);
+                TestHelpers.verify(Object.keys(response.deletedMarkers).length === 0,
+                    `Expected no deleted markers, found ${JSON.stringify(response.deletedMarkers)}.`);
+                verifyUnchanged();
+            } finally {
+                this.testDb.run('UPDATE metadata_items SET library_section_id=1, parent_id=? WHERE id=?;', [season.Id, moved.Id]);
+                this.#deleteItems(newParents);
+            }
+        });
+    }
+
+    /**
+     * Add a marker to an item that is then deleted from its library, while a different library has a copy of it. Ensure the
+     * copy is never changed, and that the marker can still be restored if the item is re-added to its original library.
+     * @param {number} sectionId The original section id.
+     * @param {{ show_id: number, season_id: number, parent_id: number }} original The ids of the original item.
+     * @param {{ show_id: number, season_id: number, parent_id: number }} copy The ids of the copy to create.
+     * @param {{ show_id: number, season_id: number, parent_id: number }} readded The ids of the item added back to the original library. */
+    async #verifyDeletedItemWithCopy(sectionId, original, copy, readded) {
+        const isMovie = original.show_id === -1;
+        const { uuid, section_type } = this.testDb.get('SELECT uuid, section_type FROM library_sections WHERE id=?;', [sectionId]);
+        const { guid } = this.testDb.get('SELECT guid FROM metadata_items WHERE id=?;', [original.parent_id]);
+
+        const lost = await this.addMarker(original.parent_id, 5000, 15000);
+        this.testDb.run('DELETE FROM taggings WHERE id=?;', [lost.id]);
+
+        await this.#withNewSection(copySectionId => this.#withReaddedItem(original.parent_id, copySectionId, copy, async () => {
+            // Overlaps with the purged marker, so restoring it to the wrong item would overwrite this marker.
+            const copyMarker = await this.addMarker(copy.parent_id, 10000, 20000);
+            TestHelpers.checkError(copyMarker);
+            const verifyCopy = () => {
+                const markers = this.testDb.all('SELECT id FROM taggings WHERE metadata_item_id=?;', [copy.parent_id]);
+                TestHelpers.verify(markers.length === 1 && markers[0].id === copyMarker.id,
+                    `Expected the copy's markers to not change, found ${JSON.stringify(markers)}.`);
+            };
+
+            const verifyNotOffered = async (expectedIds) => {
+                await this.send(PostCommands.ServerReload);
+                this.#verifyActionIds(lost.id, uuid, 1, expectedIds);
+                await this.#verifyNoPurges(sectionId);
+                await this.#verifyNoPurges(copySectionId, copy.parent_id);
+                await this.#verifyRestoreRejected([lost.id], sectionId);
+                verifyCopy();
+            };
+
+            await verifyNotOffered(original);
+
+            // Previous versions updated the actions to point to the copy.
+            this.backupDb.run('UPDATE actions SET show_id=?, season_id=?, parent_id=? WHERE marker_id=? AND section_uuid=?;',
+                [copy.show_id, copy.season_id, copy.parent_id, lost.id, uuid]);
+            await verifyNotOffered(copy);
+
+            // Markers should be available again if the item is added back to the original library.
+            if (!isMovie) {
+                this.#insertShowAndSeason(readded, sectionId);
+            }
+
+            this.#insertItem(readded.parent_id, sectionId, isMovie ? 1 : 4, isMovie ? null : readded.season_id, 'Readded', 3, guid);
+            this.testDb.run('INSERT INTO media_items (metadata_item_id, duration) VALUES (?, 600000);', [readded.parent_id]);
+            try {
+                await this.send(PostCommands.ServerReload);
+                this.#verifyActionIds(lost.id, uuid, 1, readded);
+                await this.#verifyNoPurges(copySectionId, copy.parent_id);
+                const purges = await this.send(PostCommands.AllPurges, { sectionId });
+                const items = isMovie ? purges : purges[readded.show_id]?.[readded.season_id];
+                this.#verifyPurgedAction(items?.[readded.parent_id]?.[lost.id],
+                    lost.id, readded.parent_id, sectionId, 'intro', lost.start, lost.end, false);
+
+                const response = await this.#restorePurges([lost.id], sectionId);
+                TestHelpers.checkError(response);
+                TestHelpers.verify(response.newMarkers[readded.parent_id]?.length === 1,
+                    `Expected marker to be restored to ${readded.parent_id}, found ${JSON.stringify(response)}.`);
+                await this.#verifyNoPurges(sectionId, readded.parent_id);
+                verifyCopy();
+            } finally {
+                this.testDb.run('DELETE FROM media_items WHERE metadata_item_id=?;', [readded.parent_id]);
+                this.#deleteItems(readded);
+            }
+        }), section_type);
+    }
+
+    /**
      * Add and edit a marker, then delete its episode and re-add it (i.e. the same guid, but a new metadata id), making
-     * sure that only this server's actions are updated to point to the new episode.
+     * sure that only this server's actions are updated to point to the new episode, and only if it's in the same library.
      * @param {number} newSectionId The library section to add the new episode to. */
     async #verifyReaddedEpisode(newSectionId) {
         const show = TestBase.DefaultMetadata.Show1;
@@ -517,13 +733,14 @@ class PurgeTest extends TestBase {
 
         this.testDb.run('DELETE FROM taggings WHERE id=?;', [marker.id]);
         await this.#withReaddedItem(episode.Id, newSectionId, readded, async () => {
-            this.#verifyActionIds(marker.id, uuid, 2, readded);
+            // The actions still belong to the old library, so don't report (and potentially restore) an item in a new one.
+            const sameSection = newSectionId === 1;
+            this.#verifyActionIds(marker.id, uuid, 2, sameSection ? readded : original);
             this.#verifyActionIds(marker.id, foreignUuid, 1, foreign);
 
-            // The actions still belong to the old library, so don't report (and potentially restore) an item in a new one.
             const purges = await this.send(PostCommands.AllPurges, { sectionId : 1 });
             const reported = !!purges[readded.show_id]?.[readded.season_id]?.[readded.parent_id]?.[marker.id];
-            TestHelpers.verify(reported === (newSectionId === 1),
+            TestHelpers.verify(reported === sameSection,
                 `Unexpected purges for an item re-added to section ${newSectionId}: ${JSON.stringify(purges)}`);
         });
     }
@@ -676,6 +893,47 @@ class PurgeTest extends TestBase {
      * @param {{ show_id: number, season_id: number, parent_id: number }} ids */
     #deleteItems(ids) {
         this.testDb.run('DELETE FROM metadata_items WHERE id IN (?, ?, ?);', [ids.show_id, ids.season_id, ids.parent_id]);
+    }
+
+    /**
+     * Restore (and/or re-delete) the given purged markers, overwriting any existing markers.
+     * @param {number[]} restoreIds
+     * @param {number} sectionId
+     * @param {{ oldId: number, newId: number }[]} [redeleteIds]
+     * @param {boolean} [raw] Whether to return the raw response. */
+    #restorePurges(restoreIds, sectionId, redeleteIds=[], raw=false) {
+        return this.sendBody(PostCommands.RestorePurges, {
+            restoreInfo : JSON.stringify({ restoreIds, redeleteIds }),
+            sectionId : sectionId,
+            resolveType : MarkerConflictResolution.Overwrite,
+        }, raw);
+    }
+
+    /**
+     * Verify that the given purged markers can't be restored (and/or re-deleted).
+     * @param {number[]} restoreIds
+     * @param {number} sectionId
+     * @param {{ oldId: number, newId: number }[]} [redeleteIds] */
+    async #verifyRestoreRejected(restoreIds, sectionId, redeleteIds=[]) {
+        using _expectFailure = new ExpectLog(ConsoleLog.Level.Error);
+        const response = await this.#restorePurges(restoreIds, sectionId, redeleteIds, true /*raw*/);
+        await TestHelpers.verifyBadRequest(response, 'restore of an item outside of the library');
+    }
+
+    /**
+     * Verify that there aren't any purged markers in the given section.
+     * @param {number} sectionId
+     * @param {number} [metadataId] If set, also check for purges for this specific item. */
+    async #verifyNoPurges(sectionId, metadataId=null) {
+        const purges = await this.send(PostCommands.AllPurges, { sectionId });
+        TestHelpers.verify(Object.keys(purges).length === 0,
+            `Expected no purges in section ${sectionId}, found ${JSON.stringify(purges)}.`);
+
+        if (metadataId !== null) {
+            const purgeCheck = await this.send(PostCommands.PurgeCheck, { id : metadataId });
+            TestHelpers.verify(purgeCheck.length === 0,
+                `Expected no purges for ${metadataId}, found ${JSON.stringify(purgeCheck)}.`);
+        }
     }
 
     /**

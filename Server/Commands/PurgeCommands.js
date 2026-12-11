@@ -52,6 +52,11 @@ function restoreMarkers(restoreInfo, sectionId, resolveType) {
     const deletedMarkers = restoredMarkerData.deletedMarkers.concat(redeleted);
     const modifiedMarkers = restoredMarkerData.modifiedMarkers;
 
+    const changed = restoredMarkers.length + deletedMarkers.length + modifiedMarkers.length + restoredMarkerData.ignoredMarkers > 0;
+    if (!changed && (restoredMarkerData.skippedMarkers > 0 || restoreInfo.redeleteIds.length > 0)) {
+        throw new ServerError(`Unable to restore markers, the associated items aren't in this library anymore.`, 400);
+    }
+
     if (restoredMarkers.length === 0) {
         Log.verbose(`restoreMarkers: No markers to restore, likely because they all already existed.`);
     }

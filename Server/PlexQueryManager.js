@@ -651,39 +651,41 @@ ORDER BY e.\`index\` ASC;`;
     }
 
     /**
-     * Retrieve episode info for an episode with the given guid, if any.
+     * Retrieve episode info for an episode with the given guid in the given section, if any.
      * @param {string} guid
-     * @param {number} sectionId The section to prefer if multiple sections have an episode with the given guid.
-     * @returns {{ id: number, season_id: number, show_id: number, section_id: number }} */
+     * @param {number} sectionId
+     * @returns {{ id: number, season_id: number, show_id: number }} */
     getEpisodeFromGuid(guid, sectionId) {
         const query = `
     SELECT
         e.id AS id,
         p.id AS season_id,
-        p.parent_id AS show_id,
-        e.library_section_id AS section_id
+        p.parent_id AS show_id
     FROM metadata_items e
         INNER JOIN metadata_items p on e.parent_id=p.id
-    WHERE e.guid=?
-    ORDER BY e.library_section_id=? DESC
-    LIMIT 1;`;
+    WHERE e.guid=? AND e.library_section_id=?;`;
         return this.#database.get(query, [guid, sectionId]);
     }
 
     /**
-     * Retrieve the movie id for a movie with the given guid, if any.
+     * Retrieve the movie id for a movie with the given guid in the given section, if any.
      * @param {string} guid
-     * @param {number} sectionId The section to prefer if multiple sections have a movie with the given guid.
-     * @returns {{ id: number, season_id: -1, show_id: -1, section_id: number }} */
+     * @param {number} sectionId
+     * @returns {{ id: number, season_id: -1, show_id: -1 }} */
     getMovieFromGuid(guid, sectionId) {
-        const query = `
-    SELECT movie.id AS id, movie.library_section_id AS section_id
-    FROM metadata_items movie
-    WHERE movie.guid=?
-    ORDER BY movie.library_section_id=? DESC
-    LIMIT 1;`;
+        const query = `SELECT movie.id AS id FROM metadata_items movie WHERE movie.guid=? AND movie.library_section_id=?;`;
         const movie = this.#database.get(query, [guid, sectionId]);
-        return movie ? { id : movie.id, season_id : -1, show_id : -1, section_id : movie.section_id } : movie;
+        return movie ? { id : movie.id, season_id : -1, show_id : -1 } : movie;
+    }
+
+    /**
+     * Return the subset of the given metadata ids that exist in the given section.
+     * @param {number[]} metadataIds
+     * @param {number} sectionId
+     * @returns {Set<number>} */
+    itemsInSection(metadataIds, sectionId) {
+        const query = `SELECT id FROM metadata_items WHERE id IN (${metadataIds.join(',')}) AND library_section_id=?;`;
+        return new Set(this.#database.all(query, [sectionId]).map(item => item.id));
     }
 
     /**

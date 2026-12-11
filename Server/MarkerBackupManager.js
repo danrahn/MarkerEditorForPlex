@@ -1113,9 +1113,11 @@ $extraData, $sectionUUID, $restoresId, $parentGuid, $markerType, $final, $userCr
         /** @type {{[parentId: number]: MarkerAction[]}} */
         const baseItemMap = {};
         const actions = this.#getExpectedMarkers(metadataId, mediaType, typeInfo.section_id);
+        const itemsInSection = PlexQueries.itemsInSection(actions.map(a => a.parent_id), typeInfo.section_id);
         for (const action of actions) {
-            // Don't add markers that exist in the database, or whose last recorded action was a delete.
-            if (!markerMap[action.marker_id] && action.op !== MarkerOp.Delete) {
+            // Don't add markers that exist in the database, whose last recorded action was a delete,
+            // or whose episode has been moved to a different library.
+            if (!markerMap[action.marker_id] && action.op !== MarkerOp.Delete && itemsInSection.has(action.parent_id)) {
                 this.#tagIncompleteDetachedAction(action, incompleteDetachedActionIds);
                 // Note: while this is "cleaner", it's a bit gross since it doesn't work with
                 // primitives, only objects due to reference semantics.
@@ -1247,14 +1249,27 @@ ORDER BY id DESC;`;
             // TODO: UI similar to bulk add - show what conflicts with existing markers.
             //       Conflict resolution similar to bulk add, with new 'replace' option.
             //       Integrate into bulk action base table for multiselect, etc
-            if (!MarkerCache.baseItemExists(action.parent_id)) {
+            if (!MarkerCache.baseItemInSection(action.parent_id, action.section_id)) {
+                const inOtherSection = MarkerCache.baseItemExists(action.parent_id);
+                if (inOtherSection && MarkerCache.markerExists(action.marker_id)) {
+                    continue; // The item was moved to a different library, but the marker wasn't lost.
+                }
+
                 if (!action.parent_guid) {
+                    if (inOtherSection) {
+                        // We can't look for a match, but it's not gone for good, since it could be moved back.
+                        noGuid.add(action.id);
+                        continue;
+                    }
+
                     // Episode doesn't exist and we don't have a guid to associate in the future, mark as ignored
                     Log.warn(`Episode for marker id ${action.id} not found, marking as ignored since it cannot be recovered.`);
                     (disconnected[action.section_id] ??= []).push(action.marker_id);
                     continue;
                 }
 
+                // Only look in the action's own library. Other libraries might have an unrelated copy
+                // of the same item (e.g. HD and 4K libraries) that should never be changed.
                 const fromGuid = (action.show_id === -1 ?
                     PlexQueries.getMovieFromGuid(action.parent_guid, action.section_id) :
                     PlexQueries.getEpisodeFromGuid(action.parent_guid, action.section_id));
@@ -1268,7 +1283,7 @@ ORDER BY id DESC;`;
                 this.#updateMarkerMetadataIds(action, fromGuid);
             }
 
-            if (MarkerCache.baseItemExists(action.parent_id) && !MarkerCache.markerExists(action.marker_id)) {
+            if (MarkerCache.baseItemInSection(action.parent_id, action.section_id) && !MarkerCache.markerExists(action.marker_id)) {
                 this.#tagIncompleteDetachedAction(action, incompleteDetachedActionIds);
                 this.#addToPurgeMap(action);
             }
@@ -1301,18 +1316,14 @@ ORDER BY id DESC;`;
     /**
      * Updates the metadata ids associated with a given marker (e.g. after an episode is deleted and re-added).
      * @param {MarkerAction} action
-     * @param {{ id: number, season_id: number, show_id: number, section_id: number }} newItem The item `action` now belongs to. */
+     * @param {{ id: number, season_id: number, show_id: number }} newItem The item `action` now belongs to. */
     #updateMarkerMetadataIds(action, newItem) {
         const query = `UPDATE actions SET parent_id=?, season_id=?, show_id=? WHERE marker_id=? AND section_uuid=?`;
         this.#actions.run(query, [newItem.id, newItem.season_id, newItem.show_id, action.marker_id, action.section_uuid]);
 
-        // The action still belongs to its original library, so if the match is in a different one, we can't tell whether the
-        // item moved, or if it's a separate copy that was already there. Don't report it as a purge of the original item.
-        if (newItem.section_id === action.section_id) {
-            action.parent_id = newItem.id;
-            action.season_id = newItem.season_id;
-            action.show_id = newItem.show_id;
-        }
+        action.parent_id = newItem.id;
+        action.season_id = newItem.season_id;
+        action.show_id = newItem.show_id;
     }
 
     /**
@@ -1334,7 +1345,7 @@ ORDER BY id DESC;`;
                 continue;
             }
 
-            if (!action.user_created && MarkerCache.baseItemExists(action.parent_id)) {
+            if (!action.user_created && MarkerCache.baseItemInSection(action.parent_id, action.section_id)) {
                 // We can hit cycles of user delete > readd > use delete > readd > ... - Only add the most recently deleted item.
                 const bucket =
                     ((((deleteMap[action.show_id] ??= {})[action.season_id] ??= {})[action.parent_id] ??= {})[action.start] ??= {});
@@ -1614,7 +1625,7 @@ ORDER BY id DESC;`;
 
         if (oldMarkerIds.length === 0) {
             // Nothing to do.
-            return { restoredMarkers : [], deletedMarkers : [], modifiedMarkers : [], ignoredMarkers : 0 };
+            return { restoredMarkers : [], deletedMarkers : [], modifiedMarkers : [], ignoredMarkers : 0, skippedMarkers : 0 };
         }
 
         Log.verbose(`Attempting to restore ${oldMarkerIds.length} marker(s).`);
@@ -1635,6 +1646,21 @@ ORDER BY id DESC;`;
 
             foundMarkers.add(markerAction.marker_id);
             (toRestore[markerAction.parent_id] ??= []).push(markerAction);
+        }
+
+        // Never touch items outside of the library we're restoring, e.g. if the client's data is out of date.
+        let skippedMarkers = 0;
+        const itemsInSection = PlexQueries.itemsInSection(Object.keys(toRestore).map(id => parseInt(id)), sectionId);
+        for (const [parentId, actions] of Object.entries(toRestore)) {
+            if (!itemsInSection.has(parseInt(parentId))) {
+                Log.warn(`Not restoring ${actions.length} marker(s) for item ${parentId}, it isn't in library ${sectionId}.`);
+                skippedMarkers += actions.length;
+                delete toRestore[parentId];
+            }
+        }
+
+        if (Object.keys(toRestore).length === 0) {
+            return { restoredMarkers : [], deletedMarkers : [], modifiedMarkers : [], ignoredMarkers : 0, skippedMarkers : skippedMarkers };
         }
 
         const markerData = PlexQueries.bulkRestore(toRestore, sectionId, this.#sectionTypes[sectionId], resolveType);
@@ -1722,7 +1748,8 @@ ORDER BY id DESC;`;
             restoredMarkers : newMarkers,
             deletedMarkers : deletedMarkers,
             modifiedMarkers : editedMarkers,
-            ignoredMarkers : ignoredMarkers.length + markerData.ignoredActions.length
+            ignoredMarkers : ignoredMarkers.length + markerData.ignoredActions.length,
+            skippedMarkers : skippedMarkers,
         };
     }
 
@@ -1785,24 +1812,31 @@ ORDER BY id DESC;`;
             throw new ServerError(`Unable to re-delete marker - unexpected section id: ${sectionId}`, 400);
         }
 
+        // Like restores, never touch items outside of the given library.
+        const readdedMarkers = PlexQueries.getMarkersFromIds(markerInfo.map(m => m.newId));
+        const toDelete = readdedMarkers.filter(m => m.section_id === sectionId);
+        const otherSectionIds = new Set(readdedMarkers.filter(m => m.section_id !== sectionId).map(m => m.id));
+
         const sectionUuid = this.#uuids[sectionId];
         const transaction = new TransactionBuilder(this.#actions);
 
-        const deleteIds = new Set();
         const toRemoveFromPurgeCache = new Set();
         for (const readded of markerInfo) {
+            if (otherSectionIds.has(readded.newId)) {
+                Log.warn(`Not re-deleting marker ${readded.newId}, it isn't in library ${sectionId}.`);
+                continue;
+            }
+
             // Use -2 as a sentinel to indicate that even though this marker doesn't have a "restoring" marker,
             // it should be ignored when looking for purged/readded markers.
             transaction.addStatement(
                 `UPDATE actions SET restored_id=-2 WHERE marker_id=? and section_uuid=?`, [readded.oldId, sectionUuid]);
-            deleteIds.add(readded.newId);
             toRemoveFromPurgeCache.add(readded.oldId);
         }
 
         transaction.exec();
 
         // Now delete the new markers.
-        const toDelete = PlexQueries.getMarkersFromIds(Array.from(deleteIds));
         PlexQueries.bulkDelete(toDelete);
         const toRecord = toDelete.map(m => new MarkerData(m));
         this.recordDeletes(toRecord);
