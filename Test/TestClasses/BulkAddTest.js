@@ -38,6 +38,9 @@ class BulkAddTest extends TestBase {
             this.bulkAddOverlapOverwriteDeletesMultipleTest,
             this.bulkAddOverlapResolveTypeIgnoreSucceedsTest,
             this.bulkAddTruncatedTest,
+            this.bulkAddStartsJustBeforeEndOfEpisodeTest,
+            this.bulkAddSkipsEpisodesThatEndBeforeMarkerTest,
+            this.bulkAddSkipsOnlyEpisodeTest,
             this.bulkAddCustomTest,
             this.bulkAddCustomImplicitIgnoreTest,
             this.bulkAddOnMovieRejectedTest,
@@ -468,6 +471,77 @@ class BulkAddTest extends TestBase {
         );
     }
 
+    /**
+     * Ensure a marker that starts before the end of an episode is added, even if only just. */
+    bulkAddStartsJustBeforeEndOfEpisodeTest() {
+        const episode = TestBase.DefaultMetadata.Show3.Season1.Episode1;
+        return this.#verifyBulkAdd(
+            episode.Id,
+            599999,
+            700000,
+            BulkMarkerResolveType.Fail,
+            [],
+            true,
+            false,
+            [   { id : TestBase.NextMarkerIndex, start : 599999, end : 600000, index : 1 },
+                this.#testMarkerFromTestData(episode.Marker1, 0)
+            ],
+            {}
+        );
+    }
+
+    /**
+     * Ensure episodes that end at or before the start of the new marker are left untouched,
+     * without preventing the marker from being added to other episodes. */
+    async bulkAddSkipsEpisodesThatEndBeforeMarkerTest() {
+        const withMarkers = TestBase.DefaultMetadata.Show3.Season1;
+        const withoutMarkers = TestBase.DefaultMetadata.Show1.Season1;
+        const { Fail, Merge, Ignore, Overwrite } = BulkMarkerResolveType;
+
+        // The episode with markers has them at [15000-45000], [300000-345000], and [360000-370000]
+        const scenarios = [
+            { duration : 345000, start : 345000, end : 400000 }, // Starts exactly at the end, overlaps with the last two markers.
+            { duration : 345000, start : 350000, end : 400000 }, // Overlaps with a marker that's also beyond the end.
+            { duration : 345000, start : 380000, end : 400000 }, // After all existing markers
+            { duration : null, start : 0, end : 10000 },         // Unknown duration, before all existing markers.
+            { duration : null, start : 310000, end : 320000 },   // Unknown duration, overlaps with an existing marker.
+            { duration : 0, start : 310000, end : 320000 },
+        ];
+
+        for (const [season, episode] of [[withMarkers, withMarkers.Episode2], [withoutMarkers, withoutMarkers.Episode3]]) {
+            for (const { duration, start, end } of scenarios) {
+                await this.#withDuration(episode.Id, duration, async () => {
+                    for (const resolveType of [Fail, Merge, Ignore, Overwrite]) {
+                        for (const custom of [false, true]) {
+                            const context = `duration=${duration}, ${start}-${end}, resolveType=${resolveType}, custom=${custom}`;
+                            await this.#verifySkipped(season, episode.Id, start, end, resolveType, custom, context);
+                        }
+                    }
+                });
+            }
+        }
+    }
+
+    /**
+     * Ensure nothing happens if a marker starts beyond the end of the only episode it applies to. */
+    async bulkAddSkipsOnlyEpisodeTest() {
+        const episode = TestBase.DefaultMetadata.Show3.Season1.Episode1;
+        const result = await this.#verifyBulkAdd(
+            episode.Id,
+            600000,
+            700000,
+            BulkMarkerResolveType.Overwrite,
+            [],
+            true,
+            false,
+            [ this.#testMarkerFromTestData(episode.Marker1, 0) ],
+            {}
+        );
+
+        TestHelpers.verify(result.applied && result.ignoredEpisodes.length === 1 && result.ignoredEpisodes[0] === episode.Id,
+            `Expected the episode to be reported as ignored, found ${JSON.stringify(result.ignoredEpisodes)}`);
+    }
+
     bulkAddCustomTest() {
         const season = TestBase.DefaultMetadata.Show1.Season1;
         return this.#verifyCustomBulkAdd(
@@ -717,6 +791,66 @@ class BulkAddTest extends TestBase {
     }
 
     /**
+     * Run the given function with the duration of an episode temporarily changed.
+     * @param {number} episodeId
+     * @param {number?} duration
+     * @param {() => Promise<void>} fn */
+    async #withDuration(episodeId, duration, fn) {
+        const setDuration = ms => this.testDb.run('UPDATE media_items SET duration=? WHERE metadata_item_id=?;', [ms, episodeId]);
+        setDuration(duration);
+        try {
+            await fn();
+        } finally {
+            setDuration(600000); // resetState doesn't touch media_items, so we need to do it ourselves.
+        }
+    }
+
+    /**
+     * Verify that a bulk add to the given season adds a marker to every episode except for
+     * the one specified, then removes the added markers.
+     * @param {{[episode: string]: { Id: number }}} season
+     * @param {number} skippedId
+     * @param {number} start
+     * @param {number} end
+     * @param {number} resolveType
+     * @param {boolean} custom
+     * @param {string} context */
+    async #verifySkipped(season, skippedId, start, end, resolveType, custom, context) {
+        const otherIds = [season.Episode1, season.Episode2, season.Episode3].filter(e => e && e.Id !== skippedId).map(e => e.Id);
+        const skippedMarkers = () => JSON.stringify(this.testDb.all(
+            'SELECT * FROM taggings WHERE metadata_item_id=? ORDER BY id;', [skippedId]));
+        const initialMarkers = skippedMarkers();
+
+        const params = { id : season.Id, type : 'credits', resolveType : resolveType };
+        const markers = Object.fromEntries([...otherIds, skippedId].map(id => [id, { start, end }]));
+        /** @type {SerializedBulkAddResult} */
+        const result = await (custom ?
+            this.sendBody(PostCommands.BulkAddCustom, { ...params, markers : JSON.stringify(markers) }) :
+            this.send(PostCommands.BulkAdd, { ...params, start : start, end : end, ignored : '' }));
+
+        TestHelpers.verify(skippedMarkers() === initialMarkers,
+            `[${context}] Expected no changes to the skipped episode, was ${initialMarkers}, now ${skippedMarkers()}`);
+        TestHelpers.verify(result.applied, `[${context}] Expected bulk add to apply, found ${JSON.stringify(result)}`);
+        TestHelpers.verify(result.ignoredEpisodes.length === 1 && result.ignoredEpisodes[0] === skippedId,
+            `[${context}] Expected only ${skippedId} to be ignored, found ${JSON.stringify(result.ignoredEpisodes)}`);
+
+        const { isAdd, changedMarker, deletedMarkers, existingMarkers } = result.episodeMap[skippedId];
+        TestHelpers.verify(isAdd === undefined && !changedMarker && !deletedMarkers,
+            `[${context}] Expected no changes to be reported for the skipped episode.`);
+        TestHelpers.verify(existingMarkers.length === JSON.parse(initialMarkers).length,
+            `[${context}] Expected all existing markers of the skipped episode to be reported, found ${existingMarkers.length}`);
+
+        const actions = this.backupDb.get('SELECT COUNT(*) AS count FROM actions WHERE parent_id=?;', [skippedId]).count;
+        TestHelpers.verify(actions === 0, `[${context}] Expected no backup entries for the skipped episode, found ${actions}`);
+
+        for (const id of otherIds) {
+            const added = result.episodeMap[id].changedMarker;
+            TestHelpers.validateMarker(added, 'credits', id, null, null, start, end, null, false, this.testDb);
+            await this.send(PostCommands.DeleteMarker, { id : added.id });
+        }
+    }
+
+    /**
      * Returns minimal marker data from a DefaultMetadata marker.
      * @param {{Id : number, Start : number, End : number, Index : number}} marker
      * @param {number} newIndex
@@ -818,6 +952,8 @@ class BulkAddTest extends TestBase {
             TestHelpers.validateMarker(marker, null, null, null, null, marker.start, marker.end, marker.index, null, this.testDb, marker.deleted);
         }
         /* eslint-enable */
+
+        return result;
     }
 }
 

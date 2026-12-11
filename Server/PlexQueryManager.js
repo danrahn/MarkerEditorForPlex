@@ -1834,6 +1834,18 @@ ORDER BY e.\`index\` ASC;`;
             }
         }
 
+        // Skip episodes that end at or before the start of their new marker (or have an unknown duration), as truncating the
+        // marker to the end of the episode would result in an invalid one. Do this before checking for overlap, since a marker
+        // that won't be added can't conflict with existing markers.
+        for (const episode of episodeData) {
+            if (newMarkers[episode.id]?.start >= episode.duration) {
+                Log.verbose(`Skipping bulk add for ${episode.id}, marker starts beyond the end of the episode.`);
+                episodeIds.delete(episode.id);
+                delete newMarkers[episode.id];
+                ignoredEpisodes.add(episode.id);
+            }
+        }
+
         // Pass 2: Check existing markers for overlap
         for (const marker of existingMarkers) {
             const newMarker = newMarkers[marker.parent_id];
