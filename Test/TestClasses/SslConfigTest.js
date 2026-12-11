@@ -38,6 +38,32 @@ const TestPfx =
 /** Where {@link TestPfx} is written to while a test is running. */
 const TestPfxPath = join(tmpdir(), `MarkerEditorTest-${process.pid}.pfx`);
 
+/** Self-signed PEM certificate that was generated for (and is only used by) these tests. */
+const TestPemCert = `-----BEGIN CERTIFICATE-----
+MIIBkTCCATegAwIBAgIUEmvVC0FB8Os3j1WmnsPJbbSd76owCgYIKoZIzj0EAwIw
+HTEbMBkGA1UEAwwSbWFya2VyLWVkaXRvci10ZXN0MCAXDTI2MTIxMTA1NDAxN1oY
+DzIxMjYxMTE3MDU0MDE3WjAdMRswGQYDVQQDDBJtYXJrZXItZWRpdG9yLXRlc3Qw
+WTATBgcqhkjOPQIBBggqhkjOPQMBBwNCAAS28rrs3PAgklh6XEAHLz/90VkjsKjD
+/rybSORhRo0jeZm+fNsTQjBTMwokzESaAaGuaExMWZ5EGfHNwx1sDyOOo1MwUTAd
+BgNVHQ4EFgQU+l0F68EZo8aN5jQIRpAcTC8szQMwHwYDVR0jBBgwFoAU+l0F68EZ
+o8aN5jQIRpAcTC8szQMwDwYDVR0TAQH/BAUwAwEB/zAKBggqhkjOPQQDAgNIADBF
+AiEA5WUgtf6RtlYphjlzz1xG12pA++ATYmw+Abces8RgNx0CIBUHarirFUtM0PTX
+OOaq+lIlyXboZe71xby458lu9c/J
+-----END CERTIFICATE-----
+`;
+
+/** Private key for {@link TestPemCert}. */
+const TestPemKey = `-----BEGIN PRIVATE KEY-----
+MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgXr9GC1OuoDsYXVZT
+buywza3vsF2z/7JV1mSq8q/uRMyhRANCAAS28rrs3PAgklh6XEAHLz/90VkjsKjD
+/rybSORhRo0jeZm+fNsTQjBTMwokzESaAaGuaExMWZ5EGfHNwx1sDyOO
+-----END PRIVATE KEY-----
+`;
+
+/** Where {@link TestPemCert} and {@link TestPemKey} are written to while a test is running. */
+const TestPemCertPath = join(tmpdir(), `MarkerEditorTest-${process.pid}-cert.pem`);
+const TestPemKeyPath = join(tmpdir(), `MarkerEditorTest-${process.pid}-key.pem`);
+
 /**
  * Tests around how "Force HTTPS" (sslOnly) interacts with HTTPS itself being unavailable.
  * The server for these tests is started with HTTPS disabled, but sslOnly still set, which
@@ -59,6 +85,9 @@ class SslConfigTest extends TestBase {
             this.wrongPassphraseIsRejected,
             this.validatedConfigCanBeSaved,
             this.passphraseIsNotLogged,
+            this.certTypeDetectedWhenOmitted,
+            this.explicitCertTypeIsNotOverridden,
+            this.detectedCertTypeIsKeptWhenSaving,
         ];
     }
 
@@ -77,11 +106,16 @@ class SslConfigTest extends TestBase {
 
     testMethodSetup() {
         writeFileSync(TestPfxPath, Buffer.from(TestPfx, 'base64'));
+        writeFileSync(TestPemCertPath, TestPemCert);
+        writeFileSync(TestPemKeyPath, TestPemKey);
     }
 
-    /** Remove the test certificate, and undo any changes made to the config file. */
+    /** Remove the test certificates, and undo any changes made to the config file. */
     testMethodTeardown() {
-        rmSync(TestPfxPath, { force : true });
+        for (const path of [TestPfxPath, TestPemCertPath, TestPemKeyPath]) {
+            rmSync(path, { force : true });
+        }
+
         this.setupConfig();
     }
 
@@ -244,6 +278,79 @@ class SslConfigTest extends TestBase {
 
         // Hiding the passphrase from logs shouldn't affect what's saved.
         this.#verifySavedSsl(false);
+    }
+
+    /**
+     * If certType isn't in the config file, use whichever certificate is set, preferring PFX. */
+    certTypeDetectedWhenOmitted() {
+        const pfx = { pfxPath : TestPfxPath, pfxPassphrase : TestPassphrase };
+        const pem = { pemCert : TestPemCertPath, pemKey : TestPemKeyPath };
+        for (const [name, certs, expectedType] of [
+            ['PEM only', pem, 'pem'],
+            ['PFX only', pfx, 'pfx'],
+            ['PEM and PFX', { ...pem, ...pfx }, 'pfx'],
+            ['PEM and PFX without a passphrase', { ...pem, pfxPath : TestPfxPath }, 'pem'],
+        ]) {
+            const ssl = new SslConfig({ enabled : true, ...certs });
+            this.#verifyCertType(ssl, true, expectedType, name);
+            TestHelpers.verify(!!ssl.sslKeys().pfx === (expectedType === 'pfx'), `Expected sslKeys to use ${expectedType} with ${name}.`);
+
+            // Should still be detected when HTTPS is off, since that's what the client shows (and saves).
+            this.#verifyCertType(new SslConfig({ enabled : false, ...certs }), false, expectedType, `${name}, HTTPS off`);
+        }
+
+        using _expectWarning = new ExpectLog(ConsoleLog.Level.Warn);
+        this.#verifyCertType(new SslConfig({ enabled : true }), false, 'pfx', 'no certificates');
+    }
+
+    /**
+     * If certType is in the config file, use it, even if its certificate isn't set and the other one is. */
+    explicitCertTypeIsNotOverridden() {
+        const pfx = { pfxPath : TestPfxPath, pfxPassphrase : TestPassphrase };
+        const pem = { pemCert : TestPemCertPath, pemKey : TestPemKeyPath };
+        for (const certType of ['pfx', 'pem']) {
+            const ssl = new SslConfig({ enabled : true, certType : certType, ...pfx, ...pem });
+            this.#verifyCertType(ssl, true, certType, `PEM and PFX, certType=${certType}`);
+        }
+
+        using _expectWarning = new ExpectLog(ConsoleLog.Level.Warn);
+        this.#verifyCertType(new SslConfig({ enabled : true, certType : 'pfx', ...pem }), false, 'pfx', 'PEM only, certType=pfx');
+        this.#verifyCertType(new SslConfig({ enabled : true, certType : 'pem', ...pfx }), false, 'pem', 'PFX only, certType=pem');
+    }
+
+    /**
+     * A detected certType is what the client sees, isn't seen as a change, and is what's used when saving other settings. */
+    async detectedCertTypeIsKeptWhenSaving() {
+        this.createConfig({ ssl : { enabled : false, pemCert : TestPemCertPath, pemKey : TestPemKeyPath } });
+        await this.suspend();
+        await this.resume();
+
+        const config = await this.send(PostCommands.GetConfig);
+        TestHelpers.verify(config.certType.value === 'pem', `Expected get_config certType='pem', found '${config.certType.value}'.`);
+
+        config.sslEnabled.value = true;
+        const validated = await this.#validateConfig(config);
+        TestHelpers.verify(validated.certType.isValid && validated.certType.unchanged,
+            `Expected certType to be valid and unchanged, found ${JSON.stringify(validated.certType)}.`);
+        TestHelpers.verify(validated.pemCert.isValid && validated.pemKey.isValid, 'Expected PEM certificate to be valid.');
+
+        config.sslEnabled.value = false;
+        config.autoOpen.value = true;
+        const result = await Config.trySetConfig(config);
+        TestHelpers.verify(result.success, `Expected config to be saved, found '${result.message}'.`);
+        const { ssl } = JSON.parse(readFileSync(TestBase.testConfig).toString());
+        TestHelpers.verify(ssl.certType === 'pem', `Expected saved ssl.certType='pem', found '${ssl.certType}'.`);
+    }
+
+    /**
+     * @param {SslConfig} ssl
+     * @param {boolean} enabled Whether HTTPS is expected to be enabled.
+     * @param {'pfx'|'pem'} certType
+     * @param {string} context */
+    #verifyCertType(ssl, enabled, certType, context) {
+        TestHelpers.verify(ssl.enabled.value() === enabled, `Expected HTTPS enabled=${enabled} with ${context}.`);
+        TestHelpers.verify(ssl.certType.value() === certType,
+            `Expected certType='${certType}' with ${context}, found '${ssl.certType.value()}'.`);
     }
 
     /**

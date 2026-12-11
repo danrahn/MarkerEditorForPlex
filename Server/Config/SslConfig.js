@@ -76,13 +76,19 @@ export default class SslConfig extends ConfigBase {
         this.sslOnly = this.#getOrDefault('sslOnly', false);
         this.enabledInConfig = !!this.enabled.value();
 
+        const pfxSet = this.pfxPath.value() && this.pfxPassphrase.value();
+        const pemSet = this.pemCert.value() && this.pemKey.value();
+        if (this.certType.isDefault() && pemSet && !pfxSet) {
+            // No cert type, and only PEM is set. Do this even if SSL isn't
+            // enabled, since this is also what's displayed in client settings.
+            this.certType.setValue('pem');
+        }
+
         if (!this.enabled.value()) {
             // Not enabled, we don't care if anything's invalid.
             return;
         }
 
-        const pfxSet = this.pfxPath.value() && this.pfxPassphrase.value();
-        const pemSet = this.pemCert.value() && this.pemKey.value();
         if (!pfxSet && !pemSet) {
             Log.warn('SSL enabled, but no valid PFX or PEM certificate. Disabling SSL');
             this.enabled.setValue(false);
@@ -91,7 +97,7 @@ export default class SslConfig extends ConfigBase {
 
         const certType = this.certType.value();
         if (!certType) {
-            // No cert type - prefer PFX, but if not set, try PEM
+            // Empty cert type - prefer PFX, but if not set, try PEM
             this.certType.setValue(pfxSet ? 'pfx' : 'pem');
         } else if (certType.toLowerCase() === 'pfx' ? !pfxSet : !pemSet) {
             Log.warn(`SSL enabled with ${certType}, but cert/key not set. Disabling SSL`);
