@@ -108,6 +108,9 @@ class DetachedModeTest extends TestBase {
             this.detachedCommitSessionFileWriteFailureTest,
             this.detachedDiscardSessionFileWriteFailureTest,
             this.detachedCommitWritesExtraDataTest,
+            this.detachedCommitSkipsUnusableExtraDataTest,
+            this.detachedUndoSkipsUnusableExtraDataTest,
+            this.detachedCommitExtraDataDatabaseErrorTest,
             this.detachedDatabasePathChangeRejectedTest,
             this.detachedStartCreatesBaselineAndBackupSnapshotTest,
             this.detachedSessionFileLockedTemporarilyTest,
@@ -1893,12 +1896,89 @@ INSERT INTO actions (
     /**
      * With writeExtraData enabled, committing should also update media_parts.extra_data in live. */
     async detachedCommitWritesExtraDataTest() {
-        const episodeId = TestBase.DefaultMetadata.Show1.Season1.Episode1.Id;
-        const partIds = this.testDb.all(`SELECT mp.id FROM media_parts mp INNER JOIN media_items mi ON mp.media_item_id=mi.id
-            WHERE mi.metadata_item_id=?;`, [episodeId]).map(row => row.id);
-        TestHelpers.verify(partIds.length > 0, 'Expected test episode to have media parts.');
-        const restoreLegacyExtraData = this.useModernExtraData();
+        const partIds = this.#livePartIds(Episode1);
+        await this.#withWriteExtraData(async () => {
+            await this.send(PostCommands.DetachedStart);
+            await this.addMarker(Episode1, 1000, 5000, 'intro');
+            TestHelpers.verify(!this.#livePartData(partIds[0]).includes('pv:intros'),
+                'Expected live extra_data to be untouched before commit.');
 
+            await this.send(PostCommands.DetachedCommit);
+            partIds.forEach(partId => this.#verifyLivePartIntro(partId, 1000, 5000));
+        });
+    }
+
+    /**
+     * A media part with data we can't parse shouldn't block a commit. Leave it alone, and update everything else. */
+    async detachedCommitSkipsUnusableExtraDataTest() {
+        const partIds = this.#livePartIds(Episode1);
+        TestHelpers.verify(partIds.length === 2, `Expected test episode to have 2 media parts, found ${partIds.length}.`);
+        const badPart = partIds.shift();
+        partIds.push(...this.#livePartIds(Episode3));
+        await this.#withWriteExtraData(async () => {
+            for (const badData of ['', null, 'pv%3Aversion=5', '[]']) {
+                this.testDb.run('UPDATE media_parts SET extra_data=? WHERE id=?;', [badData, badPart]);
+                const checkpoint = await this.#startSession();
+                const marker = await this.addMarker(Episode1, 1000, 5000, 'intro');
+                const other = await this.addMarker(Episode3, 1000, 5000, 'intro');
+                const result = await this.#previewAndCommit();
+                TestHelpers.verify(result.parentCount === 2 && result.insertedMarkers === 2,
+                    `Expected two markers to be committed, found ${JSON.stringify(result)}.`);
+
+                this.#verifyLiveMarkers(Episode1, [{ id : marker.id, text : 'intro', start : 1000, end : 5000 }]);
+                this.#verifyLiveMarkers(Episode3, [{ id : other.id, text : 'intro', start : 1000, end : 5000 }]);
+                this.#verifySessionActions(checkpoint, [marker.id, other.id]);
+                partIds.forEach(partId => this.#verifyLivePartIntro(partId, 1000, 5000));
+                const actual = this.#livePartData(badPart);
+                TestHelpers.verify(actual === badData, `Expected extra_data ${JSON.stringify(badData)} to be untouched, found ${actual}.`);
+
+                await this.send(PostCommands.DeleteMarker, { id : marker.id });
+                await this.send(PostCommands.DeleteMarker, { id : other.id });
+            }
+        });
+    }
+
+    /**
+     * Same as above, but when undoing a staged change. */
+    async detachedUndoSkipsUnusableExtraDataTest() {
+        const badPart = this.#livePartIds(Episode1)[0];
+        await this.#withWriteExtraData(async () => {
+            this.testDb.run('UPDATE media_parts SET extra_data=? WHERE id=?;', ['', badPart]);
+            await this.send(PostCommands.DetachedStart);
+            const marker = await this.addMarker(Episode1, 1000, 5000, 'intro');
+            await this.send(PostCommands.DetachedUndoChange, { markerId : marker.id });
+            const pending = this.#pendingRows(await this.#getPreview());
+            TestHelpers.verify(pending.length === 0, `Expected no pending changes after undo, found ${JSON.stringify(pending)}.`);
+        });
+    }
+
+    /**
+     * Failing to read media parts isn't the same as a part having bad data, and should still fail the entire commit. */
+    async detachedCommitExtraDataDatabaseErrorTest() {
+        await this.#withWriteExtraData(async () => {
+            await this.send(PostCommands.DetachedStart);
+            const marker = await this.addMarker(Episode1, 1000, 5000, 'intro');
+
+            this.testDb.exec('ALTER TABLE media_parts RENAME TO media_parts_missing;');
+            try {
+                using _expectFailure = new ExpectLog(ConsoleLog.Level.Error);
+                const response = await this.send(PostCommands.DetachedCommit, {}, true /*raw*/);
+                await TestHelpers.verifyError(response, 500, 'detached commit without media parts');
+            } finally {
+                this.testDb.exec('ALTER TABLE media_parts_missing RENAME TO media_parts;');
+            }
+
+            this.#verifyLiveMarkers(Episode1, []);
+            await this.send(PostCommands.DetachedCommit);
+            this.#verifyLiveMarkers(Episode1, [{ id : marker.id, text : 'intro', start : 1000, end : 5000 }]);
+        });
+    }
+
+    /**
+     * Run the given test with writeExtraData enabled.
+     * @param {() => Promise<void>} test */
+    async #withWriteExtraData(test) {
+        const restoreLegacyExtraData = this.useModernExtraData();
         const config = await this.send(PostCommands.GetConfig);
         const originalValue = config.writeExtraData.value;
         config.writeExtraData.value = true;
@@ -1906,26 +1986,45 @@ INSERT INTO actions (
         try {
             TestHelpers.verify(setResult.success && setResult.config.writeExtraData.value === true,
                 `Expected writeExtraData to be enabled, found ${JSON.stringify(setResult.config?.writeExtraData)}.`);
-
-            await this.send(PostCommands.DetachedStart);
-            await this.addMarker(episodeId, 1000, 5000, 'intro');
-            const liveDuring = this.testDb.get('SELECT extra_data FROM media_parts WHERE id=?;', [partIds[0]]).extra_data;
-            TestHelpers.verify(!liveDuring.includes('pv:intros'), 'Expected live extra_data to be untouched before commit.');
-
-            await this.send(PostCommands.DetachedCommit);
-            for (const partId of partIds) {
-                const extraData = JSON.parse(this.testDb.get('SELECT extra_data FROM media_parts WHERE id=?;', [partId]).extra_data);
-                // Each pv: attribute is itself a JSON string.
-                const intros = JSON.parse(extraData['pv:intros'] || '{}').MediaPartMarkersArray?.MediaPartMarker;
-                TestHelpers.verify(intros?.length === 1 && intros[0].startTimeOffset === 1000 && intros[0].endTimeOffset === 5000,
-                    `Expected committed extra_data to include the new intro, found ${JSON.stringify(extraData)}.`);
-            }
+            await test();
         } finally {
             const resetConfig = await this.send(PostCommands.GetConfig);
             resetConfig.writeExtraData.value = originalValue;
             await this.sendBody(PostCommands.SetConfig, { config : JSON.stringify(resetConfig) });
             restoreLegacyExtraData();
         }
+    }
+
+    /**
+     * Retrieve the ids of the given item's media parts.
+     * @param {number} metadataId
+     * @returns {number[]} */
+    #livePartIds(metadataId) {
+        const partIds = this.testDb.all(`SELECT mp.id FROM media_parts mp INNER JOIN media_items mi ON mp.media_item_id=mi.id
+            WHERE mi.metadata_item_id=? ORDER BY mp.id;`, [metadataId]).map(row => row.id);
+        TestHelpers.verify(partIds.length > 0, 'Expected test episode to have media parts.');
+        return partIds;
+    }
+
+    /**
+     * Retrieve the raw extra_data of the given media part from the live database.
+     * @param {number} partId
+     * @returns {string?} */
+    #livePartData(partId) {
+        return this.testDb.get('SELECT extra_data FROM media_parts WHERE id=?;', [partId]).extra_data;
+    }
+
+    /**
+     * Verify that the given media part in the live database has a single intro with the given timestamps.
+     * @param {number} partId
+     * @param {number} start
+     * @param {number} end */
+    #verifyLivePartIntro(partId, start, end) {
+        const extraData = JSON.parse(this.#livePartData(partId));
+        // Each pv: attribute is itself a JSON string.
+        const intros = JSON.parse(extraData['pv:intros'] || '{}').MediaPartMarkersArray?.MediaPartMarker;
+        TestHelpers.verify(intros?.length === 1 && intros[0].startTimeOffset === start && intros[0].endTimeOffset === end,
+            `Expected committed extra_data to include the new intro, found ${JSON.stringify(extraData)}.`);
     }
 
     /**

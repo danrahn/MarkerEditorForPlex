@@ -1,3 +1,4 @@
+import { BaseLog, ConsoleLog } from '../../Shared/ConsoleLog.js';
 import { BulkMarkerResolveType } from '../../Shared/PlexTypes.js';
 import { MarkerEnum } from '../../Shared/MarkerType.js';
 import { PostCommands } from '../../Shared/PostCommands.js';
@@ -14,6 +15,21 @@ const EmptyCredits = '{"MediaPartMarkersArray":{"attributeName":"credits","versi
 
 /** Extra data that doesn't have anything to do with markers. Shouldn't be touched when writing marker data. */
 const BaseExtraData = '{"pv:version":"5","url":"pv%3Aversion=5"}';
+
+/** Extra data that we can't add marker data to. */
+const UnusableExtraData = [
+    '',
+    null,
+    ' ',
+    'pv%3Aversion=5',             // Legacy (PMS <1.40) format
+    '{"pv:version":"5"',          // Truncated JSON
+    '{"pv:version":"\\ud800"}', // Can't be url-encoded
+    'null',
+    'true',
+    '5',
+    '"pv:version"',
+    '["pv:version"]',
+];
 
 /**
  * Verifies that marker changes are mirrored to media_parts.extra_data when the writeExtraData setting is
@@ -37,6 +53,8 @@ class ExtraDataTest extends TestBase {
             this.deleteAllUpdatesExtraData,
             this.disabledSettingDoesNotWriteExtraData,
             this.unrelatedDataIsPreserved,
+            this.unusableExtraDataIsSkipped,
+            this.malformedMarkerDataIsReplaced,
         ];
     }
 
@@ -271,6 +289,88 @@ class ExtraDataTest extends TestBase {
             `Expected extra_data to match the original.
 		Expected: ${original}
 		Actual:   ${afterDelete}`);
+    }
+
+    /**
+     * If a media part's existing data can't be parsed, leave it alone, but still update every other part. */
+    async unusableExtraDataIsSkipped() {
+        const season = TestBase.DefaultMetadata.Show1.Season1;
+        const badPart = this.#partIds(season.Episode2.Id)[0];
+        const goodParts = [season.Episode1, season.Episode2, season.Episode3].flatMap(episode => this.#partIds(episode.Id))
+            .filter(id => id !== badPart);
+        TestHelpers.verify(goodParts.length === 4, `Expected 4 other media parts in the season, found ${goodParts.length}.`);
+
+        for (const [index, extraData] of UnusableExtraData.entries()) {
+            this.testDb.run('UPDATE media_parts SET extra_data=? WHERE id=?;', [extraData, badPart]);
+            const start = 100000 + (index * 10000);
+            const warnings = BaseLog.getHitCount(ConsoleLog.Level.Warn);
+            const errors = BaseLog.getHitCount(ConsoleLog.Level.Error);
+            const result = await this.send(PostCommands.BulkAdd, {
+                id : season.Id,
+                start : start,
+                end : start + 5000,
+                type : 'credits',
+                resolveType : BulkMarkerResolveType.Fail,
+                ignored : '',
+            });
+
+            const context = `with extra_data ${JSON.stringify(extraData)}`;
+            TestHelpers.verify(result.applied, `Expected bulk add to be applied ${context}.`);
+            this.#verifyValue(this.#partFromId(badPart), extraData, `skipped part ${context}`);
+            for (const partId of goodParts) {
+                const actual = this.#partFromId(partId);
+                TestHelpers.verify(JSON.parse(actual)['pv:credits']?.includes(`"startTimeOffset":${start},"endTimeOffset":${start + 5000}`),
+                    `Expected part ${partId} to be updated ${context}, found ${actual}`);
+            }
+
+            this.#verifyValue(BaseLog.getHitCount(ConsoleLog.Level.Warn) - warnings, 1, `warning count ${context}`);
+            this.#verifyValue(BaseLog.getHitCount(ConsoleLog.Level.Error) - errors, 0, `error count ${context}`);
+        }
+
+        // Once Plex fixes the part, we should start writing to it again.
+        this.testDb.run('UPDATE media_parts SET extra_data=? WHERE id=?;', [BaseExtraData, badPart]);
+        await this.send(PostCommands.DeleteMarker, { id : season.Episode2.Marker1.Id });
+        const [repaired, other] = this.#partIds(season.Episode2.Id).map(id => this.#partFromId(id));
+        this.#verifyValue(repaired, other, 'repaired part');
+    }
+
+    /**
+     * Unlike the above, only the marker attributes being missing or malformed isn't a problem, as we overwrite them. */
+    async malformedMarkerDataIsReplaced() {
+        const episodeId = TestBase.DefaultMetadata.Show1.Season1.Episode1.Id;
+        const [badPart, goodPart] = this.#partIds(episodeId);
+        let end = 5000;
+        for (const extraData of [
+            '{"pv:version":"5"}',
+            '{"pv:commercials":[],"pv:credits":null,"pv:intros":"{","pv:version":"5","url":5}',
+            '{"pv:commercials":"null","pv:credits":7,"pv:intros":{"MediaPartMarkersArray":null},"pv:version":"5","url":""}',
+        ]) {
+            this.testDb.run('UPDATE media_parts SET extra_data=? WHERE id=?;', [extraData, badPart]);
+            await this.addMarker(episodeId, end - 2000, end, 'intro');
+            const expected = this.#partFromId(goodPart);
+            TestHelpers.verify(JSON.parse(expected)['pv:intros']?.includes(`"endTimeOffset":${end}}`),
+                `Expected the other part to be updated, found ${expected}`);
+            this.#verifyValue(this.#partFromId(badPart), expected, `part with ${extraData}`);
+            end += 5000;
+        }
+    }
+
+    /**
+     * Retrieve the ids of all media parts of the given item.
+     * @param {number} metadataId
+     * @returns {number[]} */
+    #partIds(metadataId) {
+        return this.testDb.all(`SELECT mp.id FROM media_parts mp
+            INNER JOIN media_items mi ON mp.media_item_id=mi.id WHERE mi.metadata_item_id=? ORDER BY mp.id;`, [metadataId])
+            .map(part => part.id);
+    }
+
+    /**
+     * Retrieve the raw extra_data of the given media part.
+     * @param {number} partId
+     * @returns {string?} */
+    #partFromId(partId) {
+        return this.testDb.get('SELECT extra_data FROM media_parts WHERE id=?;', [partId]).extra_data;
     }
 
     /**

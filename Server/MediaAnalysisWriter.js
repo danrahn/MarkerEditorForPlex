@@ -209,13 +209,25 @@ export class MediaAnalysisWriter {
     }
 
     /**
+     * Retrieve the queries that update this item's media parts to match the given markers.
+     * Parts whose existing data isn't usable are skipped, so they don't prevent other parts/items from being updated.
      * @param {RawMarkerData[]} markers */
     getExtraData(markers) {
         const data = this.#getExtraData();
         /** @type {DbQuery[]} */
         const queries = [];
         for (const extraData of data) {
-            queries.push(this.#getUpdateStatement(extraData.extra_data, extraData.part_id, markers));
+            try {
+                queries.push(this.#getUpdateStatement(extraData.extra_data, extraData.part_id, markers));
+            } catch (err) {
+                // Only expect issues parsing (SyntaxError) or url-encoding (URIError) what's already there.
+                if (!(err instanceof SyntaxError || err instanceof URIError)) {
+                    throw err;
+                }
+
+                Log.warn(`Skipping media part ${extraData.part_id} of item ${this.#metadataId}, ` +
+                    `its existing extra_data could not be processed: ${err.message}`);
+            }
         }
 
         return queries;
@@ -245,6 +257,10 @@ INNER JOIN metadata_items b ON media_items.metadata_item_id=b.id WHERE b.id=?;`;
     #getUpdateStatement(existingData, partId, markers) {
         // Caller must validate that the database is new enough to have JSON extra_data.
         const asJson = JSON.parse(existingData);
+        if (typeof asJson !== 'object' || asJson === null || asJson instanceof Array) {
+            throw new SyntaxError('extra_data is not a JSON object');
+        }
+
         const { url : _, ...coreObj } = asJson;
 
         this.#setIntroData(markers, coreObj);
