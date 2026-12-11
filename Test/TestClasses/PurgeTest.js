@@ -40,6 +40,8 @@ class PurgeTest extends TestBase {
             this.deletedMovieWithCopyInOtherSectionTest,
             this.movedShowTest,
             this.restorePurgesOfMovedEpisodeTest,
+            this.readdedMarkerOfMovedShowTest,
+            this.readdedMarkerOfMovedEpisodeTest,
         ];
     }
 
@@ -947,6 +949,94 @@ class PurgeTest extends TestBase {
             await this.send(PostCommands.ServerReload);
             await verifyPurges();
         });
+    }
+
+    /**
+     * Ensure we find markers that were deleted and re-added by Plex if their episode's show was replaced by a different
+     * show in the same library (e.g. after splitting/merging shows), so the original show doesn't have any episodes. */
+    async readdedMarkerOfMovedShowTest() {
+        const show = TestBase.DefaultMetadata.Show3;
+        const newIds = { show_id : 500, season_id : show.Season1.Id };
+        await this.#verifyReaddedMarkersOfMovedEpisode(newIds, () => {
+            this.#insertShowAndSeason({ show_id : 500, season_id : 501 }, 1);
+            this.testDb.run('UPDATE metadata_items SET parent_id=500 WHERE parent_id=?;', [show.Id]);
+        }, () => {
+            this.testDb.run('UPDATE metadata_items SET parent_id=? WHERE parent_id=500;', [show.Id]);
+            this.#deleteItems({ show_id : 500, season_id : 501, parent_id : -1 });
+        });
+    }
+
+    /**
+     * Ensure we find markers that were deleted and re-added by Plex if their episode was moved to a different season of the same show. */
+    async readdedMarkerOfMovedEpisodeTest() {
+        const show = TestBase.DefaultMetadata.Show3;
+        const episodeId = show.Season1.Episode2.Id;
+        const moveTo = seasonId => this.testDb.run('UPDATE metadata_items SET parent_id=? WHERE id=?;', [seasonId, episodeId]);
+        await this.#verifyReaddedMarkersOfMovedEpisode({ show_id : show.Id, season_id : show.Season2.Id },
+            () => moveTo(show.Season2.Id),
+            () => moveTo(show.Season1.Id));
+    }
+
+    /**
+     * Delete Plex-generated markers before and after their episode is moved. Verify that we detect when Plex adds them back,
+     * and that they can be re-deleted.
+     * @param {{ show_id: number, season_id: number }} newIds The episode's new show/season.
+     * @param {() => void} move Moves the episode to its new show/season.
+     * @param {() => void} restore Moves the episode back to its original show/season. */
+    async #verifyReaddedMarkersOfMovedEpisode(newIds, move, restore) {
+        const show = TestBase.DefaultMetadata.Show3;
+        const season = show.Season1;
+        const episode = season.Episode2;
+        const deletedBefore = episode.Marker1;
+        const deletedAfter = episode.Marker2;
+
+        const deleteAndReadd = async (markerId) => {
+            const original = this.testDb.get('SELECT * FROM taggings WHERE id=?;', [markerId]);
+            TestHelpers.checkError(await this.send(PostCommands.DeleteMarker, { id : markerId }));
+            this.testDb.run(`
+                INSERT INTO taggings
+                    (metadata_item_id, tag_id, "index", text, time_offset, end_time_offset, created_at, extra_data)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?);`,
+            [original.metadata_item_id, original.tag_id, original.index, original.text,
+                original.time_offset, original.end_time_offset, original.created_at, original.extra_data]);
+            return this.testDb.get('SELECT MAX(id) AS id FROM taggings;').id;
+        };
+
+        const verifyReadded = (actions, deleted, type, newId) => {
+            const action = actions?.[deleted.Id];
+            this.#verifyPurgedAction(action, deleted.Id, episode.Id, 1, type, deleted.Start, deleted.End, false);
+            TestHelpers.verify(action.readded === true && action.readded_id === newId,
+                `Expected ${deleted.Id} to be re-added as ${newId}, found ${action.readded}/${action.readded_id}.`);
+        };
+
+        const readdedBefore = await deleteAndReadd(deletedBefore.Id);
+        move();
+        try {
+            await this.send(PostCommands.ServerReload);
+            // Disabled if we fail to find purged markers.
+            TestHelpers.verify(Config.extendedMarkerStats(), 'Expected extended marker stats to still be available.');
+
+            const readdedAfter = await deleteAndReadd(deletedAfter.Id);
+            await this.send(PostCommands.ServerReload);
+            TestHelpers.verify(Config.extendedMarkerStats(), 'Expected extended marker stats to still be available.');
+
+            // Re-added markers are grouped by the show/season they belonged to when they were deleted.
+            const purges = await this.send(PostCommands.AllPurges, { sectionId : 1 });
+            verifyReadded(purges[show.Id]?.[season.Id]?.[episode.Id], deletedBefore, 'intro', readdedBefore);
+            verifyReadded(purges[newIds.show_id]?.[newIds.season_id]?.[episode.Id], deletedAfter, 'credits', readdedAfter);
+
+            const redeleteIds = [
+                { oldId : deletedBefore.Id, newId : readdedBefore },
+                { oldId : deletedAfter.Id, newId : readdedAfter },
+            ];
+            const response = await this.#restorePurges([], 1, redeleteIds);
+            TestHelpers.checkError(response);
+            TestHelpers.verify(response.deletedMarkers[episode.Id]?.length === 2,
+                `Expected both re-added markers to be deleted, found ${JSON.stringify(response)}.`);
+            await this.#verifyNoPurges(1);
+        } finally {
+            restore();
+        }
     }
 
     /**

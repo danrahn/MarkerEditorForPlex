@@ -406,40 +406,30 @@ class MarkerCacheManager {
 
     /**
      * Create a map of existing markers relevant to the given deleted marker actions.
+     * Markers are grouped by the ids of the given actions, even if the item has since moved to a different show/season.
      * @param {MarkerAction[]} deletedMarkers */
     existingMarkerMapFromDeletes(deletedMarkers) {
         /** @typedef {{ [start: number]: { [end: number]: number } }} TimingMap */
+        // Don't rely on the action's show/season to find the base item's markers, as they might be out of date.
+        /** @type {Map<number, TimingMap>} */
+        const baseItemMarkers = new Map(deletedMarkers.map(marker => [marker.parent_id, {}]));
+        for (const marker of Object.values(this.#allMarkers)) {
+            const timingMap = baseItemMarkers.get(marker.parent_id);
+            if (timingMap) {
+                (timingMap[marker.start] ??= {})[marker.end] = marker.id;
+            }
+        }
+
         /**
          * Map show to season to episode to start timestamp to end timestamp to existing marker.
          * For movies, show/season are -1, and the movie is the episode.
          * @type {{ [showId: number]: { [seasonId: number]: { [baseId: number]: TimingMap  } } }} */
         const existingMarkerMap = {};
-        const processedBaseIds = new Set();
         for (const marker of deletedMarkers) {
-            if (processedBaseIds.has(marker.parent_id) || !this.baseItemExists(marker.parent_id)) {
-                continue;
+            if (this.baseItemInSection(marker.parent_id, marker.section_id)) {
+                const seasonMap = (existingMarkerMap[marker.show_id] ??= {})[marker.season_id] ??= {};
+                seasonMap[marker.parent_id] = baseItemMarkers.get(marker.parent_id);
             }
-
-            /** @type {number[]} */
-            let markerIds = [];
-            if (marker.show_id === -1) {
-                // Movie
-                markerIds = this.#markerHierarchy[marker.section_id]?.items[marker.parent_id]?.markers || [];
-
-            } else {
-                // Show
-                /** @type {MarkerShowNode} */
-                const showMap = this.#markerHierarchy[marker.section_id]?.items[marker.show_id];
-                markerIds = showMap.seasons[marker.season_id]?.episodes[marker.parent_id]?.markers || [];
-            }
-
-            const baseMap = ((existingMarkerMap[marker.show_id] ??= {})[marker.season_id] ??= {})[marker.parent_id] ??= {};
-            for (const markerId of markerIds) {
-                const existingMarker = this.#allMarkers[markerId];
-                (baseMap[existingMarker.start] ??= {})[existingMarker.end] = existingMarker.id;
-            }
-
-            processedBaseIds.add(marker.parent_id);
         }
 
         return existingMarkerMap;
