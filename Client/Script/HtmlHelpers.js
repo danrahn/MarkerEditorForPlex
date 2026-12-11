@@ -384,8 +384,8 @@ export function $svgRect(attributes={}) {
  * @param {string|HTMLElement} content
  * @param {{[attribute: string]: string}} [attributes={}]
  * @returns {SVGTextElement} */
-export function $svgText(content, attributes) {
-    return svgElement('text', attributes, content);
+export function $svgText(content, attributes={}) {
+    return buildNodeNS('http://www.w3.org/2000/svg', 'text', attributes, content);
 }
 
 /**

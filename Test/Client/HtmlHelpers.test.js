@@ -11,6 +11,7 @@ import {
     $mobileBreak,
     $node,
     $svg,
+    $svgText,
     toggleClass,
 } from '../../Client/Script/HtmlHelpers.js';
 
@@ -89,6 +90,16 @@ describe('HtmlHelpers', () => {
 
         expect(svg.namespaceURI).toBe('http://www.w3.org/2000/svg');
         expect(svg.getAttribute('viewBox')).toBe('0 0 10 10');
+    });
+
+    it('creates SVG text nodes with the given content and attributes', () => {
+        const text = $svgText('Chart title', { x : '50%', 'text-anchor' : 'middle' });
+
+        expect(text.namespaceURI).toBe('http://www.w3.org/2000/svg');
+        expect(text.tagName).toBe('text');
+        expect(text.textContent).toBe('Chart title');
+        expect(text.getAttribute('x')).toBe('50%');
+        expect(text.getAttribute('text-anchor')).toBe('middle');
     });
 
     it('supports multiple event listeners with a bound thisArg', () => {
