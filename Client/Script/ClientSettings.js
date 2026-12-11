@@ -436,13 +436,13 @@ class ClientSettingsUI {
             const collapsed = this.#buildSettingCheckbox(
                 'Collapse Thumbnails',
                 'collapseThumbnailsSetting',
-                this.#settingsManager.collapseThumbnails(),
+                this.#settingsManager.collapseThumbnailsIgnoringEnabled(),
                 'Keep thumbnails collapsed by default, with the option to expand them when adding/editing a marker.'
             );
             const autoload = this.#buildSettingCheckbox(
                 'Auto Load Thumbnails',
                 'autoloadThumbnailSetting',
-                this.#settingsManager.autoLoadThumbnails(),
+                this.#settingsManager.autoLoadThumbnailsIgnoringEnabled(),
                 'Load thumbnails automatically after a short delay. If disabled, the user must press Enter for a thumbnail to load.'
             );
 
@@ -639,7 +639,7 @@ class ClientSettingsUI {
             Overlay.setDismissible(false);
         } catch (err) {
             $('#serverStateMessage').innerText = `Failed to initiate restart: ${errorMessage(err)}`;
-            $('#srConfirm').value = 'Try Again.';
+            ButtonCreator.setText($('#srConfirm'), 'Try Again.');
             return;
         }
 
@@ -681,7 +681,7 @@ class ClientSettingsUI {
             await ServerCommands.reload();
         } catch (err) {
             $('#serverStateMessage').innerText = `Failed to reload data: ${errorMessage(err)}`;
-            $('#srConfirm').value = 'Try Again.';
+            ButtonCreator.setText($('#srConfirm'), 'Try Again.');
             return;
         }
 
@@ -717,7 +717,7 @@ class ClientSettingsUI {
             await ServerCommands.shutdown();
         } catch (err) {
             $('#serverStateMessage').innerText = `Failed to shut down server: ${errorMessage(err)}`;
-            $('#srConfirm').value = 'Try Again.';
+            ButtonCreator.setText($('#srConfirm'), 'Try Again.');
             return;
         }
 
@@ -830,12 +830,15 @@ class ClientSettingsUI {
 
         this.#settingsManager.setStickySetting(+$('#stickySettingsSetting').value);
 
-        shouldResetView = this.#updateSetting('showThumbnailsSetting', 'useThumbnails', 'setThumbnails')
-                       || this.#updateSetting('collapseThumbnailsSetting', 'collapseThumbnails', 'setCollapseThumbnails')
-                       || this.#updateSetting('extendedStatsSetting', 'showExtendedMarkerInfo', 'setExtendedStats');
+        // Update each setting before combining the results, so a change to one doesn't skip the others.
+        const thumbnailsChanged = this.#updateSetting('showThumbnailsSetting', 'useThumbnails', 'setThumbnails');
+        const collapseChanged = this.#updateSetting(
+            'collapseThumbnailsSetting', 'collapseThumbnailsIgnoringEnabled', 'setCollapseThumbnails');
+        const statsChanged = this.#updateSetting('extendedStatsSetting', 'showExtendedMarkerInfo', 'setExtendedStats');
+        shouldResetView = thumbnailsChanged || collapseChanged || statsChanged;
 
         // autoload doesn't affect the current view, no need to reset.
-        this.#updateSetting('autoloadThumbnailSetting', 'autoLoadThumbnails', 'setAutoLoadThumbnails');
+        this.#updateSetting('autoloadThumbnailSetting', 'autoLoadThumbnailsIgnoringEnabled', 'setAutoLoadThumbnails');
         const logLevel = parseInt($('#logLevelSetting').value);
         Log.setLevel(logLevel);
 
@@ -989,11 +992,17 @@ class SettingsManager {
     /** @returns Whether thumbnails should be hidden by default, if thumbnails are enabled in the first place. */
     collapseThumbnails() { return this.useThumbnails() && this.#settings.previewThumbnails.collapsed; }
 
+    /** @returns Whether the user wants thumbnails hidden by default, even if thumbnails are currently disabled. */
+    collapseThumbnailsIgnoringEnabled() { return this.#settings.previewThumbnails.collapsed; }
+
     /** Sets whether thumbnails should be hidden by default, if thumbnails are enabled in the first place. */
     setCollapseThumbnails(collapsed) { this.#settings.previewThumbnails.collapsed = collapsed; }
 
     /** @returns Whether thumbnails should load automatically instead of requiring 'Enter'. */
     autoLoadThumbnails() { return this.useThumbnails() && this.#settings.previewThumbnails.autoload; }
+
+    /** @returns Whether the user wants thumbnails to load automatically, even if thumbnails are currently disabled. */
+    autoLoadThumbnailsIgnoringEnabled() { return this.#settings.previewThumbnails.autoload; }
 
     /** Sets whether thumbnails should load automatically instead of requiring 'Enter'. */
     setAutoLoadThumbnails(autoload) { this.#settings.previewThumbnails.autoload = autoload; }
