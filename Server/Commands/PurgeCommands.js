@@ -111,13 +111,16 @@ function nukeSection(sectionId, deleteType) {
         throw new ServerError('Action is not enabled due to a configuration setting.', 400);
     }
 
+    // Update our marker caches before touching the backup database. If we fail to delete from the
+    // backup database, our caches should still reflect that the markers were removed from Plex.
     const dbDeleteCount = PlexQueries.nukeSection(sectionId, deleteType);
-    const backupDeleteCount = BackupManager.nukeSection(sectionId, deleteType);
     const cacheRemoveCount = MarkerCache.nukeSection(sectionId, deleteType);
 
     // Don't bother doing anything special with this, just clear it out and force
     // repopulation. We shouldn't even be using this if this command is enabled anyway.
     LegacyMarkerBreakdown.Clear();
+
+    const backupDeleteCount = BackupManager.nukeSection(sectionId, deleteType);
 
     return {
         deleted : dbDeleteCount,

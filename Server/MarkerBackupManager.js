@@ -1911,15 +1911,12 @@ ORDER BY id DESC;`;
         Log.info(`Removing ${deleteCount} entries from the backup database.`);
         this.#actions.run(`DELETE FROM actions ${whereClause};`, params);
 
-        // Short circuit if we don't have any purged markers to care about.
-        if (!this.#purgeCache[sectionId]) {
-            return deleteCount;
-        }
-
-        // Now clear out any purged markers that we just deleted.
+        // Now clear out any purged markers that we just deleted. There might not be any for this section,
+        // or we might not have a purge cache at all, e.g. if we ran into an issue when trying to rebuild it.
         // Inefficient, and copy/paste but I'm lazy
+        const sectionPurges = this.#purgeCache?.[sectionId] ?? {};
         if (this.#sectionTypes[sectionId] === MetadataType.Movie) {
-            for (const movie of Object.values(this.#purgeCache[sectionId])) {
+            for (const movie of Object.values(sectionPurges)) {
                 for (const markerAction of Object.values(movie)) {
                     if (MarkerEnum.typeMatch(markerAction.marker_type, deleteType)) {
                         this.#removeFromPurgeMap(markerAction);
@@ -1927,7 +1924,7 @@ ORDER BY id DESC;`;
                 }
             }
         } else {
-            for (const show of Object.values(this.#purgeCache[sectionId])) {
+            for (const show of Object.values(sectionPurges)) {
                 for (const season of Object.values(show)) {
                     for (const episode of Object.values(season)) {
                         for (const markerAction of Object.values(episode)) {

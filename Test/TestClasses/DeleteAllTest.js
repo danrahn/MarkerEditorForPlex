@@ -1,4 +1,7 @@
+import { BackupManager, MarkerBackupManager } from '../../Server/MarkerBackupManager.js';
 import { MarkerEnum, MarkerType } from '../../Shared/MarkerType.js';
+import { MarkerCache } from '../../Server/MarkerCacheManager.js';
+import MarkerEditCache from '../../Server/MarkerEditCache.js';
 import { PlexQueries } from '../../Server/PlexQueryManager.js';
 import { PostCommands } from '../../Shared/PostCommands.js';
 
@@ -21,10 +24,20 @@ class DeleteAllTest extends TestBase {
             this.deleteBadSectionNoOpTest,
             this.deleteAllInvalidDeleteTypeIsClean,
             this.deleteAllPreservesUnseededSectionTest,
+            this.deleteAllUpdatesEditCacheTest,
+            this.deleteAllPreservesUnrelatedPurgesTest,
+            this.deleteAllWithoutPurgeCacheTest,
+            this.deleteAllWithBackupFailureTest,
+            this.deleteAllWithoutExtendedStatsTest,
         ];
     }
 
     className() { return 'DeleteAllTest'; }
+
+    /** Reset the config file, as some tests modify it. The server rereads it when resuming for the next test. */
+    testMethodTeardown() {
+        this.setupConfig();
+    }
 
     /**
      * Delete all markers from library section 1 (TV shows) */
@@ -202,6 +215,170 @@ class DeleteAllTest extends TestBase {
         // Nuke section 2 (Movies) and verify section 1 (TV) is untouched.
         await this.send(PostCommands.Nuke, { sectionId : 2, deleteType : MarkerEnum.All });
         this.#verifyShowMarkerCountPrecondition();
+    }
+
+    /**
+     * The created/modified data of deleted markers should be cleared out, even if there are no purged markers. */
+    async deleteAllUpdatesEditCacheTest() {
+        const dm = TestBase.DefaultMetadata;
+        const intro = await this.addMarker(dm.Show1.Season1.Episode1.Id, 10000, 20000, MarkerType.Intro);
+        const credits = await this.addMarker(dm.Show1.Season1.Episode1.Id, 30000, 40000, MarkerType.Credits);
+        const movieIntro = await this.addMarker(dm.Movie1.Id, 10000, 20000, MarkerType.Intro);
+        const edited = dm.Show1.Season1.Episode2.Marker1.Id;
+        await this.editMarker(edited, 15000, 46000, MarkerType.Intro);
+        for (const id of [intro.id, credits.id, movieIntro.id]) {
+            TestHelpers.verify(MarkerEditCache.getUserCreated(id), `Expected marker ${id} to be user created.`);
+        }
+
+        TestHelpers.verify(MarkerEditCache.getModifiedAt(edited) !== null, `Expected marker ${edited} to have a modified date.`);
+
+        /** @type {{ deleted : number, backupDeleted : number, cacheDeleted : number }} */
+        let data = await this.send(PostCommands.Nuke, { sectionId : 1, deleteType : MarkerEnum.Intro });
+        TestHelpers.verify(data.backupDeleted === 2, `Expected 2 backup entries to be deleted, got ${data.backupDeleted}`);
+        this.#verifyNoEditData(intro.id);
+        this.#verifyNoEditData(edited);
+
+        TestHelpers.verify(MarkerEditCache.getUserCreated(credits.id), `Expected credits marker to still be user created.`);
+        TestHelpers.verify(MarkerEditCache.getUserCreated(movieIntro.id), `Expected movie marker to still be user created.`);
+
+        data = await this.send(PostCommands.Nuke, { sectionId : 2, deleteType : MarkerEnum.All });
+        TestHelpers.verify(data.backupDeleted === 1, `Expected 1 backup entry to be deleted, got ${data.backupDeleted}`);
+        this.#verifyNoEditData(movieIntro.id);
+        TestHelpers.verify(MarkerEditCache.getUserCreated(credits.id), `Expected credits marker to still be user created.`);
+    }
+
+    /**
+     * Only purged markers of the given type in the given section should be removed. */
+    async deleteAllPreservesUnrelatedPurgesTest() {
+        const show = TestBase.DefaultMetadata.Show1;
+        const episodeId = show.Season1.Episode1.Id;
+        const movieId = TestBase.DefaultMetadata.Movie1.Id;
+        const intro = await this.addMarker(episodeId, 10000, 20000, MarkerType.Intro);
+        const credits = await this.addMarker(episodeId, 30000, 40000, MarkerType.Credits);
+        const movieIntro = await this.addMarker(movieId, 10000, 20000, MarkerType.Intro);
+        this.testDb.run('DELETE FROM taggings WHERE id IN (?, ?, ?);', [intro.id, credits.id, movieIntro.id]);
+        await this.send(PostCommands.ServerReload);
+        TestHelpers.verify(BackupManager.purgeCount() === 3, `Expected 3 purged markers, found ${BackupManager.purgeCount()}`);
+
+        const verifyPurges = async (tvIds, movieIds) => {
+            const tv = await this.send(PostCommands.AllPurges, { sectionId : 1 });
+            const movies = await this.send(PostCommands.AllPurges, { sectionId : 2 });
+            TestHelpers.verify(Object.keys(tv[show.Id]?.[show.Season1.Id]?.[episodeId] ?? {}).join() === tvIds.join(),
+                `Expected TV purges to be [${tvIds}], found ${JSON.stringify(tv)}`);
+            TestHelpers.verify(Object.keys(movies[movieId] ?? {}).join() === movieIds.join(),
+                `Expected movie purges to be [${movieIds}], found ${JSON.stringify(movies)}`);
+        };
+
+        await this.send(PostCommands.Nuke, { sectionId : 1, deleteType : MarkerEnum.Intro });
+        await verifyPurges([credits.id], [movieIntro.id]);
+
+        await this.send(PostCommands.Nuke, { sectionId : 2, deleteType : MarkerEnum.All });
+        await verifyPurges([credits.id], []);
+
+        // Nothing should come back after rebuilding everything from scratch.
+        await this.send(PostCommands.ServerReload);
+        await verifyPurges([credits.id], []);
+    }
+
+    /**
+     * The purge cache might not exist if we previously failed to rebuild it. Markers should still be deleted
+     * successfully, without making it look like the purge cache was properly initialized. */
+    async deleteAllWithoutPurgeCacheTest() {
+        const marker = await this.addMarker(TestBase.DefaultMetadata.Show1.Season1.Episode1.Id, 10000, 20000);
+        const movieMarker = await this.addMarker(TestBase.DefaultMetadata.Movie1.Id, 10000, 20000);
+
+        const buildAllPurges = MarkerBackupManager.prototype.buildAllPurges;
+        MarkerBackupManager.prototype.buildAllPurges = () => { throw new Error('Test failure in buildAllPurges'); };
+
+        let failed = false;
+        try {
+            BackupManager.rebuildPurges();
+        } catch {
+            failed = true;
+        } finally {
+            MarkerBackupManager.prototype.buildAllPurges = buildAllPurges;
+        }
+
+        TestHelpers.verify(failed && MarkerCache, 'Expected to fail to rebuild purges, but still have a marker cache.');
+
+        for (const [sectionId, id, count] of [[1, marker.id, 7], [2, movieMarker.id, 6]]) {
+            /** @type {{ deleted : number, backupDeleted : number, cacheDeleted : number }} */
+            const data = await this.send(PostCommands.Nuke, { sectionId : sectionId, deleteType : MarkerEnum.All });
+            TestHelpers.verify(data.deleted === count && data.cacheDeleted === count && data.backupDeleted === 1,
+                `Expected ${count} deleted markers and one deleted backup entry, found ${JSON.stringify(data)}`);
+            TestHelpers.verify(this.#backupCount(id) === 0, `Expected no backup entries for marker ${id}`);
+            TestHelpers.verify(!MarkerCache.markerExists(id), `Expected marker ${id} to be removed from the marker cache.`);
+            this.#verifyNoEditData(id);
+
+            using _expectFailure = new ExpectLog(ConsoleLog.Level.Error);
+            const purges = await this.send(PostCommands.AllPurges, { sectionId }, true /*raw*/);
+            await TestHelpers.verifyError(purges, 500, 'all_purges without a purge cache');
+        }
+    }
+
+    /**
+     * If we can't delete from the backup database, the marker cache should still match the Plex database,
+     * and trying again should remove everything else. */
+    async deleteAllWithBackupFailureTest() {
+        const marker = await this.addMarker(TestBase.DefaultMetadata.Show1.Season1.Episode1.Id, 10000, 20000);
+
+        const nukeSection = MarkerBackupManager.prototype.nukeSection;
+        MarkerBackupManager.prototype.nukeSection = () => { throw new Error('Test failure in nukeSection'); };
+
+        try {
+            using _expectFailure = new ExpectLog(ConsoleLog.Level.Error);
+            const response = await this.send(PostCommands.Nuke, { sectionId : 1, deleteType : MarkerEnum.All }, true /*raw*/);
+            await TestHelpers.verifyError(response, 500, 'nuke_section with a backup database failure');
+        } finally {
+            MarkerBackupManager.prototype.nukeSection = nukeSection; // eslint-disable-line require-atomic-updates
+        }
+
+        TestHelpers.verify(PlexQueries.getMarkersAuto(TestBase.DefaultMetadata.Show1.Id).markers.length === 0,
+            `Expected Show1's markers to be deleted.`);
+        TestHelpers.verify(!MarkerCache.markerExists(marker.id), `Expected marker ${marker.id} to be removed from the marker cache.`);
+        TestHelpers.verify(this.#backupCount(marker.id) === 1, `Expected marker ${marker.id} to still be in the backup database.`);
+
+        /** @type {{ deleted : number, backupDeleted : number, cacheDeleted : number }} */
+        const data = await this.send(PostCommands.Nuke, { sectionId : 1, deleteType : MarkerEnum.All });
+        TestHelpers.verify(data.deleted === 0 && data.cacheDeleted === 0 && data.backupDeleted === 1,
+            `Expected only a backup entry to be deleted, found ${JSON.stringify(data)}`);
+        this.#verifyNoEditData(marker.id);
+    }
+
+    /**
+     * Deleting all markers isn't available when extended stats are disabled. Make sure that nothing is deleted. */
+    async deleteAllWithoutExtendedStatsTest() {
+        this.createConfig({ features : { extendedMarkerStats : false } });
+        await this.suspend();
+        await this.resume();
+        TestHelpers.verify(!MarkerCache, 'Expected no marker cache with extended stats disabled.');
+
+        const marker = await this.addMarker(TestBase.DefaultMetadata.Show2.Season1.Episode1.Id, 10000, 20000);
+
+        using _expectFailure = new ExpectLog(ConsoleLog.Level.Error);
+        const response = await this.send(PostCommands.Nuke, { sectionId : 1, deleteType : MarkerEnum.All }, true /*raw*/);
+        await TestHelpers.verifyError(response, 400, 'nuke_section without extended stats');
+
+        this.#verifyMarkerCount(TestBase.DefaultMetadata.Show1.Id, 1);
+        this.#verifyMarkerCount(TestBase.DefaultMetadata.Show2.Id, 1);
+        this.#verifyMarkerCount(TestBase.DefaultMetadata.Show3.Id, 5);
+        TestHelpers.verify(this.#backupCount(marker.id) === 1, `Expected marker ${marker.id} to still be in the backup database.`);
+        TestHelpers.verify(MarkerEditCache.getUserCreated(marker.id), `Expected marker ${marker.id} to still be user created.`);
+    }
+
+    /**
+     * Verify that we don't have any created/modified data for the given marker.
+     * @param {number} markerId */
+    #verifyNoEditData(markerId) {
+        TestHelpers.verify(!MarkerEditCache.getUserCreated(markerId), `Expected deleted marker ${markerId} to not be user created.`);
+        TestHelpers.verify(MarkerEditCache.getModifiedAt(markerId) === null, `Expected no modified date for marker ${markerId}.`);
+    }
+
+    /**
+     * Return the number of backup entries for the given marker.
+     * @param {number} markerId */
+    #backupCount(markerId) {
+        return this.backupDb.get('SELECT COUNT(*) AS count FROM actions WHERE marker_id=?;', [markerId]).count;
     }
 
     /**
