@@ -509,13 +509,15 @@ class BulkAddOverlay {
             return BulkActionCommon.flashButton('bulkAddApply', ThemeColors.Red);
         }
 
+        // -0 is converted to a string over the wire, but -0 toString() is just '0', so handle it directly.
+        const wireTime = ms => Object.is(ms, -0) ? '-0' : ms;
+
         try {
             const result = await ServerCommands.bulkAdd(
                 markerType,
                 this.#mediaItem.metadataId,
-                startTime,
-                // -0 is converted to a string over the wire, but -0 toString() is just '0', so handle it directly.
-                Object.is(endTime, -0) ? '-0' : endTime,
+                wireTime(startTime),
+                wireTime(endTime),
                 resolveType,
                 this.#table?.getIgnored());
 

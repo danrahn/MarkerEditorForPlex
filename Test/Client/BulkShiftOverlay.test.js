@@ -75,9 +75,22 @@ describe('BulkShiftOverlay force apply', () => {
         expectRejected();
     });
 
-    it.each(['abc', '0'])('does not send a request if the shift is "%s"', value => {
+    it.each(['abc', '0', '-0', '-0:00'])('does not send a request if the shift is "%s"', value => {
         showOverlay();
         enterTime('shiftStartTime', value);
+        forceApply();
+        expectRejected();
+    });
+
+    it('does not send a request if the shift is adjusted from 0 to -0', () => {
+        showOverlay();
+        enterTime('shiftStartTime', '0');
+        const input = document.getElementById('shiftStartTime');
+        for (const type of ['keydown', 'keyup']) {
+            input.dispatchEvent(new KeyboardEvent(type, { key : '-', bubbles : true, cancelable : true }));
+        }
+
+        expect(input.value).toBe('-0');
         forceApply();
         expectRejected();
     });

@@ -69,6 +69,17 @@ const typeInto = async (id, value) => {
     await flush();
 };
 
+/** Press a time input shortcut key with the cursor at the end of the given input. */
+const pressShortcut = async (id, key) => {
+    const input = byId(id);
+    input.setSelectionRange(input.value.length, input.value.length);
+    for (const type of ['keydown', 'keyup']) {
+        input.dispatchEvent(new KeyboardEvent(type, { key : key, bubbles : true, cancelable : true }));
+    }
+
+    await flush();
+};
+
 /** Apply plain timestamps, expecting the request to fail, and dismiss the resulting error. */
 const failApplyAndDismissError = async () => {
     await typeInto('addStart', '1000');
@@ -80,6 +91,9 @@ const failApplyAndDismissError = async () => {
     dismissError();
     await flush();
 };
+
+/** The start and end times that were sent in the most recent bulk add request. */
+const lastTimes = () => ServerCommands.bulkAdd.mock.lastCall.slice(2, 4);
 
 /** The list of episodes to skip that was sent in the most recent bulk add request. */
 const lastIgnored = () => ServerCommands.bulkAdd.mock.lastCall[5] ?? [];
@@ -112,6 +126,38 @@ describe('BulkAddOverlay', () => {
         await click('bulkAddApply');
         expect(ServerCommands.bulkAdd).toHaveBeenCalledTimes(2);
         expect(lastIgnored()).toEqual([]);
+    });
+
+    it('distinguishes 0 from the end of the episode when adjusting a millisecond input', async () => {
+        new BulkAddOverlay({ metadataId : ShowId }).show();
+        await typeInto('addStart', '0');
+        await typeInto('addEnd', '5000');
+
+        // Adjusting from positive to negative stops at 0, then -0.
+        await pressShortcut('addEnd', '-');
+        expect(byId('addEnd').value).toBe('0');
+        await pressShortcut('addEnd', '-');
+        expect(byId('addEnd').value).toBe('-0');
+        await click('bulkAddApply');
+        expect(lastTimes()).toEqual([0, '-0']);
+    });
+
+    it('uses 0 if an input that was adjusted to the end of the episode is changed back', async () => {
+        new BulkAddOverlay({ metadataId : ShowId }).show();
+        await typeInto('addStart', '0');
+        await typeInto('addEnd', '0');
+        await pressShortcut('addEnd', '-');
+        await typeInto('addEnd', '0');
+        await click('bulkAddApply');
+        expect(lastTimes()).toEqual([0, 0]);
+    });
+
+    it.each(['-0', '-0:00'])('does not treat a start time of %s as the start of the episode', async start => {
+        new BulkAddOverlay({ metadataId : ShowId }).show();
+        await typeInto('addStart', start);
+        await typeInto('addEnd', '5000');
+        await click('bulkAddApply');
+        expect(lastTimes()).toEqual(['-0', 5000]);
     });
 
     it('abandons a customization table that is waiting for chapter data when the dialog is reshown', async () => {

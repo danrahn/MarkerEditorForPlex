@@ -478,8 +478,10 @@ export class TimeExpression {
             return this.#lastParse;
         }
 
+        // -0 indicates the end of an item, but its toString() is just '0', so handle it directly.
+        const msStr = Object.is(state.ms, -0) ? '-0' : state.ms.toString();
         if (state.plain) {
-            return this.#setString((state.hms ? msToHms(state.ms) : state.ms).toString());
+            return this.#setString(state.hms ? msToHms(state.ms) : msStr);
         }
 
         let typeStr = '';
@@ -494,7 +496,7 @@ export class TimeExpression {
             if (state.hms || state.hms === null) {
                 timeStr = msToHms(state.ms, true /*minify*/);
             } else {
-                timeStr = Object.is(state.ms, -0) ? '-0' : state.ms.toString();
+                timeStr = msStr;
             }
         }
 

@@ -20,6 +20,7 @@ export default class TimeExpressionTest extends TestBase {
             this.testSimpleChapterNames,
             this.testComplexChapterNames,
             this.testToString,
+            this.testNegativeZeroToString,
             this.testMarkerType,
             this.testPlainOnly,
             this.testMiscErrors,
@@ -391,6 +392,39 @@ export default class TimeExpressionTest extends TestBase {
 
         const testFn = (input, expected) => this.#testToString(input, markers, chapters, expected);
         this.#runTests(testCases, testFn, 'One or more toString tests failed');
+    }
+
+    /** Ensure the sign of 0 isn't lost when converting to/from a string, as -0 indicates the end of an item. */
+    testNegativeZeroToString() {
+        /* eslint-disable quote-props */
+        const testCases = {
+            // Initial expression : [text after setting to -0, text after setting to 0]
+            ''       : ['-00:00.000', '00:00.000'],
+            '0'      : ['-0', '0'],
+            '5000'   : ['-0', '0'],
+            '0:00'   : ['-00:00.000', '00:00.000'],
+            '=0'     : ['=-0', '=0'],
+            '=0:00'  : ['=-0:00', '=0:00'],
+            '=C@0'   : ['=C@-0', '=C@0'],
+        };
+        /* eslint-enable quote-props */
+
+        const testFn = (input, [negative, positive]) => {
+            for (const [ms, expected, opposite] of [[-0, negative, positive], [0, positive, negative]]) {
+                const exp = new TimeExpression(null /*markers*/, null /*chapters*/, false /*isEnd*/);
+                exp.parse(input);
+                const text = exp.setMs(ms).toString();
+                TestHelpers.verify(text === expected, `Expected "${input}" to transform to "${expected}", found "${text}"`);
+
+                // Parse the text while it's cached, switch to the opposite sign, then parse it again when it's not cached.
+                for (const [parseText, parseMs] of [[text, ms], [opposite, -ms], [text, ms]]) {
+                    exp.parse(parseText);
+                    TestHelpers.verify(Object.is(exp.ms(), parseMs), this.#msError(parseText, parseMs, exp.ms()));
+                }
+            }
+        };
+
+        this.#runTests(testCases, testFn, 'One or more negative zero toString tests failed');
     }
 
     /** Test prefixed marker type indicators. */
