@@ -2,11 +2,11 @@ import TestBase, { ExpectLog } from '../TestBase.js';
 import TestHelpers from '../TestHelpers.js';
 
 import { getTestHarnessToken, TestHarnessHeader } from '../../Server/CLIHandler.js';
+import { SessionTableName, UserTableName } from '../../Server/Authentication/AuthenticationConstants.js';
 import { AuthDB } from '../../Server/Authentication/AuthDatabase.js';
 import { ConsoleLog } from '../../Shared/ConsoleLog.js';
-
 import { PostCommands } from '../../Shared/PostCommands.js';
-import { SessionTableName } from '../../Server/Authentication/AuthenticationConstants.js';
+import { ServerConfigState } from '../../Shared/ServerConfig.js';
 
 /**
  * Integration tests for authentication and session handling.
@@ -15,6 +15,7 @@ class AuthTest extends TestBase {
     static #username = 'AuthUser';
     static #initialPassword = 'Password123!';
     static #nextPassword = 'Password456!';
+    static #nextUsername = 'NewAuthUser';
 
     constructor() {
         super();
@@ -28,6 +29,10 @@ class AuthTest extends TestBase {
             this.changePasswordRequiresAuthentication,
             this.changePasswordValidation,
             this.changePasswordRotatesCredentials,
+            this.changeUsernameUpdatesCredentials,
+            this.changeUsernameCasing,
+            this.changeUsernameRejectsInvalidNames,
+            this.changeUsernameFailureKeepsOldName,
             this.tamperedSessionCookieRejected,
             this.emptyCredentialsRejected,
             this.veryLongPasswordHandledSafely,
@@ -230,6 +235,91 @@ class AuthTest extends TestBase {
             username : AuthTest.#username,
             password : AuthTest.#nextPassword,
         }), 'login with updated password');
+    }
+
+    /**
+     * Changing the username through set_config should only let the new name log in, keep existing
+     * sessions signed in, and be what's read from auth.db on the next launch. */
+    async changeUsernameUpdatesCredentials() {
+        await this.#setInitialPassword();
+        const otherSession = await this.#sessionCookieFromLogin();
+
+        await this.#changeUsername(AuthTest.#nextUsername);
+        const config = await this.send(PostCommands.GetConfig);
+        TestHelpers.verify(config.authUsername?.value === AuthTest.#nextUsername,
+            `Expected get_config to return the new username, found ${JSON.stringify(config.authUsername)}.`);
+
+        const otherResponse = await this.#fetchWithCookie(PostCommands.GetLibraries, otherSession);
+        TestHelpers.verify(otherResponse.status === 200,
+            `Expected existing session to survive a username change, found ${otherResponse.status}.`);
+
+        // A new copy of the module has its own User, which has to load its state from auth.db like a new process would.
+        const freshModule = await import('../../Server/Authentication/Authentication.js?afterUsernameChange');
+        const freshUser = freshModule.UserAuthentication.Initialize();
+        TestHelpers.verify(freshUser.username() === AuthTest.#nextUsername,
+            `Expected auth.db to contain the new username, found '${freshUser.username()}'.`);
+        TestHelpers.verify(freshUser.login(AuthTest.#nextUsername, AuthTest.#initialPassword),
+            `Expected the new username to log in after reloading auth.db.`);
+        TestHelpers.verify(!freshUser.login(AuthTest.#username, AuthTest.#initialPassword),
+            `Expected the old username to be rejected after reloading auth.db.`);
+
+        this.#verifySuccess(await this.send(PostCommands.Logout), 'logout after username change');
+        await this.#verifyLoginRejected(AuthTest.#username, 'login with old username after change');
+        await this.#verifyLogin(AuthTest.#nextUsername.toLowerCase(), 'login with new username');
+    }
+
+    /**
+     * Changing only the casing of the username shouldn't conflict with the existing (case-insensitive) user. */
+    async changeUsernameCasing() {
+        await this.#setInitialPassword();
+        const newName = AuthTest.#username.toUpperCase();
+        await this.#changeUsername(newName);
+
+        const config = await this.send(PostCommands.GetConfig);
+        TestHelpers.verify(config.authUsername?.value === newName,
+            `Expected username to be '${newName}', found ${JSON.stringify(config.authUsername)}.`);
+
+        this.#verifySuccess(await this.send(PostCommands.Logout), 'logout after username casing change');
+        await this.#verifyLogin(AuthTest.#username, 'login after username casing change');
+    }
+
+    /**
+     * Empty usernames and usernames with whitespace should not be saved. */
+    async changeUsernameRejectsInvalidNames() {
+        await this.#setInitialPassword();
+        for (const badName of ['', ' ', '\t', 'New AuthUser', 'a'.repeat(257)]) {
+            const result = await this.#trySetUsername(badName);
+            TestHelpers.verify(result?.success === false && result.config?.state === ServerConfigState.Invalid,
+                `Expected username '${badName}' to be rejected, found ${JSON.stringify(result)}.`);
+        }
+
+        this.#verifySuccess(await this.send(PostCommands.Logout), 'logout after invalid username changes');
+        await this.#verifyLogin(AuthTest.#username, 'login after invalid username changes');
+    }
+
+    /**
+     * If auth.db can't be updated, the old username should remain in effect. */
+    async changeUsernameFailureKeepsOldName() {
+        await this.#setInitialPassword();
+
+        const db = AuthDB.db();
+        const errorMessage = 'Blocked username update';
+        db.exec(`CREATE TEMP TRIGGER block_user_update BEFORE UPDATE ON ${UserTableName}
+            BEGIN SELECT RAISE(ABORT, '${errorMessage}'); END;`);
+        try {
+            using _expectFailure = new ExpectLog(ConsoleLog.Level.Error);
+            const response = await this.#trySetUsername(AuthTest.#nextUsername, true /*raw*/);
+            TestHelpers.verify(response.status === 500, `Expected failed username update to return 500, got ${response.status}.`);
+            const payload = await response.json();
+            TestHelpers.verify(payload.Error?.includes(errorMessage),
+                `Expected the database error to be returned, found ${JSON.stringify(payload)}.`);
+        } finally {
+            db.exec(`DROP TRIGGER block_user_update;`);
+        }
+
+        this.#verifySuccess(await this.send(PostCommands.Logout), 'logout after failed username change');
+        await this.#verifyLoginRejected(AuthTest.#nextUsername, 'login with new username after failed change');
+        await this.#verifyLogin(AuthTest.#username, 'login with old username after failed change');
     }
 
     /**
@@ -534,6 +624,42 @@ class AuthTest extends TestBase {
             oldPass : '',
             newPass : AuthTest.#initialPassword,
         }), 'initial password setup');
+    }
+
+    /**
+     * Attempt to change the username via set_config.
+     * @param {string} username
+     * @param {boolean} raw Whether to return the raw response instead of the parsed JSON. */
+    async #trySetUsername(username, raw=false) {
+        const config = await this.send(PostCommands.GetConfig);
+        config.authUsername.value = username;
+        return this.sendBody(PostCommands.SetConfig, { config : JSON.stringify(config) }, raw);
+    }
+
+    /** Change the username via set_config, verifying that it succeeds without requiring a restart. */
+    async #changeUsername(username) {
+        const result = await this.#trySetUsername(username);
+        this.#verifySuccess(result, `username change to ${username}`);
+        TestHelpers.verify(result.config?.state === ServerConfigState.Valid,
+            `Expected username change to apply without a restart, found state ${result.config?.state}.`);
+    }
+
+    /** Verify that the given username (and initial password) can log in. */
+    async #verifyLogin(username, action) {
+        this.#verifySuccess(await this.sendBody(PostCommands.Login, {
+            username : username,
+            password : AuthTest.#initialPassword,
+        }), action);
+    }
+
+    /** Verify that the given username (and initial password) cannot log in. */
+    async #verifyLoginRejected(username, action) {
+        using _expectFailure = new ExpectLog(ConsoleLog.Level.Error);
+        const response = await this.sendBody(PostCommands.Login, {
+            username : username,
+            password : AuthTest.#initialPassword,
+        }, true /*raw*/);
+        await TestHelpers.verifyError(response, 401, action);
     }
 
     #verifySuccess(result, action) {

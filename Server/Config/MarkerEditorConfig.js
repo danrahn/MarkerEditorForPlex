@@ -550,7 +550,7 @@ class MarkerEditorConfig extends ConfigBase {
                     await waitForThumbsReset();
                     break;
                 case ServerSettings.Username:
-                    await User.changeUsername(newValue);
+                    User.changeUsername(newValue);
                     break;
                 case ServerSettings.PathMappings:
                     this.#getPathMappingsCore(newValue);

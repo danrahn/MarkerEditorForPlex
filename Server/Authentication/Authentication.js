@@ -133,6 +133,23 @@ export class UserAuthentication {
     }
 
     /**
+     * Change the current username. Existing sessions are not affected.
+     * @param {string} newUsername The new username, which should already be validated. */
+    changeUsername(newUsername) {
+        if (!this.passwordSet()) {
+            throw new ServerError(`Cannot change username when it has not been set up yet!`, 500);
+        }
+
+        // Update the database first, so the current name stays in effect if that fails.
+        AuthDB.db().run(
+            `UPDATE ${UserTableName} SET username=?, user_norm=? WHERE user_norm=?`,
+            [newUsername, newUsername.toLowerCase(), this.usernameNorm()]
+        );
+
+        this.#username = newUsername;
+    }
+
+    /**
      * Remove the current user's password. This will result in the user being asked to (re-)set up a username/password. */
     removePassword() {
         // Just wipe out the table, since we should only have one user anyway.
