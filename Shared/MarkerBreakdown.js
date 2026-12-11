@@ -212,7 +212,12 @@ class MarkerBreakdown {
      * @param {number} delta positive if a marker was added, negative if one was deleted. */
     delta(oldBucket, delta) {
         this.#counts[oldBucket + delta] ??= 0;
-        --this.#counts[oldBucket];
+        // The old bucket might not exist, e.g. if this is the client and the item was added to Plex after
+        // retrieving the breakdown from the server. If so, just add the item to the new bucket.
+        if (this.#counts[oldBucket] > 0) {
+            --this.#counts[oldBucket];
+        }
+
         ++this.#counts[oldBucket + delta];
     }
 
@@ -220,6 +225,8 @@ class MarkerBreakdown {
      * Handles a new base item (movie/episode) in the database.
      * Adds to the 'items with 0 markers' bucket for the media item and all parent categories. */
     initBase() {
+        // The 0 bucket might have been removed by #minify.
+        this.#counts[0] ??= 0;
         ++this.#counts[0];
     }
 

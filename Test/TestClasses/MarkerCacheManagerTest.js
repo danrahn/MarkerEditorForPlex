@@ -33,6 +33,8 @@ export default class MarkerCacheManagerTest extends TestBase {
             this.getTopLevelStatsReturnsBreakdownForMovie,
             this.getTopLevelStatsReturnsFalseForUnknownId,
             this.getSectionOverviewMatchesAggregateStats,
+            this.newItemsAreCountedAfterReadingStats,
+            this.untrackedItemsAreCountedInBreakdown,
             this.nukeSectionRemovesAllMatchingMarkers,
             this.reinitializeRebuildsFromDatabase,
             this.cacheBuildFailureFallsBack,
@@ -53,7 +55,14 @@ export default class MarkerCacheManagerTest extends TestBase {
     }
 
     /** Reset the config file, as some tests modify it. The server rereads it when resuming for the next test. */
-    testMethodTeardown() { this.setupConfig(); }
+    testMethodTeardown() {
+        this.setupConfig();
+
+        // Default markers are restored between tests, but items added by newItemsAreCountedAfterReadingStats aren't removed.
+        this.testDb.exec(`
+            DELETE FROM media_items WHERE metadata_item_id >= 300;
+            DELETE FROM metadata_items WHERE id >= 300;`);
+    }
 
     /**
      * The cache should be populated with the seeded markers at server startup.
@@ -223,6 +232,85 @@ export default class MarkerCacheManagerTest extends TestBase {
         const expectedTotal = show1.totalMarkers() + show3.totalMarkers();
         TestHelpers.verify(tvSection.totalMarkers() === expectedTotal,
             `Expected TV section total (${tvSection.totalMarkers()}) to equal sum of per-show totals (${expectedTotal}).`);
+    }
+
+    /**
+     * If every item in a show/section has markers, reading its stats removes the empty "0 markers" bucket.
+     * New episodes found after that should still be counted. */
+    async newItemsAreCountedAfterReadingStats() {
+        // Show3 is the only one where every episode already has a marker.
+        const { Show1, Show1_1, Show2, Show3 } = TestBase.DefaultMetadata;
+        const showId = Show3.Id;
+        const season1Id = Show3.Season1.Id;
+        const episodesWithoutMarkers = [
+            Show1.Season1.Episode1, Show1.Season1.Episode3, Show1.Season2.Episode1, Show2.Season1.Episode1, Show1_1.Season1.Episode1];
+        for (const episode of episodesWithoutMarkers) {
+            await this.addMarker(episode.Id, 1000, 5000);
+        }
+
+        const verifyStats = (name, data, items, withMarkers) => {
+            const breakdown = new MarkerBreakdown().initFromRawBreakdown(data);
+            TestHelpers.verify(breakdown.totalItems() === items && breakdown.itemsWithMarkers() === withMarkers,
+                `Expected ${withMarkers} of ${items} items to have markers in ${name}, found ${JSON.stringify(data)}.`);
+        };
+
+        const verifyAll = (items, withMarkers) => {
+            verifyStats('Show3', MarkerCache.getTopLevelStats(showId), items, withMarkers);
+            verifyStats('TV section', MarkerCache.getSectionOverview(1), items + 6, withMarkers + 6);
+        };
+
+        verifyAll(3, 3);
+
+        // A new season is found when getting its stats.
+        this.testDb.run(`
+            INSERT INTO metadata_items (id, library_section_id, metadata_type, parent_id, title, \`index\`, guid)
+            VALUES (300, 1, 3, ${showId}, 'Season3', 3, '300'), (301, 1, 4, 300, 'Episode1', 1, '301');`);
+        this.testDb.run(`INSERT INTO media_items (metadata_item_id, duration) VALUES (301, 600000);`);
+        verifyStats('Season3', MarkerCache.getSeasonStats(showId, 300), 1, 0);
+        verifyAll(4, 3);
+
+        const marker = await this.addMarker(301, 1000, 5000);
+        verifyAll(4, 4);
+        await this.send(PostCommands.DeleteMarker, { id : marker.id });
+        verifyAll(4, 3);
+        await this.addMarker(301, 1000, 5000);
+        verifyAll(4, 4);
+
+        // A new episode in an existing season is found when adding a marker to it.
+        this.testDb.run(`
+            INSERT INTO metadata_items (id, library_section_id, metadata_type, parent_id, title, \`index\`, guid)
+            VALUES (302, 1, 4, ${season1Id}, 'Episode3', 3, '302');`);
+        this.testDb.run(`INSERT INTO media_items (metadata_item_id, duration) VALUES (302, 600000);`);
+        await this.addMarker(302, 1000, 5000);
+        verifyAll(5, 5);
+        verifyStats('Season1', MarkerCache.getSeasonStats(showId, season1Id), 3, 3);
+    }
+
+    /**
+     * The client's breakdowns don't include items that were added to Plex after it retrieved them from the server.
+     * Adding/removing markers from those items shouldn't break the stats. */
+    untrackedItemsAreCountedInBreakdown() {
+        const verifyData = (breakdown, expected) => {
+            const data = JSON.stringify(breakdown.data());
+            TestHelpers.verify(data === JSON.stringify(expected),
+                `Expected breakdown ${JSON.stringify(expected)}, found ${data}.`);
+        };
+
+        // Three items with one marker, then an unknown item goes from 0 markers to 1.
+        const added = new MarkerBreakdown().initFromRawBreakdown({ 1 : 3 });
+        added.delta(0, 1);
+        verifyData(added, { 1 : 4 });
+
+        // Same as above, but with an unknown item that goes from 2 markers to 1 marker.
+        const removed = new MarkerBreakdown().initFromRawBreakdown({ 1 : 3 });
+        removed.delta(2, -1);
+        verifyData(removed, { 1 : 4 });
+
+        // Known items should move between buckets.
+        added.delta(1, -1);
+        verifyData(added, { 0 : 1, 1 : 3 });
+        added.delta(0, 1);
+        verifyData(added, { 1 : 4 });
     }
 
     /**
