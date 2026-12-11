@@ -34,6 +34,11 @@ class BulkDeleteOverlay {
     #stickySettings = new BulkDeleteStickySettings();
 
     /**
+     * The element to set focus back to after the overlay is dismissed.
+     * @type {HTMLElement} */
+    #focusBack;
+
+    /**
      * Construct a new bulk delete overlay.
      * @param {ShowData|SeasonData} mediaItem */
     constructor(mediaItem) {
@@ -44,6 +49,7 @@ class BulkDeleteOverlay {
      * Launch the bulk delete overlay.
      * @param {HTMLElement} focusBack The element to set focus back to after the bulk overlay is dismissed. */
     show(focusBack) {
+        this.#focusBack = focusBack;
         const container = $div({ id : 'bulkDeleteContainer', class : 'bulkActionContainer' });
         const title = $h(1, `Delete All Markers`);
         $append(container,
@@ -140,7 +146,7 @@ class BulkDeleteOverlay {
             this.#showCustomizationTable();
         } catch (err) {
             await BulkActionCommon.flashButton('deleteApply', ThemeColors.Red, 500);
-            errorResponseOverlay('Unable to bulk delete, please try again later', err, this.show.bind(this));
+            errorResponseOverlay('Unable to bulk delete, please try again later', err, () => this.show(this.#focusBack));
         }
     }
 
@@ -204,8 +210,8 @@ class BulkDeleteRow extends BulkActionRow {
             TableElements.timeData(this.#marker.end),
         );
 
-        row.children[3].classList.add('bulkActionOff');
         row.children[4].classList.add('bulkActionOff');
+        row.children[5].classList.add('bulkActionOff');
         return row;
     }
 
@@ -214,7 +220,7 @@ class BulkDeleteRow extends BulkActionRow {
         // Select only the times, using the episode/name for multiselect.
         // Only highlight times in red if selected, indicating that those
         // markers will be deleted.
-        for (const col of [this.row.children[3], this.row.children[4]]) {
+        for (const col of [this.row.children[4], this.row.children[5]]) {
             this.enabled ? col.classList.add('bulkActionOff') : col.classList.remove('bulkActionOff');
             this.enabled ? col.classList.remove('bulkActionInactive') : col.classList.add('bulkActionInactive');
         }
