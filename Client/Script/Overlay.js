@@ -145,12 +145,18 @@ export default class Overlay {
      * @param {OverlayOptions} options */
     static async #getOverlayContainers(options) {
         let inTransition = false;
+        const layoutClass = options.centered ? 'centeredOverlay' : 'defaultOverlay';
         if (Overlay.showing()) {
             // If we're already showing an overlay, fade out the content and clear it before
             // handing back the top-level node and container
             Log.verbose('Replacing existing overlay to display a new one.');
             const overlayNode = Overlay.get();
             overlayNode.setAttribute(Attributes.OverlayDismissible, options.dismissible ? '1' : '0');
+
+            // The close button isn't part of the container, so it has to be cleared separately. Do it before fading out
+            // the old content, otherwise it could be used to dismiss an undismissible overlay mid-transition.
+            $('.overlayCloseButton', overlayNode).forEach(button => button.remove());
+
             /** @type {HTMLElement} */
             const container = $('#overlayContainer', overlayNode);
             const delay = options.delay === 0 ? 0 : (options.delay || 250);
@@ -171,6 +177,7 @@ export default class Overlay {
             }
 
             $clear(container);
+            container.className = layoutClass; // Also removes any other classes added for the previous overlay.
             return {
                 overlayNode,
                 container,
@@ -181,7 +188,7 @@ export default class Overlay {
         // We're not already showing an overlay, build one.
         return {
             overlayNode : Overlay.#overlayNode(options),
-            container : $div({ id : 'overlayContainer', class : options.centered ? 'centeredOverlay' : 'defaultOverlay' }),
+            container : $div({ id : 'overlayContainer', class : layoutClass }),
             inTransition : false,
         };
     }
