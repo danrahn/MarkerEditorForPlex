@@ -37,6 +37,7 @@ export default class MarkerCacheManagerTest extends TestBase {
             this.untrackedItemsAreCountedInBreakdown,
             this.newMovieSectionStatsTest,
             this.newTVSectionStatsTest,
+            this.sectionOnlySyncedAfterChangesTest,
             this.nukeSectionRemovesAllMatchingMarkers,
             this.reinitializeRebuildsFromDatabase,
             this.cacheBuildFailureFallsBack,
@@ -392,6 +393,76 @@ export default class MarkerCacheManagerTest extends TestBase {
                 this.testDb.run(`UPDATE metadata_items SET library_section_id=1 WHERE id IN (${showItems.join(',')});`);
             }
         });
+    }
+
+    /**
+     * Libraries should only be read in full again when opening them or getting their stats if something might have
+     * changed since the last time we did it, but changes made by Plex should still be found. */
+    async sectionOnlySyncedAfterChangesTest() {
+        const show = TestBase.DefaultMetadata.Show1;
+        const episodeId = show.Season1.Episode1.Id;
+        let expectedSyncs = MarkerCache.fullSyncCount();
+        const verifySyncs = (added, step) => {
+            expectedSyncs += added;
+            const syncs = MarkerCache.fullSyncCount();
+            TestHelpers.verify(syncs === expectedSyncs, `Expected ${expectedSyncs} full syncs ${step}, found ${syncs}.`);
+        };
+
+        // Nothing changed since the cache was built.
+        const before = await this.#getStats(1);
+        await this.send(PostCommands.GetLibrary, { id : 1 });
+        await this.send(PostCommands.GetLibrary, { id : 1 });
+        await this.#getStats(1);
+        verifySyncs(0, 'without any changes');
+
+        // Our own changes don't require a sync.
+        const marker = await this.addMarker(episodeId, 1000, 5000);
+        await this.editMarker(marker.id, 2000, 6000);
+        this.#verifyStats('section after adding a marker', await this.#getStats(1), before.totalItems(), before.totalMarkers() + 1);
+        await this.send(PostCommands.DeleteMarker, { id : marker.id });
+        this.#verifyStats('section after deleting a marker', await this.#getStats(1), before.totalItems(), before.totalMarkers());
+        await this.send(PostCommands.GetLibrary, { id : 1 });
+        verifySyncs(0, 'after changing markers ourselves');
+
+        // Markers added by Plex should be found, even if we added a marker after it.
+        this.testDb.run(`
+            INSERT INTO taggings (metadata_item_id, tag_id, "index", text, time_offset, end_time_offset, created_at)
+            VALUES (?, 1, 0, 'intro', 10000, 20000, (strftime('%s','now')));`, [episodeId]);
+        await this.addMarker(episodeId, 30000, 40000);
+        const markers = before.totalMarkers() + 2;
+        this.#verifyStats('section after Plex added a marker', await this.#getStats(1), before.totalItems(), markers);
+        verifySyncs(1, 'after Plex added a marker');
+
+        // New and deleted episodes should be found, and deleted episodes shouldn't be looked for again.
+        this.testDb.exec(`
+            INSERT INTO metadata_items (id, library_section_id, metadata_type, parent_id, title, \`index\`, guid)
+            VALUES (300, 1, 4, ${show.Season1.Id}, 'Episode4', 4, '300');
+            INSERT INTO media_items (metadata_item_id, duration) VALUES (300, 600000);
+            INSERT INTO taggings (metadata_item_id, tag_id, "index", text, time_offset, end_time_offset, created_at)
+            VALUES (300, 1, 0, 'intro', 1000, 5000, (strftime('%s','now')));`);
+        this.#verifyStats('section after adding an episode', await this.#getStats(1), before.totalItems() + 1, markers + 1);
+        verifySyncs(1, 'after adding an episode');
+        const { id : newMarkerId } = this.testDb.get('SELECT id FROM taggings WHERE metadata_item_id=300;');
+        this.testDb.exec('DELETE FROM taggings WHERE metadata_item_id=300; DELETE FROM metadata_items WHERE id=300;');
+        this.#verifyStats('section after deleting an episode', await this.#getStats(1), before.totalItems(), markers);
+        verifySyncs(1, 'after deleting an episode');
+        TestHelpers.verify(!MarkerCache.baseItemExists(300) && !MarkerCache.markerExists(newMarkerId),
+            `Expected deleted episode 300 and its marker ${newMarkerId} to be removed from the cache.`);
+        await this.send(PostCommands.GetLibrary, { id : 1 });
+        verifySyncs(0, 'after a deleted episode was removed');
+
+        // Episodes moved to a different season are found if Plex marks them as changed.
+        const moved = show.Season1.Episode3.Id;
+        this.testDb.run('UPDATE metadata_items SET parent_id=?, changed_at=(SELECT MAX(changed_at) + 1 FROM metadata_items) WHERE id=?;',
+            [show.Season2.Id, moved]);
+        try {
+            await this.send(PostCommands.GetLibrary, { id : 1 });
+            verifySyncs(1, 'after moving an episode');
+            this.#verifyStats('Season2 after moving an episode', MarkerCache.getSeasonStats(show.Id, show.Season2.Id), 2, 0);
+            this.#verifyStats('Season1 after moving an episode', MarkerCache.getSeasonStats(show.Id, show.Season1.Id), 2, 3);
+        } finally {
+            this.testDb.run('UPDATE metadata_items SET parent_id=? WHERE id=?;', [show.Season1.Id, moved]);
+        }
     }
 
     /**

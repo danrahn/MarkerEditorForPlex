@@ -30,6 +30,7 @@ import MarkerBreakdown from '../Shared/MarkerBreakdown.js';
  *     section_id : number}} MarkerQueryResult
  * @typedef {{ id: number, season_id: number, show_id: number, section_id: number }} MediaItemQueryResult
  * @typedef {{ section_id: number, show_id: number, season_id: number }} BaseItemLocation
+ * @typedef {{ item_count: number, item_max: number, changed_at: number, marker_max: number }} SectionStamp
  * @typedef {{ mainData: MarkerBreakdownMap, seasonData: { [seasonId: number]: MarkerBreakdownMap } }} TreeStats
  */
 
@@ -232,6 +233,16 @@ class MarkerCacheManager {
      * @type {SqliteDatabase} */
     #database;
 
+    /** The state of the database the last time each library section was fully synced with it. See {@linkcode syncSection}.
+     * @type {Map<number, SectionStamp & { synced_at: number }>} */
+    #sectionStamps = new Map();
+
+    /** The number of times we fully synced a library section with the database, for tests. */
+    #fullSyncs = 0;
+
+    /** How long a library section can go without being fully synced, in case something changed that its stamp doesn't catch. */
+    static #MaxSyncAge = 5 * 60 * 1000;
+
     /**
      * Instantiate a MarkerCache.
      * @param {SqliteDatabase} database The connection to the Plex database.
@@ -247,6 +258,7 @@ class MarkerCacheManager {
         this.#allMarkers = {};
         this.#markerHierarchy = {};
         this.#allBaseItems = new Map();
+        this.#sectionStamps = new Map();
         this.#init();
     }
 
@@ -255,6 +267,8 @@ class MarkerCacheManager {
     #init() {
         Log.info('Gathering markers...');
         const start = Date.now();
+        // Grab this before everything else, so anything that changes while we build the cache is synced later.
+        const globalStamp = this.#database.get(MarkerCacheManager.#globalStampQuery, [this.#tagId]);
         // Note: Creating separate queries for relevant markers and all media items, then combining them
         //       ourselves is _significantly_ faster than combining it into a single query.
         /** @type {MarkerQueryResult[]} */
@@ -268,6 +282,14 @@ class MarkerCacheManager {
         for (const mediaItem of media) {
             mediaMap[mediaItem.id] = mediaItem;
             this.#baseItemNode(mediaItem.id, mediaItem);
+            const stamp = this.#sectionStamps.get(mediaItem.section_id);
+            if (stamp) {
+                ++stamp.item_count;
+                stamp.item_max = Math.max(stamp.item_max, mediaItem.id);
+            } else {
+                this.#sectionStamps.set(mediaItem.section_id,
+                    { ...globalStamp, item_count : 1, item_max : mediaItem.id, synced_at : start });
+            }
         }
 
         let missingData = 0;
@@ -469,34 +491,65 @@ class MarkerCacheManager {
      * Make sure all movies/episodes in the given library section, along with their markers, are cached in the
      * right place. The cache is only fully built at startup, so libraries created after that won't be cached,
      * and items that moved between libraries will still be cached in their old library.
-     * @param {number} sectionId */
-    syncSection(sectionId) {
+     *
+     * Reading the whole section is expensive, so it's skipped if a few cheap aggregates of the database
+     * haven't changed since the last time we did it (or since the cache was built). Plex keeps running
+     * while we do, so this must be called before relying on the cache to have every item/marker in a section.
+     * @param {number} sectionId
+     * @param {boolean} force Whether to sync the section even if nothing looks like it changed. */
+    syncSection(sectionId, force=false) {
+        /** @type {SectionStamp} */
+        let stamp;
         /** @type {MediaItemQueryResult[]} */
         let items;
         /** @type {MediaItemQueryResult[]} */
         let movedOut = [];
+        /** @type {Set<number>} */
+        const deleted = new Set();
         /** @type {MarkerQueryResult[]} */
         let markers;
         try {
+            // Grab this before reading the section, so anything that changes while we read it is synced next time.
+            stamp = this.#database.get(MarkerCacheManager.#sectionStampQuery, [this.#tagId, sectionId]);
+            if (!force && this.#upToDate(sectionId, stamp)) {
+                return;
+            }
+
             // Query everything before modifying the cache, so a failure doesn't leave it half-updated.
             items = this.#database.all(MarkerCacheManager.#sectionMediaQuery, [sectionId]);
             const inSection = new Set(items.map(item => item.id));
-            const missing = [];
             for (const [id, location] of this.#allBaseItems) {
                 if (location.section_id === sectionId && !inSection.has(id)) {
-                    missing.push(id);
+                    deleted.add(id);
                 }
             }
 
-            // Items that were deleted from Plex stay where they are, but items moved to another library are moved.
-            if (missing.length > 0) {
-                movedOut = this.#database.all(MarkerCacheManager.#mediaQueryBase + ` AND base.id IN (${missing.join(',')});`);
+            // Items moved to another library are moved, and anything else was deleted from Plex.
+            if (deleted.size > 0) {
+                movedOut = this.#database.all(MarkerCacheManager.#mediaQueryBase + ` AND base.id IN (${[...deleted].join(',')});`);
+                movedOut.forEach(item => deleted.delete(item.id));
             }
 
             markers = this.#database.all(MarkerCacheManager.#sectionMarkerQuery, [this.#tagId, sectionId]);
         } catch (err) {
             Log.error(err.message, `Unable to update the marker cache for section ${sectionId}`);
             return;
+        }
+
+        ++this.#fullSyncs;
+        this.#sectionStamps.set(sectionId, { ...stamp, synced_at : Date.now() });
+
+        // Drop deleted items so we don't keep looking for them, just like they'd be dropped if we rebuilt the cache.
+        for (const id of deleted) {
+            for (const markerId of this.#removeBaseItemNode(id, this.#allBaseItems.get(id))?.markers ?? []) {
+                delete this.#allMarkers[markerId];
+            }
+
+            this.#allBaseItems.delete(id);
+        }
+
+        if (deleted.size > 0) {
+            Log.verbose(`Removed ${deleted.size} deleted item(s) from section ${sectionId}`);
         }
 
         const itemMap = new Map();
@@ -523,6 +576,38 @@ class MarkerCacheManager {
         if (added > 0) {
             Log.info(`Cached ${added} new marker(s) for section ${sectionId}`);
         }
+    }
+
+    /** The number of times a library section was fully synced with the database. Only used by tests. */
+    fullSyncCount() { return this.#fullSyncs; }
+
+    /**
+     * Determine whether the given section's items and markers can't have changed since it was last synced.
+     * @param {number} sectionId
+     * @param {SectionStamp} stamp The current state of the database. */
+    #upToDate(sectionId, stamp) {
+        const last = this.#sectionStamps.get(sectionId);
+        if (!last
+            || Date.now() - last.synced_at > MarkerCacheManager.#MaxSyncAge
+            || last.item_count !== stamp.item_count
+            || last.item_max !== stamp.item_max
+            || last.changed_at !== stamp.changed_at) {
+            return false;
+        }
+
+        if (last.marker_max !== stamp.marker_max) {
+            // Markers we added or deleted ourselves change the marker stamp too, but don't require a sync. Marker
+            // ids are never reused, so only markers we don't know about with a higher id than before were added by
+            // someone else. If the highest id went down, the marker with that id was deleted.
+            const added = this.#database.all(MarkerCacheManager.#newMarkersQuery, [this.#tagId, last.marker_max]);
+            if (added.some(marker => !(marker.id in this.#allMarkers))) {
+                return false;
+            }
+
+            last.marker_max = stamp.marker_max;
+        }
+
+        return true;
     }
 
     /**
@@ -744,6 +829,29 @@ SELECT
 FROM taggings
     INNER JOIN metadata_items base ON taggings.metadata_item_id=base.id
 WHERE taggings.tag_id=? AND base.library_section_id=?;`;
+
+    /** Query to grab aggregates of all items and markers on the server that change when they're added/changed. */
+    static #globalStampQuery = `
+SELECT
+    IFNULL((SELECT MAX(changed_at) FROM metadata_items), 0) AS changed_at,
+    IFNULL((SELECT MAX(id) FROM taggings WHERE tag_id=?), 0) AS marker_max;`;
+
+    /**
+     * Query to grab aggregates that change when items are added to, moved into, or removed from a library section,
+     * along with the global aggregates. All of these are covered by indexes, so they're much cheaper than reading
+     * everything in the section. */
+    static #sectionStampQuery = `
+SELECT
+    COUNT(*) AS item_count,
+    IFNULL(MAX(id), 0) AS item_max,
+    IFNULL((SELECT MAX(changed_at) FROM metadata_items), 0) AS changed_at,
+    IFNULL((SELECT MAX(id) FROM taggings WHERE tag_id=?), 0) AS marker_max
+FROM metadata_items
+WHERE library_section_id=? AND (metadata_type=1 OR metadata_type=4);`;
+
+    /** Query to grab the ids of all markers added after the given marker id. */
+    static #newMarkersQuery = `
+SELECT id FROM taggings WHERE tag_id=? AND id>?;`;
 
     static #markerQuerySort = `
 ORDER BY base.id ASC;`;

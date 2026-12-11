@@ -117,7 +117,8 @@ function nukeSection(sectionId, deleteType) {
     }
 
     // Make sure the cache knows about all markers in the section (e.g. if it's a new library) before deleting them.
-    MarkerCache.syncSection(sectionId);
+    // This is rare and destructive, so read the whole section even if it doesn't look like anything changed.
+    MarkerCache.syncSection(sectionId, true /*force*/);
 
     // Update our marker caches before touching the backup database. If we fail to delete from the
     // backup database, our caches should still reflect that the markers were removed from Plex.
