@@ -112,7 +112,8 @@ class TestRunner {
     }
 
     /**
-     * Run all available test classes. */
+     * Run all available test classes.
+     * @returns {Promise<boolean>} Whether all tests passed. */
     async runAll() {
         TestLog.info(`Running all tests`);
         let needsShutdown = false;
@@ -128,14 +129,17 @@ class TestRunner {
 
         this.printResults(totals);
         if (needsShutdown) {
-            return this.#shutdown();
+            await this.#shutdown();
         }
+
+        return this.#allPassed(totals);
     }
 
     /**
      * Run a specific test class or, if provided, a specific method of a specific class.
      * @param {string} className
-     * @param {string?} testMethods */
+     * @param {string?} testMethods
+     * @returns {Promise<boolean>} Whether all tests passed. */
     async runSpecific(className, testMethods) {
         TestLog.info(`Running ${className}${testMethods ? '::' + testMethods : ''}`);
         // Could do some manipulation to ignore casing, but require exact casing for now
@@ -148,8 +152,17 @@ class TestRunner {
         const result = await testClass.runTests(testMethods?.split(';'));
         this.printResults(result);
         if (testClass.requiresServer) {
-            return this.#shutdown();
+            await this.#shutdown();
         }
+
+        return this.#allPassed(result);
+    }
+
+    /**
+     * Whether the given results indicate success. Running nothing (e.g. a misspelled test method) is a failure.
+     * @param {{ success : number, fail : number}} totals */
+    #allPassed(totals) {
+        return totals.fail === 0 && totals.success > 0;
     }
 
     /**

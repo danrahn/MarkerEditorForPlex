@@ -5,22 +5,35 @@ import { TestLog, TestRunner } from './TestRunner.js';
 
 const testRunner = new TestRunner();
 const testClass = getParam('--test_class', '-tc');
+
+// Assume failure until all tests pass, so that the process also
+// returns a failure if it unexpectedly exits partway through.
+process.exitCode = 1;
 try {
+    let passed = false;
     if (testClass) {
-        await testRunner.runSpecific(testClass, getParam('--test_method', '-tm'));
+        passed = await testRunner.runSpecific(testClass, getParam('--test_method', '-tm'));
     } else if (~process.argv.indexOf('--ask-input')) {
-        await askForTests();
+        passed = await askForTests();
     } else {
-        await testRunner.runAll();
+        passed = await testRunner.runAll();
+    }
+
+    if (passed) {
+        process.exitCode = 0;
     }
 } catch (ex) {
     TestLog.error(`Failed to run tests.`);
     TestLog.error(ex.message || ex);
     TestLog.error(ex.stack ? ex.stack : `[No stack trace available]`);
+
+    // The test server might still be running, which would keep the process alive.
+    process.exit(1);
 }
 
 /**
- * Gets user input to determine the test class/method to run. */
+ * Gets user input to determine the test class/method to run.
+ * @returns {Promise<boolean>} Whether all tests passed. */
 async function askForTests() {
     const rl = createReadlineInterface({
         input : process.stdin,
