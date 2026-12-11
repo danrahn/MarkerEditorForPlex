@@ -185,7 +185,7 @@ export default class Sqlite3Store extends Store {
         try {
             this.#db().run(
                 `UPDATE sessions SET expire=? WHERE session_id=? AND strftime('%s', 'now') < expire;`,
-                [sessionId, Math.floor(expireTime / 1000)]
+                [Math.floor(expireTime / 1000), sessionId]
             );
         } catch (ex) {
             callback(ex);

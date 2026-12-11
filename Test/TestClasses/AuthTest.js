@@ -2,9 +2,11 @@ import TestBase, { ExpectLog } from '../TestBase.js';
 import TestHelpers from '../TestHelpers.js';
 
 import { getTestHarnessToken, TestHarnessHeader } from '../../Server/CLIHandler.js';
+import { AuthDB } from '../../Server/Authentication/AuthDatabase.js';
 import { ConsoleLog } from '../../Shared/ConsoleLog.js';
 
 import { PostCommands } from '../../Shared/PostCommands.js';
+import { SessionTableName } from '../../Server/Authentication/AuthenticationConstants.js';
 
 /**
  * Integration tests for authentication and session handling.
@@ -35,6 +37,8 @@ class AuthTest extends TestBase {
             this.coreCommandsBlockedWhileSuspendedEvenWhenAuthenticated,
             this.multipleConcurrentSessionsAreValidTest,
             this.expiredOrInvalidSessionDoesNotAffectOtherSessionsTest,
+            this.activeSessionIsExtendedTest,
+            this.inactiveSessionIsNotRevivedTest,
         ];
     }
 
@@ -428,6 +432,69 @@ class AuthTest extends TestBase {
         const bAfter = await this.#fetchWithCookie(PostCommands.GetLibraries, sessionB);
         TestHelpers.verify(bAfter.status === 200,
             `Expected session B to remain valid after A logged out, found ${bAfter.status}.`);
+    }
+
+    /**
+     * Requests that don't modify the session should still push back its expiration time, without affecting other sessions. */
+    async activeSessionIsExtendedTest() {
+        await this.#setInitialPassword();
+
+        const sessionA = await this.#sessionCookieFromLogin();
+        const sessionB = await this.#sessionCookieFromLogin();
+        const now = Math.floor(Date.now() / 1000);
+        const almostExpired = now + 60;
+        this.#setSessionExpiration(sessionA, almostExpired);
+        this.#setSessionExpiration(sessionB, almostExpired);
+
+        const response = await this.#fetchWithCookie(PostCommands.GetLibraries, sessionA);
+        await response.arrayBuffer(); // The session is updated before the response ends, but potentially after headers are sent.
+        TestHelpers.verify(response.status === 200, `Expected session A to be valid (200), found ${response.status}.`);
+
+        // Max age is one hour. Allow for some wiggle room to account for processing time.
+        const remaining = this.#sessionExpiration(sessionA) - now;
+        TestHelpers.verify(remaining >= 3600 && remaining < 3660,
+            `Expected an active session to expire in 3600 seconds, found ${remaining}.`);
+
+        const otherExpire = this.#sessionExpiration(sessionB);
+        TestHelpers.verify(otherExpire === almostExpired,
+            `Expected inactive session's expiration to stay at ${almostExpired}, found ${otherExpire}.`);
+    }
+
+    /**
+     * Requests that use an expired or logged out session should not make the session valid again. */
+    async inactiveSessionIsNotRevivedTest() {
+        await this.#setInitialPassword();
+
+        const expired = await this.#sessionCookieFromLogin();
+        const loggedOut = await this.#sessionCookieFromLogin();
+        const expireTime = Math.floor(Date.now() / 1000) - 60;
+        this.#setSessionExpiration(expired, expireTime);
+        const logoutResponse = await this.#fetchWithCookie(PostCommands.Logout, loggedOut);
+        TestHelpers.verify(logoutResponse.status === 200, `Expected logout to succeed, found ${logoutResponse.status}.`);
+
+        using _expectFailure = new ExpectLog(ConsoleLog.Level.Error);
+        for (const [description, cookie, expected] of [['expired', expired, expireTime], ['logged out', loggedOut, undefined]]) {
+            const response = await this.#fetchWithCookie(PostCommands.GetLibraries, cookie);
+            await TestHelpers.verifyError(response, 401, `request with ${description} session`);
+            const expire = this.#sessionExpiration(cookie);
+            TestHelpers.verify(expire === expected,
+                `Expected ${description} session's expiration to be ${expected}, found ${expire}.`);
+        }
+    }
+
+    /** Extract the session id from a (signed) session cookie. */
+    #sessionId(cookie) {
+        return /=s:(?<id>[^.]+)\./.exec(decodeURIComponent(cookie)).groups.id;
+    }
+
+    /** Retrieve the expiration time of the given session, in seconds. Undefined if the session doesn't exist. */
+    #sessionExpiration(cookie) {
+        return AuthDB.db().get(`SELECT expire FROM ${SessionTableName} WHERE session_id=?;`, [this.#sessionId(cookie)])?.expire;
+    }
+
+    /** Overwrite the expiration time of the given session. */
+    #setSessionExpiration(cookie, expire) {
+        AuthDB.db().run(`UPDATE ${SessionTableName} SET expire=? WHERE session_id=?;`, [expire, this.#sessionId(cookie)]);
     }
 
     /** Log in and return just the resulting session cookie (without affecting the test's #sessionCookie). */
