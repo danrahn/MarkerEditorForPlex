@@ -520,6 +520,9 @@ class BulkActionTable {
             }
 
             this.#selected.clear();
+
+            // With nothing to extend from, act like a plain click and make this row the anchor.
+            this.#lastSelected ??= toggledRow;
             const startIndex = this.#rowMap[this.#lastSelected.id].rowIndex;
             const endIndex = this.#rowMap[toggledRow.id].rowIndex;
             for (let i = Math.min(startIndex, endIndex); i <= Math.max(startIndex, endIndex); ++i) {

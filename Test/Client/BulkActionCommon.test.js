@@ -3,7 +3,7 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 vi.mock('../../Client/Script/Overlay.js', () => ({
     default : {
         addDismissEvent : vi.fn(),
-        get : () => null,
+        get : () => document.body,
         showing : () => true,
     },
 }));
@@ -74,5 +74,59 @@ describe('BulkActionRow', () => {
     it('does not select the row when the checkbox is toggled with Enter', () => {
         row.pressKey('Enter');
         expect(row.selected).toBe(false);
+    });
+});
+
+describe('BulkActionTable selection', () => {
+    /** @type {BulkActionTable} */
+    let table;
+    /** @type {TestRow[]} */
+    let rows;
+
+    beforeEach(() => {
+        document.body.innerHTML = '';
+        table = new BulkActionTable();
+        table.buildTableHead('Name');
+        for (const id of [1, 2, 3, 4]) {
+            table.addRow(new TestRow(table, id));
+        }
+
+        document.body.appendChild(table.html());
+        rows = table.rows();
+    });
+
+    const click = (row, options={}) => table.onRowClicked(new MouseEvent('click', options), row, false /*fromKeyboard*/);
+    const selectedIds = () => rows.filter(r => r.selected).map(r => r.id);
+    const multiSelect = () => document.querySelector('.multiSelectContainer');
+
+    it('treats Shift+click with no previous selection as a plain click', () => {
+        expect(() => click(rows[2], { shiftKey : true })).not.toThrow();
+        expect(selectedIds()).toEqual([3]);
+        expect(multiSelect().classList.contains('hidden')).toBe(true);
+
+        // The clicked row becomes the anchor for the next Shift+click.
+        click(rows[0], { shiftKey : true });
+        expect(selectedIds()).toEqual([1, 2, 3]);
+        expect(multiSelect().classList.contains('hidden')).toBe(false);
+        expect(multiSelect().querySelector('span').innerText).toBe('[3]');
+    });
+
+    it('treats Shift+click after the selection was removed as a plain click', () => {
+        click(rows[0]);
+        click(rows[1], { shiftKey : true });
+        expect(selectedIds()).toEqual([1, 2]);
+        expect(multiSelect().classList.contains('hidden')).toBe(false);
+
+        table.removeSelection();
+        expect(multiSelect().classList.contains('hidden')).toBe(true);
+
+        expect(() => click(rows[3], { shiftKey : true })).not.toThrow();
+        expect(selectedIds()).toEqual([4]);
+        expect(multiSelect().classList.contains('hidden')).toBe(true);
+
+        click(rows[2], { shiftKey : true });
+        expect(selectedIds()).toEqual([3, 4]);
+        expect(multiSelect().classList.contains('hidden')).toBe(false);
+        expect(multiSelect().querySelector('span').innerText).toBe('[2]');
     });
 });
