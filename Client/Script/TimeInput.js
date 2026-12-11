@@ -261,12 +261,22 @@ export class TimeInput {
             return;
         }
 
+        // Like typing, plain inputs only accept a '-' at the start, and only if there isn't already one after it.
+        const input = this.#input;
+        const atStart = input.selectionStart === 0;
+        const beforeNegative = this.#plainOnly && atStart && input.selectionEnd === 0 && input.value[0] === '-';
+        if (beforeNegative) {
+            // Paste after the existing '-' so it stays at the start.
+            input.setSelectionRange(1, 1);
+        }
+
         const rgxFind = this.#plainOnly ? /^[\d:.]*$/ : /^=[-+\d:.ACIMSEh@ ]$/;
         const rgxReplace = this.#plainOnly ? /[^:\d.]/g : /[^-+=\d:.ACIMSEh@ ]/g;
 
-        if (!rgxFind.test(text)) {
+        if (beforeNegative || !rgxFind.test(text)) {
             e.preventDefault();
-            const newText = text.replace(rgxReplace, '');
+            const sign = this.#plainOnly && atStart && !beforeNegative && /^\s*-/.test(text) ? '-' : '';
+            const newText = sign + text.replace(rgxReplace, '');
 
             // Even if the resulting text is invalid, paste in the valid characters anyway,
             // as someone might have wanted to paste a partial expression.

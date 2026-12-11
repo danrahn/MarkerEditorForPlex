@@ -169,3 +169,75 @@ describe('TimeInput modifier keys', () => {
         expect(press(plain, ']', { altKey : true })).toEqual({ blocked : true, value : '00:15.000' });
     });
 });
+
+describe('TimeInput paste', () => {
+    /**
+     * Paste text into a time input, returning the value of the input afterwards.
+     * @param {TimeInputOptions} options
+     * @param {string} text The text to paste
+     * @param {string} value The initial value of the input
+     * @param {number} start Start of the selection
+     * @param {number} end End of the selection */
+    const paste = (options, text, value='', start=0, end=start) => {
+        const input = new TimeInput(options).input();
+        input.value = value;
+        input.setSelectionRange(start, end);
+        const e = new Event('paste', { bubbles : true, cancelable : true });
+        e.clipboardData = { getData : () => text };
+        input.dispatchEvent(e);
+        if (!e.defaultPrevented) {
+            // Simulate the browser's default paste.
+            input.setRangeText(text, input.selectionStart, input.selectionEnd, 'end');
+        }
+
+        return input.value;
+    };
+
+    const pastePlain = (...args) => paste({ plainOnly : true }, ...args);
+
+    it('keeps a leading minus sign when pasting at the start of a plain input', () => {
+        for (const text of ['-30000', '-0:30', '-1:02:03.456', '-']) {
+            expect(pastePlain(text)).toBe(text);
+        }
+
+        expect(pastePlain('-30', '000')).toBe('-30000');
+    });
+
+    it('keeps the minus sign when other characters are stripped', () => {
+        expect(pastePlain(' -0:30\n')).toBe('-0:30');
+        expect(pastePlain('-30s')).toBe('-30');
+        expect(pastePlain('-1-2--3')).toBe('-123');
+        expect(pastePlain('--30')).toBe('-30');
+        expect(pastePlain('1-2')).toBe('12');
+    });
+
+    it('keeps the minus sign when replacing a selection at the start', () => {
+        expect(pastePlain('-0:30', '1:00', 0, 4)).toBe('-0:30');
+        expect(pastePlain('-2', '1:00', 0, 1)).toBe('-2:00');
+        expect(pastePlain('-0:30', '-1:00', 0, 5)).toBe('-0:30');
+        expect(pastePlain('-2', '-1:00', 0, 1)).toBe('-21:00');
+        expect(pastePlain('2', '-1:00', 0, 1)).toBe('21:00');
+    });
+
+    it('drops the minus sign when pasting after the start', () => {
+        expect(pastePlain('-30', '1:00', 2)).toBe('1:3000');
+        expect(pastePlain('-30', '1:00', 2, 4)).toBe('1:30');
+        expect(pastePlain('-30', '1:00', 4)).toBe('1:0030');
+        expect(pastePlain('-30', '-1:00', 1)).toBe('-301:00');
+        expect(pastePlain('-30', '-1:00', 1, 5)).toBe('-30');
+    });
+
+    it('keeps an existing minus sign at the start when pasting before it', () => {
+        expect(pastePlain('-30', '-1:00', 0)).toBe('-301:00');
+        expect(pastePlain('30', '-1:00', 0)).toBe('-301:00');
+        expect(pastePlain('-', '-1:00', 0)).toBe('-1:00');
+    });
+
+    it('does not change how text is pasted into non-plain inputs', () => {
+        expect(paste({}, '=M1S-30')).toBe('=M1S-30');
+        expect(paste({}, '-30000')).toBe('-30000');
+        expect(paste({}, ' -30x')).toBe(' -30');
+        expect(paste({}, '30', '-10', 0)).toBe('30-10');
+        expect(paste({}, '-30', '=M1S', 4)).toBe('=M1S-30');
+    });
+});
