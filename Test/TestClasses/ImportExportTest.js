@@ -5,16 +5,18 @@ import { TestLog } from '../TestRunner.js';
 import { ConsoleLog } from '../../Shared/ConsoleLog.js';
 import { PostCommands } from '../../Shared/PostCommands.js';
 
-import { createReadStream, createWriteStream, existsSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'fs';
+import fs, { createReadStream, createWriteStream, existsSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'fs';
 import FormData from 'form-data';
 import { gunzipSync } from 'zlib';
 import { join } from 'path';
+import { syncBuiltinESMExports } from 'module';
 
-import { ExtraData } from '../../Server/PlexQueryManager.js';
+import { ExtraData, PlexQueries } from '../../Server/PlexQueryManager.js';
+import { Readable, Writable } from 'stream';
+import { DatabaseImportExport } from '../../Server/ImportExport.js';
 import { MarkerConflictResolution } from '../../Shared/PlexTypes.js';
 import { MarkerType } from '../../Shared/MarkerType.js';
 import { ProjectRoot } from '../../Server/Config/MarkerEditorConfig.js';
-import { Readable } from 'stream';
 import SqliteDatabase from '../../Server/SqliteDatabase.js';
 import TransactionBuilder from '../../Server/TransactionBuilder.js';
 
@@ -54,6 +56,9 @@ class ImportExportTest extends TestBase {
             this.importChainedOverlapMerge,
             this.importWritesExtraData,
             this.importUnknownResolveTypeRejected,
+            this.exportSectionNames,
+            this.canceledExportClosesFile,
+            this.failedExportClosesDatabase,
         ];
     }
 
@@ -271,7 +276,7 @@ class ImportExportTest extends TestBase {
             `Expected import filename to not escape the backup directory, but ${probePath} was ` +
             `${probeAfter === null ? 'deleted' : 'overwritten'}.`);
 
-        const exportDir = join(ProjectRoot(), 'Backup', 'MarkerExports');
+        const exportDir = this.#exportDir();
         const leftovers = existsSync(exportDir) ? readdirSync(exportDir).filter(file => file.startsWith('Import-')) : [];
         TestHelpers.verify(leftovers.length === 0,
             `Expected failed import to clean up its temporary file, found ${leftovers.join(', ')}.`);
@@ -516,6 +521,113 @@ class ImportExportTest extends TestBase {
         this.#writeImportDb([['intro', 0, 10000, undefined, 1000, ExtraData.Intro, '6']]);
         const response = await this.#submitImport(1 /*sectionId*/, 77 /*resolveType*/);
         await this.#verifyImportError(response, 400, 'import with an unknown resolve type');
+    }
+
+    /**
+     * The section name is part of the exported file's name, so make sure a section
+     * can be exported regardless of what characters its name contains. */
+    async exportSectionNames() {
+        const testCases = [
+            // [Section name, expected name, ASCII fallback (if one is needed)]
+            ['Movies', 'Movies'],
+            ["Bob's (Old) Movies; *!", "Bob's (Old) Movies; !"],
+            ['100% Movies', '100% Movies'],
+            ['\u0424\u0438\u043b\u044c\u043c\u044b', '\u0424\u0438\u043b\u044c\u043c\u044b', '??????'],
+            ['Am\u00e9lie', 'Am\u00e9lie', 'Am?lie'],
+            ["\u96fb\u5f71 '(*)'", "\u96fb\u5f71 '()'", "?? '()'"],
+            ['TV \u{1f468}\u200d\u{1f469}', 'TV \u{1f468}\u200d\u{1f469}', 'TV ?????'],
+            ['<>:"/\\|?*', ''],
+            ['New\r\nLine\t\x01\x7f\x85', 'NewLine'],
+            ['100%41 Movies', '100%41 Movies', '100%41 Movies'],
+        ];
+
+        try {
+            for (const [name, expectedName, fallback] of testCases) {
+                const testCase = JSON.stringify(name);
+                this.testDb.run('UPDATE library_sections SET name=? WHERE id=2;', [name]);
+                const exported = await this.get('export/2');
+                TestHelpers.verify(exported.status === 200, `Expected export of ${testCase} to return 200, got ${exported.status}.`);
+                const body = Buffer.from(await exported.arrayBuffer());
+
+                const header = exported.headers.get('content-disposition');
+                const match = /^attachment; filename="(?<file>[^"]+)"(?:; filename\*=utf-8''(?<ext>[\w!#$&+.^`|~%-]+))?$/i.exec(header);
+                TestHelpers.verify(match, `Unexpected Content-Disposition header for ${testCase}: ${header}`);
+                const { file : plainName, ext : extendedName } = match.groups;
+                const suffix = /\[2\]-\d{4}\.\d\d\.\d\d-\d\d\.\d\d\.\d\d\.db$/.exec(plainName)?.[0];
+                TestHelpers.verify(plainName === (fallback ?? expectedName) + suffix,
+                    `Unexpected file name for ${testCase}: ${plainName}`);
+                TestHelpers.verify(extendedName === undefined ? !fallback : decodeURIComponent(extendedName) === expectedName + suffix,
+                    `Unexpected extended file name for ${testCase}: ${extendedName}`);
+
+                const savedPath = join(this.#exportDir(), expectedName + suffix);
+                TestHelpers.verify(existsSync(savedPath) && body.equals(readFileSync(savedPath)),
+                    `Expected export of ${testCase} to match the database saved to ${savedPath}.`);
+            }
+        } finally {
+            this.testDb.run(`UPDATE library_sections SET name='Movies' WHERE id=2;`);
+        }
+    }
+
+    /**
+     * Canceling an export in the middle of the download shouldn't leave the exported file open. */
+    async canceledExportClosesFile() {
+        // Never complete a write, so that the download can't finish before it's canceled.
+        const response = new Writable({ write : () => {} });
+        response.attachment = response.writeHead = () => response;
+
+        let readStream;
+        const { createReadStream : originalCreateReadStream } = fs;
+        fs.createReadStream = (...args) => (readStream = originalCreateReadStream(...args));
+        syncBuiltinESMExports();
+        try {
+            DatabaseImportExport.exportDatabase(response, 2 /*sectionId*/);
+        } finally {
+            fs.createReadStream = originalCreateReadStream;
+            syncBuiltinESMExports();
+        }
+
+        const closed = new Promise(resolve => { response.on('close', resolve); });
+        response.destroy();
+        await closed;
+
+        const { destroyed } = readStream;
+        readStream.destroy();
+        TestHelpers.verify(destroyed, `Expected a canceled export to close the exported file.`);
+    }
+
+    /**
+     * Failing to write an export shouldn't leave the partially written file open. */
+    failedExportClosesDatabase() {
+        const { OpenDatabase } = SqliteDatabase;
+        const { markerTagId } = PlexQueries;
+        let closeCount = 0;
+        let db;
+        SqliteDatabase.OpenDatabase = (...args) => {
+            db = OpenDatabase(...args);
+            const close = db.close.bind(db);
+            db.close = () => { ++closeCount; close(); };
+
+            return db;
+        };
+
+        const expectedError = new Error('Simulated export failure');
+        PlexQueries.markerTagId = () => { throw expectedError; };
+
+        let actualError;
+        try {
+            DatabaseImportExport.exportDatabase(null /*response*/, 2 /*sectionId*/);
+        } catch (err) {
+            actualError = err;
+        } finally {
+            SqliteDatabase.OpenDatabase = OpenDatabase;
+            PlexQueries.markerTagId = markerTagId;
+        }
+
+        const closed = closeCount === 1;
+        db?.close();
+
+        TestHelpers.verify(actualError === expectedError, `Expected the export to fail with the original error, found ${actualError}.`);
+        TestHelpers.verify(closed, `Expected a failed export to close the exported database.`);
     }
 
     /**
@@ -784,6 +896,11 @@ class ImportExportTest extends TestBase {
 
             TestLog.error('\t\tFailed to clean up ie.db, the next test may fail.');
         }
+    }
+
+    /** Return the path to the directory that exported databases are saved to. */
+    #exportDir() {
+        return join(ProjectRoot(), 'Backup', 'MarkerExports');
     }
 
     /** Return the path to the test import/export database */

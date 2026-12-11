@@ -1,5 +1,6 @@
 import { createReadStream, existsSync, mkdirSync, rmSync, statSync, writeFileSync } from 'fs';
 import { join } from 'path';
+import { pipeline } from 'stream';
 import { randomUUID } from 'crypto';
 
 import { ContextualLog } from '../Shared/ConsoleLog.js';
@@ -122,7 +123,7 @@ export class DatabaseImportExport {
             const sections = PlexQueries.getLibraries();
             for (const section of sections) {
                 if (section.id === sectionId) {
-                    sectionName = `${section.name.replace(/[<>:"/\\|?*]/g, '')}[${section.id}]`;
+                    sectionName = `${section.name.replace(/[<>:"/\\|?*\p{Cc}]/gu, '')}[${section.id}]`;
                     valid = true;
                     break;
                 }
@@ -149,6 +150,43 @@ export class DatabaseImportExport {
         }
 
         const db = SqliteDatabase.OpenDatabase(backupFullPath, true /*allowCreate*/);
+        try {
+            DatabaseImportExport.#writeExport(db, sectionId);
+        } finally {
+            // Make sure we don't hold on to the file, even if the export failed.
+            db.close();
+        }
+
+        const stats = statSync(backupFullPath);
+        if (!stats.isFile()) {
+            // Failed to save db file?
+            response.writeHead(500).end('Unable to retrieve marker database.');
+            return;
+        }
+
+        // The section name can contain characters that aren't allowed in headers, so let express encode it.
+        const mimetype = 'application/x-sqlite3';
+        response.attachment(backupName);
+        response.writeHead(200, {
+            'Content-Type' : mimetype,
+            'Content-Length' : stats.size,
+        });
+
+        Log.info(`Successfully created marker backup.`);
+
+        // Unlike pipe(), pipeline() also closes the file if the download is canceled.
+        pipeline(createReadStream(backupFullPath), response, err => {
+            if (err) {
+                Log.warn(err.message, 'Failed to send marker backup');
+            }
+        });
+    }
+
+    /**
+     * Writes the markers of the given section (or -1 for the entire library) to the given export database.
+     * @param {SqliteDatabase} db
+     * @param {number} sectionId */
+    static #writeExport(db, sectionId) {
         db.exec(CheckVersionTable);
         db.exec(ExportTable);
 
@@ -218,27 +256,6 @@ WHERE t.tag_id=$tagId`;
 
         Log.info(`Adding ${txn.statementCount()} markers to database export.`);
         txn.exec();
-
-        // All items have been added, close the db for writing and pipe it to the user.
-        db.close();
-
-        const stats = statSync(backupFullPath);
-        if (!stats.isFile()) {
-            // Failed to save db file?
-            response.writeHead(500).end('Unable to retrieve marker database.');
-            return;
-        }
-
-        const mimetype = 'application/x-sqlite3';
-        const readStream = createReadStream(backupFullPath);
-        response.writeHead(200, {
-            'Content-Type' : mimetype,
-            'Content-Length' : stats.size,
-            'Content-Disposition' : `attachment; filename="${backupName}"`,
-        });
-
-        Log.info(`Successfully created marker backup.`);
-        readStream.pipe(response);
     }
 
     /**
