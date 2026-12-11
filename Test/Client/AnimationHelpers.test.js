@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { animate, animateOpacity, flashBackground, slideDown, slideUp } from '../../Client/Script/AnimationHelpers.js';
+import { BaseLog, ConsoleLog } from '../../Shared/ConsoleLog.js';
 import { Attributes } from '../../Client/Script/DataAttributes.js';
 
 /**
@@ -202,5 +203,24 @@ describe('AnimationHelpers', () => {
         await promise;
 
         expect(callback).toHaveBeenCalledOnce();
+    });
+
+    it('animate logs the element and its parameters', () => {
+        const debug = vi.spyOn(console, 'debug').mockImplementation(() => {});
+        const target = document.createElement('div');
+        const onFinish = () => {};
+
+        const oldLevel = BaseLog.getLevel();
+        BaseLog.setLevel(ConsoleLog.Level.TMI);
+        try {
+            animate(target, [{ opacity : 0 }], 150, onFinish);
+        } finally {
+            BaseLog.setLevel(oldLevel);
+        }
+
+        expect(debug).toHaveBeenCalledOnce();
+        const args = debug.mock.calls[0];
+        expect(args[0]).toContain('method=animate; keyframes=[{"opacity":0}]; duration=150; callback=onFinish; element=');
+        expect(args).toContain(target);
     });
 });

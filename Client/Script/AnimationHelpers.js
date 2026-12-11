@@ -245,7 +245,7 @@ function slide(ele, stops, options, callback) {
  * @param {(...any) => any} callback
  * @returns {Promise<void>} */
 export function animate(ele, keyframes, duration, callback) {
-    logAnimate('animate', { keyframes, duration, callback });
+    logAnimate('animate', ele, { keyframes, duration, callback });
     return new Promise(resolve => {
         ele.animate(keyframes, duration).addEventListener('finish', async () => {
             await callback?.(); // Not necessarily async, but if it is, wait for it to complete.
