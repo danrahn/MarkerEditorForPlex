@@ -1,12 +1,65 @@
-import { getServer, getServerSSL, setServer, setServerSSL, shouldCreateServer } from '../../Server/ServerLifecycle.js';
+import {
+    getServer,
+    getServerSSL,
+    setRestartCallback,
+    setServer,
+    setServerSSL,
+    shouldCreateServer,
+} from '../../Server/ServerLifecycle.js';
 import { GetServerState, ServerState, SetServerState } from '../../Server/ServerState.js';
 import { ServerEvents, waitForServerEvent } from '../../Server/ServerEvents.js';
+import { MarkerBackupManager } from '../../Server/MarkerBackupManager.js';
+import { MarkerEditorConfig } from '../../Server/Config/MarkerEditorConfig.js';
 import { PostCommands } from '../../Shared/PostCommands.js';
+import { run } from '../../Server/MarkerEditor.js';
 
 import TestBase, { ExpectLog } from '../TestBase.js';
 import TestHelpers from '../TestHelpers.js';
 
 import { ConsoleLog } from '../../Shared/ConsoleLog.js';
+
+/**
+ * Enables auto-suspend and takes over its inactivity timer, so that tests decide when it expires instead of waiting for it. */
+class FakeInactivityTimer {
+    /** Unique enough to not match any other timers. */
+    static #timeoutSeconds = 1_234_567;
+
+    /** @type {(() => void)|null} */
+    #callback = null;
+    #setTimeout = globalThis.setTimeout;
+    #autoSuspend = MarkerEditorConfig.prototype.autoSuspend;
+    #autoSuspendTimeout = MarkerEditorConfig.prototype.autoSuspendTimeout;
+
+    constructor() {
+        // The config is recreated when the server resumes, so change all instances.
+        MarkerEditorConfig.prototype.autoSuspend = () => true;
+        MarkerEditorConfig.prototype.autoSuspendTimeout = () => FakeInactivityTimer.#timeoutSeconds;
+        globalThis.setTimeout = (callback, delay, ...args) => {
+            if (delay !== FakeInactivityTimer.#timeoutSeconds * 1000) {
+                return this.#setTimeout.call(globalThis, callback, delay, ...args);
+            }
+
+            this.#callback = callback;
+            return null;
+        };
+    }
+
+    /**
+     * Expire the timer set by the last request, and wait for it to be handled. */
+    async expire() {
+        TestHelpers.verify(this.#callback, 'Expected the inactivity timer to be running.');
+        const callback = this.#callback;
+        this.#callback = null;
+        callback();
+        await new Promise(resolve => { setImmediate(resolve); });
+    }
+
+    [Symbol.dispose]() {
+        globalThis.setTimeout = this.#setTimeout;
+        MarkerEditorConfig.prototype.autoSuspend = this.#autoSuspend;
+        MarkerEditorConfig.prototype.autoSuspendTimeout = this.#autoSuspendTimeout;
+    }
+}
 
 class LifecycleTest extends TestBase {
     constructor() {
@@ -15,6 +68,10 @@ class LifecycleTest extends TestBase {
             this.suspendBlocksRequestsUntilResume,
             this.resumeWhileRunningIsNoOp,
             this.autoSuspendAutoResumesOnRequest,
+            this.autoSuspendKeepsManualSuspend,
+            this.autoSuspendDuringResumeIsSkipped,
+            this.autoSuspendInDetachedModeIsSkipped,
+            this.failedAutoSuspendResumesOnRequest,
             this.resumeWithOnlyHttpsServer,
             this.reloadRestoresService,
             this.restartRestoresService,
@@ -80,6 +137,93 @@ class LifecycleTest extends TestBase {
         await this.#verifyLibraryQueryAvailable('after auto-resume request');
         TestHelpers.verify(GetServerState() === ServerState.Running,
             `Expected server state=${ServerState.Running} after auto-resume, found ${GetServerState()}.`);
+    }
+
+    /**
+     * Ensure the inactivity timer doesn't turn a manual suspend into an auto-suspend, as the
+     * server should stay disconnected from the database until the user resumes it. */
+    async autoSuspendKeepsManualSuspend() {
+        using timer = new FakeInactivityTimer();
+        await this.send(PostCommands.ServerSuspend);
+        await timer.expire();
+        TestHelpers.verify(GetServerState() === ServerState.Suspended,
+            `Expected server state=${ServerState.Suspended} after inactivity, found ${GetServerState()}.`);
+
+        const response = await this.send(PostCommands.GetLibraries, {}, true /*raw*/);
+        await TestHelpers.verifyError(response, 503, 'get_sections while manually suspended');
+
+        const resume = await this.send(PostCommands.ServerResume);
+        TestHelpers.verify(resume?.message === 'Server resumed',
+            `Expected resume to report 'Server resumed', found ${JSON.stringify(resume)}.`);
+        await this.#verifyAutoSuspendsAndResumes(timer);
+    }
+
+    /**
+     * Ensure the inactivity timer doesn't get in the way of a resume that's already in progress. */
+    async autoSuspendDuringResumeIsSkipped() {
+        using timer = new FakeInactivityTimer();
+        await this.send(PostCommands.ServerSuspend);
+        setRestartCallback(async () => {
+            await timer.expire();
+            await run();
+        });
+
+        try {
+            const resume = await this.send(PostCommands.ServerResume);
+            TestHelpers.verify(resume?.message === 'Server resumed',
+                `Expected resume to report 'Server resumed', found ${JSON.stringify(resume)}.`);
+        } finally {
+            setRestartCallback(run);
+        }
+
+        TestHelpers.verify(GetServerState() === ServerState.Running,
+            `Expected server state=${ServerState.Running} after resume, found ${GetServerState()}.`);
+        await this.#verifyLibraryQueryAvailable('after resume');
+        await this.#verifyAutoSuspendsAndResumes(timer);
+    }
+
+    /**
+     * Ensure the server isn't marked as suspended when auto-suspend is skipped due to an active detached session. */
+    async autoSuspendInDetachedModeIsSkipped() {
+        using timer = new FakeInactivityTimer();
+        await this.send(PostCommands.DetachedStart);
+        try {
+            await timer.expire();
+            TestHelpers.verify(GetServerState() === ServerState.Running,
+                `Expected server state=${ServerState.Running} after skipped auto-suspend, found ${GetServerState()}.`);
+
+            const status = await this.send(PostCommands.DetachedStatus);
+            TestHelpers.verify(status.active, 'Expected detached mode to remain active after skipped auto-suspend.');
+        } finally {
+            await this.send(PostCommands.DetachedDiscard);
+        }
+
+        await this.#waitForRunningState();
+        await this.#verifyLibraryQueryAvailable('after leaving detached mode');
+        await this.#verifyAutoSuspendsAndResumes(timer);
+    }
+
+    /**
+     * Ensure the next request brings the server back if something goes wrong after it starts to
+     * auto-suspend, since part of it might already be closed. */
+    async failedAutoSuspendResumesOnRequest() {
+        using timer = new FakeInactivityTimer();
+        await this.#verifyLibraryQueryAvailable('before auto-suspend');
+
+        const close = MarkerBackupManager.Close;
+        MarkerBackupManager.Close = () => { throw new Error('Test failure'); };
+
+        try {
+            using _expectFailure = new ExpectLog(ConsoleLog.Level.Error);
+            await timer.expire();
+        } finally {
+            MarkerBackupManager.Close = close; // eslint-disable-line require-atomic-updates
+        }
+
+        await this.#verifyLibraryQueryAvailable('after failed auto-suspend');
+        TestHelpers.verify(GetServerState() === ServerState.Running,
+            `Expected server state=${ServerState.Running} after failed auto-suspend, found ${GetServerState()}.`);
+        await this.#verifyAutoSuspendsAndResumes(timer);
     }
 
     /**
@@ -285,6 +429,19 @@ class LifecycleTest extends TestBase {
         const libraries = await this.send(PostCommands.GetLibraries);
         TestHelpers.verify(libraries instanceof Array && libraries.length === 2,
             `Expected get_sections to succeed ${context}, found ${JSON.stringify(libraries)}.`);
+    }
+
+    /**
+     * Verify that the server suspends due to inactivity, and is resumed by the next request.
+     * @param {FakeInactivityTimer} timer */
+    async #verifyAutoSuspendsAndResumes(timer) {
+        await timer.expire();
+        TestHelpers.verify(GetServerState() === ServerState.AutoSuspended,
+            `Expected server state=${ServerState.AutoSuspended} after inactivity, found ${GetServerState()}.`);
+
+        await this.#verifyLibraryQueryAvailable('after auto-suspend');
+        TestHelpers.verify(GetServerState() === ServerState.Running,
+            `Expected server state=${ServerState.Running} after auto-resume, found ${GetServerState()}.`);
     }
 
     /**

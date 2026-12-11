@@ -8,7 +8,6 @@ import { ConsoleLog, ContextualLog } from '../Shared/ConsoleLog.js';
 
 export { isBinary, testFfmpeg, testHostPort } from './RuntimeChecks.js';
 import { ServerEventHandler, ServerEvents, waitForServerEvent } from './ServerEvents.js';
-import { ServerState, SetServerState } from './ServerState.js';
 import { Config } from './Config/MarkerEditorConfig.js';
 import { redactSecrets } from './Config/LogRedaction.js';
 import ServerError from './ServerError.js';
@@ -109,10 +108,7 @@ export function sendCompressedData(res, status, data, typeString, cacheAge=0) {
 let autoSuspendTimeout = null;
 function autoSuspend() {
     Log.info('Auto-suspending server due to inactivity');
-    waitForServerEvent(ServerEvents.AutoSuspend).then(() => {
-        Log.info('Server auto-suspend event completed, setting server state to AutoSuspended');
-        SetServerState(ServerState.AutoSuspended);
-    }).catch(err => {
+    waitForServerEvent(ServerEvents.AutoSuspend).catch(err => {
         Log.error('Error while waiting for AutoSuspend event:', err);
     });
 }

@@ -204,6 +204,13 @@ async function userSuspend(res, autoSuspend=false) {
     Log.verbose('Attempting to pause the server');
     await waitForStable();
 
+    // The user expects a manual suspend to last until they resume it themselves. This also covers being in the
+    // middle of a resume/reload, which we don't want to interrupt.
+    if (autoSuspend && [ServerState.Suspended, ServerState.AutoSuspended].includes(GetServerState())) {
+        Log.verbose('Server is already suspended. Skipping auto-suspend.');
+        return false;
+    }
+
     if (DetachedSession?.active() || DetachedSession?.starting()) {
         const message = DetachedSession.starting() ?
             'Cannot suspend server while detached mode is starting.' :
@@ -216,7 +223,8 @@ async function userSuspend(res, autoSuspend=false) {
         throw new ServerError(message, 409, true /*expected*/);
     }
 
-    SetServerState(ServerState.Suspended);
+    // Set this before cleaning up so that the next request resumes the server even if auto-suspend fails partway through.
+    SetServerState(autoSuspend ? ServerState.AutoSuspended : ServerState.Suspended);
     cleanupForShutdown(false /*fullShutdown*/, false /*resetConfig*/);
     Log.info('Server successfully suspended.');
 
@@ -338,14 +346,10 @@ ServerEventHandler.on(ServerEvents.SoftRestart, (response, data, resolve) => {
 });
 
 ServerEventHandler.on(ServerEvents.AutoSuspend, (resolve) => {
-    // It's fine to just go through the normal suspend process, we just need to set the right state afterwards.
     userSuspend(undefined, true /*autoSuspend*/).then((suspended) => {
-        if (!suspended) {
-            return;
+        if (suspended) {
+            Log.info('Server auto-suspended due to inactivity.');
         }
-
-        SetServerState(ServerState.AutoSuspended);
-        Log.info('Server auto-suspended due to inactivity.');
     }).catch(err => {
         Log.error(err.message, 'Auto-suspend failed');
     }).finally(() => {
