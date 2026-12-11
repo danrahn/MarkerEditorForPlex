@@ -409,7 +409,7 @@ class DetachedModeManager {
             const episode = conflict.episodeIndex === null ? '' :
                 ` - S${pad0(conflict.seasonIndex || 0, 2)}E${pad0(conflict.episodeIndex || 0, 2)}` +
                 (conflict.episodeTitle ? ` (${conflict.episodeTitle})` : '');
-            list.appendChild($li({}, `${conflict.sectionName}: ${conflict.mediaTitle}${episode}`));
+            list.appendChild($append($li(), `${conflict.sectionName}: ${conflict.mediaTitle}${episode}`));
         }
 
         const select = $select('detachedConflictResolution', async (e) => {
@@ -482,7 +482,7 @@ class DetachedModeManager {
         const sectionContainer = $append(
             $div({ class : 'detachedPendingSection' }),
             $hr(),
-            $h(3, section.sectionName));
+            $append($h(3), section.sectionName));
 
         for (const media of section.media) {
             sectionContainer.appendChild(this.#buildPendingMedia(section, media));
@@ -501,7 +501,7 @@ class DetachedModeManager {
 
         const mediaContainer = $append(
             $div({ class : 'detachedPendingMedia' }),
-            $h(4, mediaTitle, { class : 'detachedPendingMediaTitle' }));
+            $append($h(4, null, { class : 'detachedPendingMediaTitle' }), mediaTitle));
 
         const table = $table({ class : 'markerTable detachedPendingTable' });
         table.appendChild(this.#buildPendingTableHeader(section.sectionType));
@@ -537,19 +537,19 @@ class DetachedModeManager {
      * @param {DetachedPendingChange} change */
     #buildPendingTableRow(sectionType, change) {
         const row = $tr({ id : `detachedPendingRow_${change.markerId}_${change.operation}` });
-        const operation = $span(this.#operationLabel(change.operation));
+        const operation = $textSpan(this.#operationLabel(change.operation));
         if (change.operation === 'edit' && change.oldStart !== null) {
             const typeChange = change.oldMarkerType && change.oldMarkerType !== change.markerType ?
                 `${markerTypeName(change.oldMarkerType)}, ` :
                 '';
             Tooltip.setTooltip(operation,
-                `Previously: ${typeChange}${msToHms(change.oldStart)} - ` +
-                `${msToHms(change.oldEnd)}`,
+                $textSpan(`Previously: ${typeChange}${msToHms(change.oldStart)} - ` +
+                    `${msToHms(change.oldEnd)}`),
                 { textSize : TooltipTextSize.Smaller });
         }
 
         row.appendChild($td(operation));
-        row.appendChild($td(markerTypeName(change.markerType)));
+        row.appendChild($append($td(), markerTypeName(change.markerType)));
 
         if (sectionType === SectionType.TV) {
             row.appendChild($td(this.#episodeCode(change), { class : 'centeredColumn' }));
@@ -592,7 +592,7 @@ class DetachedModeManager {
         const episode = pad0(change.episodeIndex || 0, 2);
         const code = $span(`S${season}E${episode}`, { class : 'detachedPendingEpisodeCode' });
         if (change.episodeTitle) {
-            Tooltip.setTooltip(code, change.episodeTitle, { textSize : TooltipTextSize.Smaller });
+            Tooltip.setTooltip(code, $textSpan(change.episodeTitle), { textSize : TooltipTextSize.Smaller });
         }
 
         return code;

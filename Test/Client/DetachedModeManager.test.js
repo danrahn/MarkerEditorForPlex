@@ -1,5 +1,7 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
+import { $span } from '../../Client/Script/HtmlHelpers.js';
+
 /**
  * Tests for the DetachedModeManager. The manager has many UI/DOM dependencies, so the bulk of
  * these tests focus on the basic lifecycle of the singleton and interaction with the server-side commands.
@@ -413,6 +415,86 @@ describe('DetachedModeManager (overlay)', () => {
 
         updated.querySelector('#commitDetachedButton').click();
         expect(detachedCommit).toHaveBeenCalledExactlyOnceWith('merge');
+    });
+
+    /**
+     * Return text that should be displayed verbatim, but is parsed as an element (and entities) if it's treated as HTML.
+     * @param {string} name */
+    const markup = name => `<img class="injected" src="x"> &lt;${name}&gt;`;
+
+    /**
+     * Verify that the given element displays the exact text given, without any of it being parsed as HTML.
+     * @param {HTMLElement} element
+     * @param {string} text */
+    function expectPlainText(element, text) {
+        expect(element.querySelector('.injected')).toBeNull();
+        expect(element.textContent).toBe(text);
+    }
+
+    /**
+     * Retrieve the tooltip of the given element, as it's built when it's shown.
+     * @param {HTMLElement} target
+     * @returns {Promise<HTMLElement>} */
+    async function tooltipFor(target) {
+        const { default : Tooltip } = await import('../../Client/Script/Tooltip.js');
+        const tooltip = Tooltip.setTooltip.mock.calls.find(call => call[0] === target)[1];
+        return typeof tooltip === 'string' ? $span(tooltip) : tooltip; // See Tooltip.showTooltip
+    }
+
+    it('displays library and media titles as plain text', async () => {
+        const preview = previewWith([pendingAdd]);
+        preview.pendingChanges[0].sectionName = markup('TV');
+        preview.pendingChanges[0].media[0].mediaTitle = markup('Show');
+        detachedCommitPreview.mockResolvedValue(preview);
+
+        const content = await openOverlay(false /*includePreview*/);
+        expectPlainText(content.querySelector('.detachedPendingSection h3'), markup('TV'));
+        expectPlainText(content.querySelector('.detachedPendingMediaTitle'), markup('Show'));
+    });
+
+    it('displays movie titles with a year as plain text', async () => {
+        const preview = previewWith([{ ...pendingAdd, sectionType : 1 }]);
+        preview.pendingChanges[0].sectionType = 1;
+        Object.assign(preview.pendingChanges[0].media[0], { mediaTitle : markup('Movie'), mediaYear : 2000 });
+        detachedCommitPreview.mockResolvedValue(preview);
+
+        const content = await openOverlay(false /*includePreview*/);
+        expectPlainText(content.querySelector('.detachedPendingMediaTitle'), `${markup('Movie')} (2000)`);
+    });
+
+    it('displays conflicting items as plain text', async () => {
+        detachedCommitPreview.mockResolvedValue(previewWith([pendingAdd], [{
+            ...conflict, sectionName : markup('TV'), mediaTitle : markup('Show'), episodeTitle : markup('Pilot') }]));
+
+        const content = await openOverlay(true /*includePreview*/);
+        expectPlainText(
+            content.querySelector('.detachedConflictList li'),
+            `${markup('TV')}: ${markup('Show')} - S01E01 (${markup('Pilot')})`);
+    });
+
+    it('displays episode titles as plain text', async () => {
+        detachedCommitPreview.mockResolvedValue(previewWith([{ ...pendingAdd, episodeTitle : markup('Pilot') }]));
+
+        const content = await openOverlay(false /*includePreview*/);
+        expectPlainText(await tooltipFor(content.querySelector('.detachedPendingEpisodeCode')), markup('Pilot'));
+    });
+
+    it('displays unknown operations and marker types as plain text', async () => {
+        detachedCommitPreview.mockResolvedValue(previewWith([
+            {
+                ...pendingAdd, operation : 'edit', markerType : markup('new'),
+                oldMarkerType : markup('old'), oldStart : 2000, oldEnd : 5000,
+            },
+            { ...pendingAdd, operation : markup('operation') },
+        ]));
+
+        const content = await openOverlay(false /*includePreview*/);
+        const [edited, unknown] = content.querySelectorAll('.detachedPendingTable tbody tr');
+        expectPlainText(edited.children[1], markup('new'));
+        expectPlainText(
+            await tooltipFor(edited.children[0].firstElementChild),
+            `Previously: ${markup('old')}, 00:02.000 - 00:05.000`);
+        expectPlainText(unknown.children[0], markup('operation'));
     });
 });
 
