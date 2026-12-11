@@ -1698,8 +1698,13 @@ ORDER BY id DESC;`;
         /** @type {{ marker: RawMarkerData, oldAction: MarkerAction}[]} */
         let restoredList = [];
 
+        // Merging can give multiple actions the same timings, but we only restore the one that isn't ignored.
+        const ignoredActions = new Set(markerData.ignoredActions);
+        const getOldActions = marker => toRestore[marker.parent_id].filter(
+            a => a.start === marker.start && a.end === marker.end && !ignoredActions.has(a));
+
         for (const newMarker of newMarkers) {
-            const oldAction = toRestore[newMarker.parent_id].filter(a => a.start === newMarker.start && a.end === newMarker.end);
+            const oldAction = getOldActions(newMarker);
             if (oldAction.length !== 1) {
                 Log.warn(`Unable to match new marker against old marker action, some things may be out of sync.`);
                 continue;
@@ -1722,7 +1727,7 @@ ORDER BY id DESC;`;
 
         // Essentially the same loop as above, but separate to distinguish between newly added and existing markers
         for (const ignoredMarker of ignoredMarkers) {
-            let oldAction = toRestore[ignoredMarker.parent_id].filter(a => a.start === ignoredMarker.start && a.end === ignoredMarker.end);
+            let oldAction = getOldActions(ignoredMarker);
             if (oldAction.length !== 1) {
                 Log.warn(`Unable to match identical marker against old marker action, some things may be out of sync.`);
                 continue;

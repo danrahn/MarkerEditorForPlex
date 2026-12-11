@@ -1178,6 +1178,14 @@ ORDER BY e.\`index\` ASC;`;
                 lastAction = action;
             }
 
+            existingMarkers[baseItemId] ??= [];
+            if (resolveType === MarkerConflictResolution.Merge) {
+                // If existing markers overlap each other, merging an action can also change existing markers that the action
+                // itself doesn't overlap. Save identical actions for last, so we know whether the marker they match still exists.
+                const isIdentical = a => existingMarkers[baseItemId].some(m => a.start === m.start && a.end === m.end);
+                markerActions.sort((a, b) => isIdentical(a) - isIdentical(b));
+            }
+
             // Second loop for overlap with existing markers.
             for (const action of markerActions) {
                 if (ignoredActions.has(action)) {
@@ -1188,7 +1196,6 @@ ORDER BY e.\`index\` ASC;`;
                 const getOverlapping = m => action.start <= m.start ? action.end >= m.start : action.start <= m.end;
 
                 ++potentialRestores;
-                existingMarkers[baseItemId] ??= [];
 
                 // Now check for overlap with existing markers.
                 const overlappingMarkers = existingMarkers[baseItemId].filter(getOverlapping);
@@ -1215,36 +1222,17 @@ ORDER BY e.\`index\` ASC;`;
                     continue;
                 }
 
+                if (resolveType === MarkerConflictResolution.Merge && overlappingMarkers.length > 0) {
+                    this.#mergeIntoExisting(action, existingMarkers[baseItemId], toModify, toDelete);
+                    ignoredActions.add(action);
+                    continue;
+                }
+
                 for (const overlappingMarker of overlappingMarkers) {
                     switch (resolveType) {
                         case MarkerConflictResolution.Ignore:
                             ignoredActions.add(action);
                             continue;
-                        case MarkerConflictResolution.Merge:
-                        {
-                            let newModified = null;
-                            if (action.modified_at !== null || action.recorded_at !== null || overlappingMarker.modified_date !== null) {
-                                newModified = Math.max(
-                                    action.modified_at || action.recorded_at || 0,
-                                    overlappingMarker.modified_date || 0)
-                                    || null;
-                            }
-
-                            toModify[overlappingMarker.id] = {
-                                marker : overlappingMarker.getRaw(),
-                                newData : {
-                                    newStart    : Math.min(action.start, overlappingMarker.start),
-                                    newEnd      : Math.max(action.end, overlappingMarker.end),
-                                    newType     : action.marker_type ===
-                                                    MarkerType.Credits ? MarkerType.Credits : overlappingMarker.marker_type,
-                                    newFinal    : overlappingMarker.final || action.final,
-                                    newModified : newModified,
-                                }
-                            };
-
-                            ignoredActions.add(action);
-                            continue;
-                        }
                         case MarkerConflictResolution.Overwrite:
                         {
                             // Delete. However, potentially change the action type if the overlapping marker is a
@@ -1385,6 +1373,60 @@ ORDER BY e.\`index\` ASC;`;
             deletedMarkers : toDelete,
             modifiedMarkers : Object.values(toModify),
             ignoredActions  : Array.from(ignoredActions)
+        };
+    }
+
+    /**
+     * Merge the given action and all existing markers that overlap it into a single existing marker.
+     * The existing markers might have already been changed by a previous merge.
+     * @param {MarkerAction} action An action that overlaps at least one of the given markers.
+     * @param {TrimmedMarker[]} markers All markers for the action's base item. Updated in-place.
+     * @param {{[id: number]: ModifiedMarkerDetails}} toModify Map of markers to modify. Updated in-place.
+     * @param {RawMarkerData[]} toDelete List of markers to delete. Updated in-place. */
+    #mergeIntoExisting(action, markers, toModify, toDelete) {
+        const range = { start : action.start, end : action.end };
+        /** @type {(m: TrimmedMarker) => boolean} */
+        const getOverlapping = m => range.start <= m.start ? range.end >= m.start : range.start <= m.end;
+
+        /** @type {TrimmedMarker[]} */
+        let overlapping = [];
+        let overlapCount;
+        do {
+            // Extending the range might result in it overlapping additional markers, so try again until nothing changes.
+            overlapCount = overlapping.length;
+            overlapping = markers.filter(getOverlapping);
+            range.start = Math.min(range.start, ...overlapping.map(m => m.start));
+            range.end = Math.max(range.end, ...overlapping.map(m => m.end));
+        } while (overlapping.length !== overlapCount);
+
+        // Keep the first marker, and delete the rest.
+        const [merged, ...absorbed] = overlapping.sort((a, b) => a.start - b.start);
+        for (const marker of absorbed) {
+            toDelete.push(marker.getRaw());
+            delete toModify[marker.id];
+            markers.splice(markers.indexOf(marker), 1 /*deleteCount*/);
+        }
+
+        // Credits/final takes precedence over intro/non-final. Only credits can be final.
+        const credits = [action, ...overlapping].filter(m => m.marker_type === MarkerType.Credits);
+        merged.start = range.start;
+        merged.end = range.end;
+        merged.marker_type = credits.length > 0 ? MarkerType.Credits : merged.marker_type;
+        merged.final = credits.some(m => m.final) ? 1 : 0;
+        merged.modified_date = Math.max(
+            action.modified_at || action.recorded_at || 0,
+            ...overlapping.map(m => m.modified_date || 0))
+            || null;
+
+        toModify[merged.id] = {
+            marker : merged.getRaw(),
+            newData : {
+                newStart    : merged.start,
+                newEnd      : merged.end,
+                newType     : merged.marker_type,
+                newFinal    : merged.final,
+                newModified : merged.modified_date,
+            }
         };
     }
 

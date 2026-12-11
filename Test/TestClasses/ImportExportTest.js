@@ -54,6 +54,13 @@ class ImportExportTest extends TestBase {
             this.identicalIgnoreImportKeepsOverlappingMarkers,
             this.importChainedOverlapIgnore,
             this.importChainedOverlapMerge,
+            this.mergeImportMultipleIntoOne,
+            this.mergeImportSpansMultiple,
+            this.mergeImportChains,
+            this.mergeImportTouching,
+            this.mergeImportContained,
+            this.mergeImportIdentical,
+            this.mergeImportMarkerTypes,
             this.importWritesExtraData,
             this.importUnknownResolveTypeRejected,
             this.importSkipsNonNumericTimestamps,
@@ -514,6 +521,217 @@ class ImportExportTest extends TestBase {
         TestHelpers.verify(markers.length === 1, `Expected 1 marker after import, found ${markers.length}.`);
         TestHelpers.verify(markers[0].start === 0 && markers[0].end === 30000,
             `Unexpected merged marker ${markers[0].start}-${markers[0].end}`);
+    }
+
+    /**
+     * Multiple imported markers that overlap the same existing marker should all be part of the merged marker. */
+    async mergeImportMultipleIntoOne() {
+        await this.#verifyMergeImport({
+            existing : [['intro', 20000, 30000]],
+            imported : [['intro', 10000, 22000], ['intro', 28000, 40000]],
+            expected : [['intro', 10000, 40000, 0]],
+            result : { modified : 1, ignored : 2 },
+        });
+    }
+
+    /**
+     * Existing markers that overlap the same imported marker should be merged into a single marker. */
+    async mergeImportSpansMultiple() {
+        await this.#verifyMergeImport({
+            existing : [['intro', 0, 10000], ['intro', 20000, 30000]],
+            imported : [['intro', 5000, 25000]],
+            expected : [['intro', 0, 30000, 0]],
+            result : { deleted : 1, modified : 1, ignored : 1 },
+        });
+
+        // Multiple imported markers that each overlap multiple existing markers, with unrelated markers on both sides.
+        await this.#verifyMergeImport({
+            existing : [
+                ['intro', 0, 1000],
+                ['intro', 10000, 20000], ['intro', 30000, 40000], ['intro', 50000, 60000],
+                ['intro', 100000, 110000]],
+            imported : [['intro', 15000, 35000], ['intro', 38000, 55000], ['intro', 58000, 70000], ['intro', 80000, 90000]],
+            expected : [['intro', 0, 1000, 0], ['intro', 10000, 70000, 1], ['intro', 80000, 90000], ['intro', 100000, 110000, 4]],
+            result : { added : 1, deleted : 2, modified : 1, ignored : 3 },
+        });
+    }
+
+    /**
+     * Plex can create markers that overlap each other. If a merge extends one of them, the other
+     * ones should be included in the merge as well, regardless of which one the imported marker overlaps. */
+    async mergeImportChains() {
+        const existing = [['intro', 10000, 20000], ['credits', 18000, 40000], ['intro', 40000, 50000], ['intro', 60000, 70000]];
+        await this.#verifyMergeImport({
+            existing : existing,
+            imported : [['intro', 5000, 12000]],
+            expected : [['credits', 5000, 50000, 0], ['intro', 60000, 70000, 3]],
+            result : { deleted : 2, modified : 1, ignored : 1 },
+        });
+
+        await this.#verifyMergeImport({
+            existing : existing,
+            imported : [['intro', 48000, 55000]],
+            expected : [['credits', 10000, 55000, 0], ['intro', 60000, 70000, 3]],
+            result : { deleted : 2, modified : 1, ignored : 1 },
+        });
+    }
+
+    /**
+     * Markers can't start at the same time that another one ends, so they should also be merged. */
+    async mergeImportTouching() {
+        await this.#verifyMergeImport({
+            existing : [['intro', 0, 10000], ['intro', 20000, 30000]],
+            imported : [['intro', 10000, 20000]],
+            expected : [['intro', 0, 30000, 0]],
+            result : { deleted : 1, modified : 1, ignored : 1 },
+        });
+    }
+
+    /**
+     * Merging shouldn't shorten anything if one marker fully contains the other. */
+    async mergeImportContained() {
+        await this.#verifyMergeImport({
+            existing : [['intro', 0, 50000]],
+            imported : [['intro', 10000, 20000], ['intro', 30000, 40000]],
+            expected : [['intro', 0, 50000, 0]],
+            result : { modified : 1, ignored : 2 },
+        });
+
+        await this.#verifyMergeImport({
+            existing : [['intro', 10000, 20000], ['intro', 30000, 40000]],
+            imported : [['intro', 0, 50000]],
+            expected : [['intro', 0, 50000, 0]],
+            result : { deleted : 1, modified : 1, ignored : 1 },
+        });
+    }
+
+    /**
+     * An imported marker that's identical to an existing marker should leave the existing marker alone,
+     * unless the existing marker has to be merged with something else. */
+    async mergeImportIdentical() {
+        await this.#verifyMergeImport({
+            existing : [['intro', 10000, 20000], ['intro', 30000, 40000]],
+            imported : [['intro', 10000, 20000], ['intro', 35000, 50000]],
+            expected : [['intro', 10000, 20000, 0], ['intro', 30000, 50000, 1]],
+            result : { identical : 1, modified : 1, ignored : 1 },
+        });
+
+        // Existing markers already overlap, and the last imported marker is identical to the marker that's deleted.
+        await this.#verifyMergeImport({
+            existing : [['intro', 10000, 20000], ['intro', 18000, 40000]],
+            imported : [['intro', 5000, 12000], ['intro', 18000, 40000]],
+            expected : [['intro', 5000, 40000, 0]],
+            result : { deleted : 1, modified : 1, ignored : 2 },
+        });
+
+        // Same as above, but the first imported marker is identical to the marker that's extended.
+        await this.#verifyMergeImport({
+            existing : [['intro', 10000, 20000], ['intro', 18000, 40000]],
+            imported : [['intro', 10000, 20000], ['intro', 30000, 50000]],
+            expected : [['intro', 10000, 50000, 0]],
+            result : { deleted : 1, modified : 1, ignored : 2 },
+        });
+    }
+
+    /**
+     * A merged marker should be a (final) credits marker if any of the markers that are part of the merge are. */
+    async mergeImportMarkerTypes() {
+        const verifyType = (existing, imported, expected) => this.#verifyMergeImport({
+            existing : existing,
+            imported : imported,
+            expected : [expected],
+            result : { deleted : existing.length - 1, modified : 1, ignored : imported.length }
+        });
+
+        // Existing, imported, expected
+        await verifyType([['intro', 10000, 20000]], [['credits', 15000, 30000]], ['credits', 10000, 30000, 0]);
+        await verifyType([['credits', 10000, 20000]], [['intro', 15000, 30000]], ['credits', 10000, 30000, 0]);
+        await verifyType([['commercial', 10000, 20000]], [['intro', 15000, 30000]], ['commercial', 10000, 30000, 0]);
+        await verifyType([['commercial', 10000, 20000]], [['credits', 15000, 30000]], ['credits', 10000, 30000, 0]);
+        await verifyType([['commercial', 10000, 20000]], [['credits', 15000, 30000, 1]], ['credits', 10000, 30000, 0, 1]);
+        await verifyType(
+            [['intro', 10000, 20000], ['commercial', 30000, 40000]], [['credits', 15000, 35000]], ['credits', 10000, 40000, 0]);
+        await verifyType(
+            [['intro', 10000, 20000], ['credits', 30000, 40000, 1]], [['commercial', 15000, 35000]], ['credits', 10000, 40000, 0, 1]);
+        await verifyType(
+            [['credits', 20000, 30000]], [['intro', 10000, 22000], ['credits', 28000, 40000, 1]], ['credits', 10000, 40000, 0, 1]);
+        await verifyType(
+            [['intro', 20000, 30000]], [['credits', 10000, 22000], ['intro', 28000, 40000]], ['credits', 10000, 40000, 0]);
+    }
+
+    /**
+     * Import markers with the merge resolution into an episode with the given existing markers, verifying the resulting
+     * markers and the changes added to the backup database. The order of the imported markers shouldn't matter.
+     * @typedef {[type: string, start: number, end: number, final: number?]} TestMarker
+     * @param {object} testCase
+     * @param {TestMarker[]} testCase.existing Existing markers, sorted by start time.
+     * @param {TestMarker[]} testCase.imported Markers to import.
+     * @param {[type: string, start: number, end: number, originalIndex: number?, final: number?][]} testCase.expected
+     * Expected markers after the import. originalIndex is the index of the marker in `existing`, or undefined if it's new.
+     * @param {object} testCase.result Expected import result. Missing fields are expected to be 0. */
+    async #verifyMergeImport({ existing, imported, expected, result }) {
+        // Doesn't have any markers by default
+        const episodeId = TestBase.DefaultMetadata.Show1.Season2.Episode1.Id;
+        for (const markers of [imported, [...imported].reverse()]) {
+            const ids = existing.map(([type, start, end, final], index) => {
+                this.testDb.run(`INSERT INTO taggings
+                    (metadata_item_id, tag_id, \`index\`, text, time_offset, end_time_offset, thumb_url, created_at, extra_data)
+                    VALUES (?, 1, ?, ?, ?, ?, '', (strftime('%s','now')), ?);`,
+                [episodeId, index, type, start, end, ExtraData.get(type, final)]);
+                return this.testDb.get('SELECT MAX(id) AS id FROM taggings;').id;
+            });
+
+            // Exported commercials have an empty extra_data
+            const importResult = await this.#importInternal(
+                markers.map(([type, start, end, final]) => [type, start, end, undefined, 1000, ExtraData.get(type, final) ?? '', '6']),
+                1 /*sectionId*/,
+                MarkerConflictResolution.Merge);
+
+            const testCase = JSON.stringify({ existing : existing, imported : markers });
+            const verifyEqual = (actual, expectedValue, message) => {
+                actual = JSON.stringify(actual);
+                expectedValue = JSON.stringify(expectedValue);
+                TestHelpers.verify(actual === expectedValue,
+                    `Expected ${message} to be ${expectedValue}, found ${actual}. Test case: ${testCase}`);
+            };
+
+            verifyEqual(importResult, { added : 0, identical : 0, deleted : 0, modified : 0, ignored : 0, ...result }, 'import result');
+
+            // Plex database. Indexes should also be contiguous and in order.
+            const rows = this.testDb.all(`SELECT id, \`index\`, text, time_offset, end_time_offset, extra_data
+                FROM taggings WHERE metadata_item_id=? AND tag_id=1 ORDER BY time_offset ASC;`, [episodeId]);
+            verifyEqual(
+                rows.map(row => [row.text, row.time_offset, row.end_time_offset, row.index, row.extra_data]),
+                expected.map(([type, start, end, _, final], index) => [type, start, end, index, ExtraData.get(type, final)]),
+                'markers after merge');
+            verifyEqual(
+                rows.map(row => ids.indexOf(row.id)),
+                expected.map(([,,, originalIndex]) => originalIndex ?? -1),
+                'original indexes of merged markers');
+
+            // Backup database. Existing markers should have a single edit or delete if they were changed, otherwise nothing at all.
+            const actions = this.backupDb.all(
+                'SELECT op, marker_id, marker_type, final, start, end, old_start, old_end FROM actions WHERE parent_id=?;', [episodeId]);
+            for (const [index, [type, start, end, final]] of existing.entries()) {
+                const expectedActions = [];
+                const merged = expected.find(([,,, originalIndex]) => originalIndex === index);
+                if (!merged) {
+                    expectedActions.push([3 /*Delete*/, type, final ?? 0, start, end, null, null]);
+                } else if (markers.some(m => m[1] <= merged[2] && m[2] >= merged[1] && !(m[1] === start && m[2] === end))) {
+                    expectedActions.push([2 /*Edit*/, merged[0], merged[4] ?? 0, merged[1], merged[2], start, end]);
+                }
+
+                verifyEqual(
+                    actions.filter(a => a.marker_id === ids[index])
+                        .map(a => [a.op, a.marker_type, a.final, a.start, a.end, a.old_start, a.old_end]),
+                    expectedActions,
+                    `actions for existing marker ${index}`);
+            }
+
+            this.testDb.run('DELETE FROM taggings WHERE metadata_item_id=? AND tag_id=1;', [episodeId]);
+            this.backupDb.run('DELETE FROM actions WHERE parent_id=?;', [episodeId]);
+            await this.#cleanup();
+        }
     }
 
     /**

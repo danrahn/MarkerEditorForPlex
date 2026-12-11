@@ -19,6 +19,10 @@ class PurgeTest extends TestBase {
             this.ignorePurgedEpisodeMarkerTest,
             this.allPurgesMovieTest,
             this.restorePurgesWithMergeConflictTest,
+            this.restorePurgesMergeMultipleIntoOneTest,
+            this.restorePurgesMergeSpansMultipleTest,
+            this.restorePurgesMergeIdenticalTest,
+            this.restorePurgesMergeSameTimingsTest,
             this.restorePurgesWithIgnoreConflictTest,
             this.restorePurgesWithRedeleteTest,
             this.purgeOfEditedMarkerTest,
@@ -219,6 +223,128 @@ class PurgeTest extends TestBase {
         const purges = await this.send(PostCommands.PurgeCheck, { id : episode.Id });
         TestHelpers.verify(purges.length === 0,
             `Expected merged marker to clear purge_check, found ${purges.length} entries.`);
+    }
+
+    /**
+     * Restoring multiple purged markers that overlap the same existing marker shouldn't drop any of them. */
+    async restorePurgesMergeMultipleIntoOneTest() {
+        const episode = TestBase.DefaultMetadata.Show1.Season1.Episode1;
+        const purged = [
+            await this.#createPurgedMarker(episode.Id, 10000, 22000),
+            await this.#createPurgedMarker(episode.Id, 28000, 40000)];
+        const existing = [await this.addMarker(episode.Id, 20000, 30000)];
+
+        await this.#verifyMergeRestore(episode.Id, purged, existing, 10000, 40000);
+    }
+
+    /**
+     * Restoring a purged marker that overlaps multiple existing markers should result in a single marker. */
+    async restorePurgesMergeSpansMultipleTest() {
+        const episode = TestBase.DefaultMetadata.Show1.Season1.Episode1;
+        const purged = [await this.#createPurgedMarker(episode.Id, 5000, 25000)];
+        const existing = [
+            await this.addMarker(episode.Id, 0, 10000),
+            await this.addMarker(episode.Id, 20000, 30000)];
+
+        await this.#verifyMergeRestore(episode.Id, purged, existing, 0, 30000);
+    }
+
+    /**
+     * If a purged marker is identical to an existing marker, but that existing marker is merged with
+     * something else, the purged marker should be ignored instead of restored by a marker that has changed. */
+    async restorePurgesMergeIdenticalTest() {
+        const episode = TestBase.DefaultMetadata.Show1.Season1.Episode1;
+        const purged = [
+            await this.#createPurgedMarker(episode.Id, 10000, 20000),
+            await this.#createPurgedMarker(episode.Id, 30000, 50000)];
+
+        // Plex can create markers that overlap each other
+        const existing = [[10000, 20000], [18000, 40000]].map(([start, end], index) => {
+            this.testDb.run(`INSERT INTO taggings
+                (metadata_item_id, tag_id, \`index\`, text, time_offset, end_time_offset, thumb_url, created_at, extra_data)
+                VALUES (?, 1, ?, 'intro', ?, ?, '', (strftime('%s','now')), 'pv%3Aversion=5');`, [episode.Id, index, start, end]);
+            return { id : this.testDb.get('SELECT MAX(id) AS id FROM taggings;').id, start : start, end : end };
+        });
+
+        await this.send(PostCommands.ServerReload);
+        await this.#verifyMergeRestore(episode.Id, purged, existing, 10000, 50000);
+    }
+
+    /**
+     * If merging purged markers with each other makes one identical to another one that's part of
+     * the merge, make sure we still keep track of what the newly added marker restored. */
+    async restorePurgesMergeSameTimingsTest() {
+        const episode = TestBase.DefaultMetadata.Show1.Season1.Episode1;
+        const purged = [
+            await this.#createPurgedMarker(episode.Id, 10000, 30000),
+            await this.#createPurgedMarker(episode.Id, 10000, 20000)];
+
+        const response = await this.#restorePurges(purged.map(m => m.id), 1, [], false, MarkerConflictResolution.Merge);
+        const newMarkers = response.newMarkers[episode.Id];
+        TestHelpers.verify(newMarkers?.length === 1 && newMarkers[0].start === 10000 && newMarkers[0].end === 30000,
+            `Expected a single new marker from 10000 to 30000, found ${JSON.stringify(newMarkers)}`);
+
+        const restoredIds = purged.map(m => this.#restoredId(m.id)).sort((a, b) => a - b);
+        TestHelpers.verify(restoredIds[0] === -1 && restoredIds[1] === newMarkers[0].id,
+            `Expected one ignored marker and one restored by ${newMarkers[0].id}, found ${restoredIds}`);
+
+        await this.#verifyNoPurges(1, episode.Id);
+        await this.send(PostCommands.ServerReload);
+        await this.#verifyNoPurges(1, episode.Id);
+    }
+
+    /**
+     * Restore the given purged markers, and verify that everything is merged into the first existing
+     * marker, and that the response, databases, and caches agree about what changed.
+     * @param {number} episodeId
+     * @param {{ id: number }[]} purged
+     * @param {{ id: number, start: number, end: number }[]} existing
+     * @param {number} start Expected start of the merged marker.
+     * @param {number} end Expected end of the merged marker. */
+    async #verifyMergeRestore(episodeId, purged, existing, start, end) {
+        const verifyEqual = (actual, expected, message) => {
+            actual = JSON.stringify(actual);
+            expected = JSON.stringify(expected);
+            TestHelpers.verify(actual === expected, `Expected ${message} to be ${expected}, found ${actual}`);
+        };
+
+        const [first, ...rest] = existing;
+        const response = await this.#restorePurges(purged.map(m => m.id), 1, [], false, MarkerConflictResolution.Merge);
+        const responseMarkers = map => (map[episodeId] ?? []).map(m => [m.id, m.start, m.end]);
+        verifyEqual(responseMarkers(response.newMarkers), [], 'new markers');
+        verifyEqual(responseMarkers(response.modifiedMarkers), [[first.id, start, end]], 'modified markers');
+        verifyEqual(responseMarkers(response.deletedMarkers), rest.map(m => [m.id, m.start, m.end]), 'deleted markers');
+        verifyEqual(response.ignoredMarkers, purged.length, 'ignored markers');
+
+        const markers = this.testDb.all(
+            'SELECT id, `index`, time_offset, end_time_offset FROM taggings WHERE metadata_item_id=? AND tag_id=1;', [episodeId]);
+        verifyEqual(markers.map(m => Object.values(m)), [[first.id, 0, start, end]], 'markers after merge');
+
+        const latestAction = id => Object.values(this.backupDb.get(
+            'SELECT op, start, end, old_start, old_end FROM actions WHERE marker_id=? ORDER BY id DESC LIMIT 1;', [id]));
+        verifyEqual(latestAction(first.id), [2 /*Edit*/, start, end, first.start, first.end], 'action for the merged marker');
+        for (const marker of rest) {
+            verifyEqual(latestAction(marker.id), [3 /*Delete*/, marker.start, marker.end, null, null], 'action for a deleted marker');
+        }
+
+        for (const marker of purged) {
+            verifyEqual(this.#restoredId(marker.id), -1, `restored_id of marker ${marker.id}`);
+        }
+
+        // Nothing should change after rebuilding our caches from scratch
+        await this.#verifyNoPurges(1, episodeId);
+        const stats = await this.send(PostCommands.GetStats, { id : 1 });
+        await this.send(PostCommands.ServerReload);
+        await this.#verifyNoPurges(1, episodeId);
+        verifyEqual(stats, await this.send(PostCommands.GetStats, { id : 1 }), 'marker stats');
+    }
+
+    /**
+     * Retrieve what the given purged marker was restored by.
+     * @param {number} markerId
+     * @returns {number} */
+    #restoredId(markerId) {
+        return this.backupDb.get('SELECT restored_id FROM actions WHERE marker_id=? ORDER BY id DESC LIMIT 1;', [markerId]).restored_id;
     }
 
     /**
@@ -896,16 +1022,17 @@ class PurgeTest extends TestBase {
     }
 
     /**
-     * Restore (and/or re-delete) the given purged markers, overwriting any existing markers.
+     * Restore (and/or re-delete) the given purged markers, overwriting any existing markers by default.
      * @param {number[]} restoreIds
      * @param {number} sectionId
      * @param {{ oldId: number, newId: number }[]} [redeleteIds]
-     * @param {boolean} [raw] Whether to return the raw response. */
-    #restorePurges(restoreIds, sectionId, redeleteIds=[], raw=false) {
+     * @param {boolean} [raw] Whether to return the raw response.
+     * @param {number} [resolveType] How to resolve conflicts with existing markers. */
+    #restorePurges(restoreIds, sectionId, redeleteIds=[], raw=false, resolveType=MarkerConflictResolution.Overwrite) {
         return this.sendBody(PostCommands.RestorePurges, {
             restoreInfo : JSON.stringify({ restoreIds, redeleteIds }),
             sectionId : sectionId,
-            resolveType : MarkerConflictResolution.Overwrite,
+            resolveType : resolveType,
         }, raw);
     }
 

@@ -164,7 +164,7 @@ import { MarkerType } from './MarkerType.js';
  * @typedef {Object} BulkRestoreResponse
  * @property {SerializedMarkerDataMap} newMarkers Markers that were added as the result of a bulk restore.
  * @property {SerializedMarkerDataMap} deletedMarkers Existing markers that were deleted during the restoration.
- *                                     Will be empty if MarkerConflictResolution was not Overwrite.
+ *                                     Will be empty if MarkerConflictResolution was Ignore.
  * @property {SerializedMarkerDataMap} modifiedMarkers Existing markers that were adjusted instead of creating a new marker.
  *                                     Will be empty if MarkerConflictResolution was not Merge.
  * @property {number} ignoredMarkers Number of markers we decided to ignore, either because an identical marker already existed,
