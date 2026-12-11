@@ -1,6 +1,7 @@
 import { BackupManager, MarkerBackupManager } from '../../Server/MarkerBackupManager.js';
 import { MarkerEnum, MarkerType } from '../../Shared/MarkerType.js';
 import { MarkerCache } from '../../Server/MarkerCacheManager.js';
+import { MarkerConflictResolution } from '../../Shared/PlexTypes.js';
 import MarkerEditCache from '../../Server/MarkerEditCache.js';
 import { PlexQueries } from '../../Server/PlexQueryManager.js';
 import { PostCommands } from '../../Shared/PostCommands.js';
@@ -29,6 +30,10 @@ class DeleteAllTest extends TestBase {
             this.deleteAllWithoutPurgeCacheTest,
             this.deleteAllWithBackupFailureTest,
             this.deleteAllWithoutExtendedStatsTest,
+            this.deleteAllNewSectionTest,
+            this.deleteAllNonexistentSectionTest,
+            this.deleteAllEditedMarkerTypeTest,
+            this.deleteAllRestoredMarkerTypeTest,
         ];
     }
 
@@ -364,6 +369,162 @@ class DeleteAllTest extends TestBase {
         this.#verifyMarkerCount(TestBase.DefaultMetadata.Show3.Id, 5);
         TestHelpers.verify(this.#backupCount(marker.id) === 1, `Expected marker ${marker.id} to still be in the backup database.`);
         TestHelpers.verify(MarkerEditCache.getUserCreated(marker.id), `Expected marker ${marker.id} to still be user created.`);
+    }
+
+    /**
+     * Nothing should be deleted if the library was created after the server started, since we don't know about it yet. */
+    async deleteAllNewSectionTest() {
+        const movieId = TestBase.DefaultMetadata.Movie2.Id;
+        const movieMarker = await this.addMarker(movieId, 500000, 510000);
+        const showMarker = await this.addMarker(TestBase.DefaultMetadata.Show1.Season1.Episode1.Id, 10000, 20000);
+
+        const sectionId = 4;
+        this.testDb.run(`
+            INSERT INTO library_sections (id, library_id, name,  section_type, uuid)
+            VALUES                       (?,  4,          'New', 1,            'b9f6cfe5-6a5d-4a5c-8f0c-3d0c6d3f6f4e');`, [sectionId]);
+        try {
+            this.testDb.run('UPDATE metadata_items SET library_section_id=? WHERE id=?;', [sectionId, movieId]);
+            await this.#verifyDeleteAllRejected(sectionId);
+            this.#verifyMarkerCount(movieId, 5);
+            TestHelpers.verify(MarkerCache.markerExists(movieMarker.id), `Expected marker ${movieMarker.id} to still be cached.`);
+
+            // It should work once the server knows about the new library.
+            await this.send(PostCommands.ServerReload);
+            /** @type {{ deleted : number, backupDeleted : number, cacheDeleted : number }} */
+            const data = await this.send(PostCommands.Nuke, { sectionId : sectionId, deleteType : MarkerEnum.All });
+            TestHelpers.verify(data.deleted === 5 && data.cacheDeleted === 5 && data.backupDeleted === 0,
+                `Expected 5 deleted markers and no deleted backup entries, found ${JSON.stringify(data)}`);
+            this.#verifyNoMarkers(movieId);
+            this.#verifyMarkerCount(TestBase.DefaultMetadata.Movie3.Id, 1);
+            for (const id of [movieMarker.id, showMarker.id]) {
+                TestHelpers.verify(this.#backupCount(id) === 1, `Expected marker ${id} to still be in the backup database.`);
+            }
+        } finally {
+            this.testDb.run('UPDATE metadata_items SET library_section_id=2 WHERE id=?;', [movieId]);
+            this.testDb.run('DELETE FROM library_sections WHERE id=?;', [sectionId]);
+        }
+    }
+
+    /**
+     * Nothing should be deleted if the library doesn't exist, even if there are still items associated with it. */
+    async deleteAllNonexistentSectionTest() {
+        const movieId = TestBase.DefaultMetadata.Movie2.Id;
+        const marker = await this.addMarker(movieId, 500000, 510000);
+        this.testDb.run('UPDATE metadata_items SET library_section_id=99 WHERE id=?;', [movieId]);
+        try {
+            await this.#verifyDeleteAllRejected(99);
+            const { count } = this.testDb.get('SELECT COUNT(*) AS count FROM taggings WHERE metadata_item_id=?;', [movieId]);
+            TestHelpers.verify(count === 5, `Expected Movie2 to still have 5 markers, found ${count}`);
+            TestHelpers.verify(this.#backupCount(marker.id) === 1, `Expected marker ${marker.id} to still be in the backup database.`);
+        } finally {
+            this.testDb.run('UPDATE metadata_items SET library_section_id=2 WHERE id=?;', [movieId]);
+        }
+    }
+
+    /**
+     * If a marker's type was changed, whether its backup entries are deleted should only depend on its latest type. */
+    async deleteAllEditedMarkerTypeTest() {
+        const show = TestBase.DefaultMetadata.Show1;
+        const episodeId = show.Season1.Episode1.Id;
+
+        let start = 0;
+        const addAndEdit = async (from, to) => {
+            start += 20000;
+            const marker = await this.addMarker(episodeId, start, start + 10000, from);
+            await this.editMarker(marker.id, start, start + 10000, to);
+            return marker.id;
+        };
+
+        const { Intro, Credits } = MarkerType;
+        const toCredits = await addAndEdit(Intro, Credits);
+        const toCreditsDeleted = await addAndEdit(Intro, Credits);
+        const toCreditsLost = await addAndEdit(Intro, Credits);
+        const toIntro = await addAndEdit(Credits, Intro);
+        const toIntroDeleted = await addAndEdit(Credits, Intro);
+        const toIntroLost = await addAndEdit(Credits, Intro);
+
+        await this.send(PostCommands.DeleteMarker, { id : toCreditsDeleted });
+        await this.send(PostCommands.DeleteMarker, { id : toIntroDeleted });
+        this.testDb.run('DELETE FROM taggings WHERE id IN (?, ?);', [toCreditsLost, toIntroLost]);
+        await this.send(PostCommands.ServerReload);
+
+        // Other servers can use the same marker ids for unrelated markers of a different type.
+        const ids = [toCredits, toCreditsDeleted, toCreditsLost, toIntro, toIntroDeleted, toIntroLost];
+        for (const id of ids) {
+            this.backupDb.run(`
+                INSERT INTO actions (op, marker_id, parent_id, season_id, show_id, start, end, created_at, section_uuid, marker_type)
+                SELECT               1,  marker_id, parent_id, season_id, show_id, start, end, created_at, 'other',      ?
+                FROM actions WHERE marker_id=? LIMIT 1;`, [ids.indexOf(id) < 3 ? Intro : Credits, id]);
+        }
+
+        const verifyCounts = async (expected, purged) => {
+            const counts = ids.map(id => this.#backupCount(id));
+            TestHelpers.verify(counts.join() === expected.join(), `Expected backup counts to be [${expected}], found [${counts}]`);
+            const purges = await this.send(PostCommands.AllPurges, { sectionId : 1 });
+            const actual = Object.keys(purges[show.Id]?.[show.Season1.Id]?.[episodeId] ?? {});
+            TestHelpers.verify(actual.join() === purged.join(), `Expected purges to be [${purged}], found [${actual}]`);
+        };
+
+        await verifyCounts([3, 4, 3, 3, 4, 3], [toCreditsLost, toIntroLost]);
+
+        /** @type {{ deleted : number, backupDeleted : number, cacheDeleted : number }} */
+        let data = await this.send(PostCommands.Nuke, { sectionId : 1, deleteType : MarkerEnum.Credits });
+        TestHelpers.verify(data.backupDeleted === 7, `Expected 7 backup entries to be deleted, got ${data.backupDeleted}`);
+        await verifyCounts([1, 1, 1, 3, 4, 3], [toIntroLost]);
+
+        // Nothing should come back after rebuilding everything from scratch.
+        await this.send(PostCommands.ServerReload);
+        await verifyCounts([1, 1, 1, 3, 4, 3], [toIntroLost]);
+        TestHelpers.verify(MarkerEditCache.getUserCreated(toIntro) && MarkerEditCache.getModifiedAt(toIntro) !== null,
+            `Expected marker ${toIntro} to still be user created and modified.`);
+
+        data = await this.send(PostCommands.Nuke, { sectionId : 1, deleteType : MarkerEnum.Intro });
+        TestHelpers.verify(data.backupDeleted === 7, `Expected 7 backup entries to be deleted, got ${data.backupDeleted}`);
+        await this.send(PostCommands.ServerReload);
+        await verifyCounts([1, 1, 1, 1, 1, 1], []);
+    }
+
+    /**
+     * Purged markers that were restored or ignored shouldn't come back, even if the restored marker's type changed. */
+    async deleteAllRestoredMarkerTypeTest() {
+        const episodeId = TestBase.DefaultMetadata.Show1.Season1.Episode1.Id;
+        const restored = await this.addMarker(episodeId, 10000, 20000, MarkerType.Intro);
+        const ignored = await this.addMarker(episodeId, 30000, 40000, MarkerType.Intro);
+        this.testDb.run('DELETE FROM taggings WHERE id IN (?, ?);', [restored.id, ignored.id]);
+        await this.send(PostCommands.ServerReload);
+
+        const result = await this.sendBody(PostCommands.RestorePurges, {
+            restoreInfo : JSON.stringify({ restoreIds : [restored.id], redeleteIds : [] }),
+            sectionId : 1,
+            resolveType : MarkerConflictResolution.Merge,
+        });
+
+        const newId = result.newMarkers[episodeId][0].id;
+        await this.send(PostCommands.IgnorePurges, { purgedIds : [ignored.id], readdedIds : [], sectionId : 1 });
+        await this.editMarker(newId, 10000, 20000, MarkerType.Credits);
+
+        // Just the new marker's restore and edit.
+        /** @type {{ deleted : number, backupDeleted : number, cacheDeleted : number }} */
+        const data = await this.send(PostCommands.Nuke, { sectionId : 1, deleteType : MarkerEnum.Credits });
+        TestHelpers.verify(data.backupDeleted === 2, `Expected 2 backup entries to be deleted, got ${data.backupDeleted}`);
+        TestHelpers.verify(this.#backupCount(newId) === 0, `Expected no backup entries for marker ${newId}`);
+
+        await this.send(PostCommands.ServerReload);
+        TestHelpers.verify(BackupManager.purgeCount() === 0, `Expected no purged markers, found ${BackupManager.purgeCount()}`);
+    }
+
+    /**
+     * Verify that deleting all markers in the given section is rejected without deleting anything.
+     * @param {number} sectionId */
+    async #verifyDeleteAllRejected(sectionId) {
+        const counts = () => [[this.testDb, 'taggings'], [this.backupDb, 'actions']].map(
+            ([db, table]) => db.get(`SELECT COUNT(*) AS count FROM ${table};`).count).join();
+        const before = counts();
+
+        using _expectFailure = new ExpectLog(ConsoleLog.Level.Error);
+        const response = await this.send(PostCommands.Nuke, { sectionId : sectionId, deleteType : MarkerEnum.All }, true /*raw*/);
+        await TestHelpers.verifyError(response, 400, `nuke_section with unknown section ${sectionId}`);
+        TestHelpers.verify(counts() === before, `Expected no changes in section ${sectionId}, went from [${before}] to [${counts()}]`);
     }
 
     /**

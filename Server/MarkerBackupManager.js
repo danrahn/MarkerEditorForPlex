@@ -1887,6 +1887,13 @@ ORDER BY id DESC;`;
     }
 
     /**
+     * Return whether the given library section existed when the backup database was initialized.
+     * @param {number} sectionId */
+    hasSection(sectionId) {
+        return sectionId in this.#uuids;
+    }
+
+    /**
      * Erases all traces of the given marker type(s) from the backup database. I.e.
      * deletes items in a completely unrecoverable way.
      * @param {number} sectionId
@@ -1894,12 +1901,17 @@ ORDER BY id DESC;`;
     nukeSection(sectionId, deleteType) {
         // Note, the backup database shouldn't have unknown marker types, but still be safe by
         // explicitly only deleting intros and/or credits, not 'commercial' or other unknown types.
-        if (!(sectionId in this.#uuids)) {
-            throw new ServerError(`Unable to restore marker - unexpected section id: ${sectionId}`, 400);
+        if (!this.hasSection(sectionId)) {
+            throw new ServerError(`Unable to delete markers - unexpected section id: ${sectionId}`, 400);
         }
 
-        const params = [this.#uuids[sectionId]];
-        let whereClause = 'WHERE section_uuid=? AND (';
+        // A marker's type can change, so only look at its latest type. Otherwise we might only delete some of its
+        // entries, and older entries of a marker that we just deleted would make it look like it was lost.
+        const params = [this.#uuids[sectionId], this.#uuids[sectionId]];
+        let whereClause = `
+WHERE section_uuid=? AND marker_id IN (
+    SELECT marker_id FROM actions
+    WHERE id IN (SELECT MAX(id) FROM actions WHERE section_uuid=? GROUP BY marker_id) AND (`;
         let addText = '';
         for (const markerType of Object.values(MarkerType)) {
             if (MarkerEnum.typeMatch(markerType, deleteType)) {
@@ -1908,7 +1920,7 @@ ORDER BY id DESC;`;
             }
         }
 
-        whereClause += addText.substring(4) + ')';
+        whereClause += addText.substring(4) + '))';
 
         /** @type {number} */
         const deleteCount = (this.#actions.get(`SELECT COUNT(*) AS count FROM actions ${whereClause};`, params)).count;
