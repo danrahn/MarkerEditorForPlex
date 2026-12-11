@@ -452,7 +452,7 @@ describe('BulkShiftOverlay input changes', () => {
     // Regardless of how the value changed, table updates are delayed, so make sure
     // the error state is correct if the shift is applied before the update.
     describe.each([['typed', enterTime], ['pasted', pasteTime]])('with a pending table update (%s)', (_name, setTime) => {
-        it.each([[cutoffShift, /^cutoff/], [errorShift, /^error$/]])('does not apply a shift of %s', async (shift, expectedMessage) => {
+        it.each([[cutoffShift, /^cutoff$/], [errorShift, /^error$/]])('does not apply a shift of %s', async (shift, expectedMessage) => {
             await showTable();
             setTime('shiftStartTime', shift);
             click('shiftApply');
@@ -475,5 +475,75 @@ describe('BulkShiftOverlay input changes', () => {
             click(id);
             expectShift(id, 2000, 2000);
         });
+    });
+});
+
+describe('BulkShiftOverlay warning messages', () => {
+    const marker = (id, parentId, start, end) =>
+        ({ id : id, parentId : parentId, seasonId : 2, showId : 1, start : start, end : end, markerType : 'intro' });
+    const episode = (metadataId, index, duration) => ({ metadataId : metadataId, seasonIndex : 1, index : index, duration : duration });
+
+    // Two unlinked episodes. Shifting by 85 seconds cuts off the first marker and moves the second completely out of bounds.
+    const longEpisode = episode(10, 1, 100_000);
+    const shortEpisode = episode(11, 2, 30_000);
+
+    const click = id => document.getElementById(id).click();
+    const message = () => document.getElementById('resolveShiftMessage').getAttribute('data-shift-resolve-message');
+
+    /**
+     * Show a new overlay with a customization table containing the given markers.
+     * @param {object[]} allMarkers
+     * @param {object[]} episodes */
+    const showTable = async (allMarkers, episodes) => {
+        new BulkShiftOverlay({ metadataId : 1, title : 'Show' }).show(document.body);
+        enterTime('shiftStartTime', '1000');
+        ServerCommands.shift.mockResolvedValueOnce({
+            applied : false,
+            conflict : true,
+            overflow : false,
+            allMarkers : allMarkers,
+            episodeData : Object.fromEntries(episodes.map(e => [e.metadataId, e])),
+        });
+
+        click('shiftApply');
+        await vi.advanceTimersByTimeAsync(250);
+        ServerCommands.shift.mockClear();
+    };
+
+    beforeEach(() => {
+        vi.useFakeTimers();
+        ServerCommands.shift.mockReset();
+    });
+
+    afterEach(() => {
+        vi.useRealTimers();
+    });
+
+    it('only mentions cut off markers if no markers are out of bounds', async () => {
+        await showTable([marker(1, 10, 10_000, 20_000)], [longEpisode]);
+        enterTime('shiftStartTime', '85000');
+        click('shiftApply');
+        expect(ServerCommands.shift).not.toHaveBeenCalled();
+        expect(message()).toBe('cutoff');
+    });
+
+    it('mentions ignored markers if some markers are cut off and others are out of bounds', async () => {
+        await showTable([marker(1, 10, 10_000, 20_000), marker(2, 11, 10_000, 20_000)], [longEpisode, shortEpisode]);
+        enterTime('shiftStartTime', '85000');
+        click('shiftApply');
+        expect(ServerCommands.shift).not.toHaveBeenCalled();
+        expect(message()).toBe('cutoffPlus');
+    });
+
+    it('mentions ignored markers with unresolved conflicts if markers are out of bounds', async () => {
+        // The first episode has unresolved linked markers, and the second has a marker that will be out of bounds.
+        await showTable(
+            [marker(1, 10, 10_000, 20_000), marker(2, 10, 30_000, 40_000), marker(3, 11, 10_000, 20_000)],
+            [longEpisode, shortEpisode]);
+        expect(message()).toBe('unresolved');
+        enterTime('shiftStartTime', '50000');
+        click('shiftApply');
+        expect(ServerCommands.shift).not.toHaveBeenCalled();
+        expect(message()).toBe('unresolvedPlus');
     });
 });

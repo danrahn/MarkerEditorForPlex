@@ -311,7 +311,7 @@ class BulkShiftOverlay {
         }
 
         if (ignoreInfo.hasCutoff) {
-            return this.#showMessage(ignoreInfo.hasError ? 'cutoff' : 'cutoffPlus', true);
+            return this.#showMessage(ignoreInfo.hasError ? 'cutoffPlus' : 'cutoff', true);
         }
 
         if (ignoreInfo.hasError) {
@@ -377,7 +377,7 @@ class BulkShiftOverlay {
 
         // If we've already shown the warning
         const existingMessage = this.#getMessageType();
-        if (existingMessage && existingMessage !== 'unresolvedPlus' && (ignoreInfo.hasCutoff || ignoreInfo.hasCutoff)) {
+        if (existingMessage && existingMessage !== 'unresolvedPlus' && (ignoreInfo.hasCutoff || ignoreInfo.hasError)) {
             return this.#showMessage('unresolvedPlus', true);
         }
 
