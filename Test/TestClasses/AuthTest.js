@@ -1,6 +1,7 @@
-import { existsSync, mkdtempSync, readFileSync, rmSync } from 'fs';
+import fs, { existsSync, mkdtempSync, readFileSync, rmSync } from 'fs';
 import { PassThrough, Writable } from 'stream';
 import { join } from 'path';
+import { syncBuiltinESMExports } from 'module';
 import { tmpdir } from 'os';
 
 import TestBase, { ExpectLog } from '../TestBase.js';
@@ -8,6 +9,7 @@ import TestHelpers from '../TestHelpers.js';
 
 import { GetServerState, ServerState } from '../../Server/ServerState.js';
 import { getTestHarnessToken, TestHarnessHeader } from '../../Server/CLIHandler.js';
+import { ServerEventHandler, ServerEvents } from '../../Server/ServerEvents.js';
 import { SessionTableName, UserTableName } from '../../Server/Authentication/AuthenticationConstants.js';
 import { AuthDB } from '../../Server/Authentication/AuthDatabase.js';
 import FirstRunConfig from '../../Server/Config/FirstRunConfig.js';
@@ -46,6 +48,9 @@ class AuthTest extends TestBase {
             this.changeUsernameCasing,
             this.changeUsernameRejectsInvalidNames,
             this.changeUsernameFailureKeepsOldName,
+            this.changeUsernameWithRestart,
+            this.changeUsernameWhileTogglingAuth,
+            this.changeUsernameFailedSaveKeepsOldName,
             this.cliSetupCreatesUser,
             this.cliSetupChangesPassword,
             this.cliSetupChangesUsername,
@@ -264,6 +269,9 @@ class AuthTest extends TestBase {
         const config = await this.send(PostCommands.GetConfig);
         TestHelpers.verify(config.authUsername?.value === AuthTest.#nextUsername,
             `Expected get_config to return the new username, found ${JSON.stringify(config.authUsername)}.`);
+        const rawConfig = readFileSync(TestBase.testConfig).toString();
+        TestHelpers.verify(!rawConfig.includes('authUsername'),
+            `Expected the username to only be saved in auth.db, but found it in the config file: ${rawConfig}`);
 
         const otherResponse = await this.#fetchWithCookie(PostCommands.GetLibraries, otherSession);
         TestHelpers.verify(otherResponse.status === 200,
@@ -314,28 +322,120 @@ class AuthTest extends TestBase {
     }
 
     /**
-     * If auth.db can't be updated, the old username should remain in effect. */
+     * If auth.db can't be updated, the old username should remain in effect, and no other changes should be saved. */
     async changeUsernameFailureKeepsOldName() {
         await this.#setInitialPassword();
 
         const db = AuthDB.db();
         const errorMessage = 'Blocked username update';
+        const rawConfig = readFileSync(TestBase.testConfig).toString();
         db.exec(`CREATE TEMP TRIGGER block_user_update BEFORE UPDATE ON ${UserTableName}
             BEGIN SELECT RAISE(ABORT, '${errorMessage}'); END;`);
         try {
-            using _expectFailure = new ExpectLog(ConsoleLog.Level.Error);
-            const response = await this.#trySetUsername(AuthTest.#nextUsername, true /*raw*/);
-            TestHelpers.verify(response.status === 500, `Expected failed username update to return 500, got ${response.status}.`);
-            const payload = await response.json();
-            TestHelpers.verify(payload.Error?.includes(errorMessage),
-                `Expected the database error to be returned, found ${JSON.stringify(payload)}.`);
+            // Try both with and without another change that requires a restart.
+            await this.#verifyFailedSave({}, errorMessage);
+            await this.#verifyFailedSave({ authSessionTimeout : AuthTest.#defaultTimeout * 2 }, errorMessage);
         } finally {
             db.exec(`DROP TRIGGER block_user_update;`);
         }
 
+        TestHelpers.verify(readFileSync(TestBase.testConfig).toString() === rawConfig,
+            'Expected the config file to be unchanged after a failed username change.');
+
         this.#verifySuccess(await this.send(PostCommands.Logout), 'logout after failed username change');
         await this.#verifyLoginRejected(AuthTest.#nextUsername, 'login with new username after failed change');
         await this.#verifyLogin(AuthTest.#username, 'login with old username after failed change');
+    }
+
+    /**
+     * Changing the username along with something that requires a restart should apply both changes. */
+    async changeUsernameWithRestart() {
+        await this.#setInitialPassword();
+        let oldName = AuthTest.#username;
+        try {
+            for (const [newName, setting, value, state] of [
+                ['ReloadUser', 'extendedMarkerStats', false, ServerConfigState.ReloadNeeded],
+                ['RestartUser', 'authSessionTimeout', 5400, ServerConfigState.FullReloadNeeded],
+                ['RESTARTUSER', 'authSessionTimeout', 7200, ServerConfigState.FullReloadNeeded],
+            ]) {
+                const result = await this.#trySetUsername(newName, { [setting] : value });
+                this.#verifySuccess(result, `username change to ${newName} with ${setting}`);
+                TestHelpers.verify(result.config?.state === state, `Expected state ${state}, found ${result.config?.state}.`);
+                await this.#waitForRunning();
+
+                this.#verifyUsername(newName);
+                if (newName.toLowerCase() !== oldName.toLowerCase()) {
+                    await this.#verifyLoginRejected(oldName, `login with old username after changing ${setting}`);
+                }
+
+                await this.#verifyLogin(newName, `login with new username after changing ${setting}`);
+                const config = await this.send(PostCommands.GetConfig);
+                TestHelpers.verify(config.authUsername?.value === newName && config[setting]?.value === value,
+                    `Expected username ${newName} and ${setting}=${value}, found ${JSON.stringify(config)}.`);
+                oldName = newName;
+            }
+        } finally {
+            await this.#restartWithTimeout(AuthTest.#defaultTimeout);
+        }
+    }
+
+    /**
+     * Username changes are ignored when disabling authentication, but not when enabling it. */
+    async changeUsernameWhileTogglingAuth() {
+        await this.#setInitialPassword();
+        try {
+            let result = await this.#trySetUsername(AuthTest.#nextUsername, { authEnabled : false });
+            this.#verifySuccess(result, 'disabling authentication');
+            await this.#waitForRunning();
+            this.#verifyUsername(AuthTest.#username);
+
+            result = await this.#trySetUsername(AuthTest.#nextUsername, { authEnabled : true });
+            this.#verifySuccess(result, 'username change while enabling authentication');
+            await this.#waitForRunning();
+            this.#verifyUsername(AuthTest.#nextUsername);
+            await this.#verifyLoginRejected(AuthTest.#username, 'login with old username after enabling authentication');
+            await this.#verifyLogin(AuthTest.#nextUsername, 'login with new username after enabling authentication');
+        } finally {
+            await this.#restartWithTimeout(AuthTest.#defaultTimeout);
+        }
+    }
+
+    /**
+     * If other settings can't be applied or saved, the old username should remain in effect. */
+    async changeUsernameFailedSaveKeepsOldName() {
+        await this.#setInitialPassword();
+        const rawConfig = readFileSync(TestBase.testConfig).toString();
+
+        // Fail to apply another setting.
+        const listeners = ServerEventHandler.listeners(ServerEvents.ReloadThumbnailManager);
+        ServerEventHandler.removeAllListeners(ServerEvents.ReloadThumbnailManager);
+        ServerEventHandler.on(ServerEvents.ReloadThumbnailManager, () => { throw new Error('Blocked thumbnail reload'); });
+        try {
+            await this.#verifyFailedSave({ pathMappings : [{ from : 'test', to : TestBase.root }] }, 'Blocked thumbnail reload');
+        } finally {
+            ServerEventHandler.removeAllListeners(ServerEvents.ReloadThumbnailManager);
+            listeners.forEach(listener => ServerEventHandler.on(ServerEvents.ReloadThumbnailManager, listener));
+        }
+
+        // Fail to save the config file, both with and without another change that requires a restart.
+        const { writeFileSync } = fs;
+        fs.writeFileSync = () => { throw Object.assign(new Error('ENOSPC: simulated write failure'), { code : 'ENOSPC' }); };
+
+        syncBuiltinESMExports(); // Update what the config sees when it imports writeFileSync.
+        try {
+            await this.#verifyFailedSave({}, 'ENOSPC');
+            await this.#verifyFailedSave({ authSessionTimeout : AuthTest.#defaultTimeout * 2 }, 'ENOSPC');
+        } finally {
+            fs.writeFileSync = writeFileSync; // eslint-disable-line require-atomic-updates
+            syncBuiltinESMExports();
+        }
+
+        TestHelpers.verify(readFileSync(TestBase.testConfig).toString() === rawConfig,
+            'Expected the config file to be unchanged after failing to save it.');
+
+        // Once whatever caused the problem is fixed, trying again should work.
+        await this.#changeUsername(AuthTest.#nextUsername);
+        this.#verifyUser(AuthTest.#nextUsername, AuthTest.#initialPassword);
     }
 
     /**
@@ -746,8 +846,14 @@ class AuthTest extends TestBase {
 
     /** Change the session timeout and do a full restart, which is what happens when it's changed via set_config. */
     async #restartWithTimeout(sessionTimeout) {
+        await this.#waitForRunning(); // In case we're already in the middle of a restart.
         this.#writeConfig(sessionTimeout);
         await this.send(PostCommands.ServerRestart);
+        await this.#waitForRunning();
+    }
+
+    /** Wait for the server to be running again after a restart. */
+    async #waitForRunning() {
         for (let i = 0; i < 50 && GetServerState() !== ServerState.Running; ++i) {
             await new Promise(resolve => { setTimeout(resolve, 100); });
         }
@@ -835,10 +941,14 @@ class AuthTest extends TestBase {
     /**
      * Attempt to change the username via set_config.
      * @param {string} username
+     * @param {{ [setting: string]: any }} otherSettings Other settings to change along with the username.
      * @param {boolean} raw Whether to return the raw response instead of the parsed JSON. */
-    async #trySetUsername(username, raw=false) {
+    async #trySetUsername(username, otherSettings={}, raw=false) {
         const config = await this.send(PostCommands.GetConfig);
-        config.authUsername.value = username;
+        for (const [setting, value] of Object.entries({ ...otherSettings, authUsername : username })) {
+            config[setting].value = value;
+        }
+
         return this.sendBody(PostCommands.SetConfig, { config : JSON.stringify(config) }, raw);
     }
 
@@ -848,6 +958,20 @@ class AuthTest extends TestBase {
         this.#verifySuccess(result, `username change to ${username}`);
         TestHelpers.verify(result.config?.state === ServerConfigState.Valid,
             `Expected username change to apply without a restart, found state ${result.config?.state}.`);
+    }
+
+    /**
+     * Attempt to save the config with a new username, verifying that it fails and doesn't change the username.
+     * @param {{ [setting: string]: any }} otherSettings Other settings to change along with the username.
+     * @param {string} expectedError */
+    async #verifyFailedSave(otherSettings, expectedError) {
+        using _expectFailure = new ExpectLog(ConsoleLog.Level.Error);
+        const response = await this.#trySetUsername(AuthTest.#nextUsername, otherSettings, true /*raw*/);
+        const payload = await response.json();
+        await this.#waitForRunning(); // If this unexpectedly succeeds, make sure a restart doesn't affect other tests.
+        TestHelpers.verify(response.status === 500 && payload.Error?.includes(expectedError),
+            `Expected save to fail with '${expectedError}', found ${response.status}: ${JSON.stringify(payload)}.`);
+        this.#verifyUser(AuthTest.#username, AuthTest.#initialPassword);
     }
 
     /** Verify that the given username (and initial password) can log in. */
@@ -897,11 +1021,16 @@ class AuthTest extends TestBase {
         this.#verifyUser(AuthTest.#username, AuthTest.#initialPassword);
     }
 
-    /** Verify that the given username and password are the only ones that can be used to log in. */
-    #verifyUser(username, password) {
+    /** Verify that the given username is the only one that exists. */
+    #verifyUsername(username) {
         const users = AuthDB.db().all(`SELECT username FROM ${UserTableName};`);
         TestHelpers.verify(users.length === 1 && users[0].username === username && User.username() === username,
             `Expected a single user named ${username}, found ${JSON.stringify(users)} (active: ${User.username()}).`);
+    }
+
+    /** Verify that the given username and password are the only ones that can be used to log in. */
+    #verifyUser(username, password) {
+        this.#verifyUsername(username);
 
         for (const testUser of [AuthTest.#username, AuthTest.#nextUsername]) {
             for (const testPass of [AuthTest.#initialPassword, AuthTest.#nextPassword]) {

@@ -468,11 +468,29 @@ class MarkerEditorConfig extends ConfigBase {
         result.config.state = await this.#updateInternalConfig(newJson, changedKeys);
 
         // Make sure any pseudo-settings aren't saved to the actual config.
-        delete newJson[ServerSettings.Username];
+        delete newJson.authentication?.[ServerSettings.Username];
 
-        // Overwrite existing contents. Using the original JSON should ensure that any extra
-        // fields still remain, though order isn't guaranteed.
-        saveFile(this.#configPath, JSON.stringify(newJson, null, 4) + '\n');
+        // The username is saved to auth.db, so a restart won't apply it for us. Wait until other settings have been applied,
+        // so that a failed save doesn't change what's needed to log in. If there's no user yet, they'll pick a name when
+        // they set their password.
+        const oldUsername = User.username();
+        const changeUsername = changedKeys.has(ServerSettings.Username) && User.passwordSet();
+        if (changeUsername) {
+            User.changeUsername(settingValue(newConfig[ServerSettings.Username]));
+        }
+
+        try {
+            // Overwrite existing contents. Using the original JSON should ensure that any extra
+            // fields still remain, though order isn't guaranteed.
+            saveFile(this.#configPath, JSON.stringify(newJson, null, 4) + '\n');
+        } catch (err) {
+            if (changeUsername) {
+                User.changeUsername(oldUsername);
+            }
+
+            throw err;
+        }
+
         result.success = true;
         this.#configState = result.config.state;
         return result;
@@ -556,9 +574,6 @@ class MarkerEditorConfig extends ConfigBase {
                 case ServerSettings.FFmpegThumbnails:
                     this.#features.preciseThumbnails.setValue(newValue);
                     await waitForThumbsReset();
-                    break;
-                case ServerSettings.Username:
-                    User.changeUsername(newValue);
                     break;
                 case ServerSettings.PathMappings:
                     this.#getPathMappingsCore(newValue);
