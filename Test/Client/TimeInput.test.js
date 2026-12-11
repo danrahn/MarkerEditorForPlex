@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 
 import { msToHms, pad0 } from '../../Client/Script/Common.js';
-import { roundDelta } from '../../Client/Script/TimeInput.js';
+import { roundDelta, TimeInput } from '../../Client/Script/TimeInput.js';
 import { TimeExpression } from '../../Client/Script/TimeExpression.js';
 
 /**
@@ -115,5 +115,57 @@ describe('roundDelta', () => {
         expect(1555 + roundDelta(1555, 1999, 1000)).toBeLessThanOrEqual(1999);
         // 7600 with max=15000 -> 10000 is within bounds.
         expect(7600 + roundDelta(7600, 15000, 5000)).toBeLessThanOrEqual(15000);
+    });
+});
+
+describe('TimeInput modifier keys', () => {
+    /**
+     * Press a key in a time input, returning whether the browser's default action
+     * was blocked, and the value of the input afterwards.
+     * @param {string} value The initial value of the input
+     * @param {string} key
+     * @param {KeyboardEventInit} modifiers */
+    const press = (value, key, modifiers={}) => {
+        const input = new TimeInput({}).input();
+        input.value = value;
+        const e = new KeyboardEvent('keydown', { key : key, bubbles : true, cancelable : true, ...modifiers });
+        input.dispatchEvent(e);
+        return { blocked : e.defaultPrevented, value : input.value };
+    };
+
+    const plain = '00:10.000';
+    const expression = '=M1S+10.000';
+
+    for (const modifier of ['ctrlKey', 'metaKey']) {
+        it(`leaves browser shortcuts alone with ${modifier}`, () => {
+            for (const value of [plain, expression]) {
+                for (const key of ['a', 'c', 'v', 'x', 'z']) {
+                    expect(press(value, key, { [modifier] : true }), `${key} in ${value}`).toEqual({ blocked : false, value : value });
+                }
+
+                expect(press(value, 'Z', { [modifier] : true, shiftKey : true })).toEqual({ blocked : false, value : value });
+            }
+        });
+
+        it(`does not adjust the time with ${modifier}`, () => {
+            for (const value of [plain, expression]) {
+                for (const key of ['-', '=', '_', '+', '[', ']', '{', '}', '\\', '|', 'o', 'p', 'O', 'P']) {
+                    expect(press(value, key, { [modifier] : true }), `${key} in ${value}`).toEqual({ blocked : false, value : value });
+                }
+            }
+        });
+    }
+
+    it('still blocks invalid characters without a modifier', () => {
+        for (const value of [plain, expression]) {
+            for (const key of ['a', 'c', 'v', 'x', 'z']) {
+                expect(press(value, key), `${key} in ${value}`).toEqual({ blocked : true, value : value });
+            }
+        }
+    });
+
+    it('still adjusts the time without a modifier', () => {
+        expect(press(plain, ']')).toEqual({ blocked : true, value : '00:11.000' });
+        expect(press(plain, ']', { altKey : true })).toEqual({ blocked : true, value : '00:15.000' });
     });
 });

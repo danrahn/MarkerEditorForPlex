@@ -1,6 +1,6 @@
 import { $textInput, toggleClass } from './HtmlHelpers.js';
+import { ctrlOrMeta, msToHms } from './Common.js';
 import { ContextualLog } from '../../Shared/ConsoleLog.js';
-import { msToHms } from './Common.js';
 import { TimeExpression } from './TimeExpression.js';
 
 /** @typedef {!import('./ClientDataExtensions').MediaItemWithMarkerTable} MediaItemWithMarkerTable */
@@ -286,7 +286,7 @@ export class TimeInput {
      * characters aren't entered.
      * @param {KeyboardEvent} e */
     #handleSeek(e) {
-        if (e.key.length !== 1 || e.ctrlKey) {
+        if (e.key.length !== 1 || ctrlOrMeta(e)) {
             return;
         }
 
