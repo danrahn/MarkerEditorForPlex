@@ -151,16 +151,14 @@ class DetachedModeManager {
                     this.#nonInvasivePreview = this.#preview;
                 } catch (err) {
                     Log.verbose(em(err), 'Detached preview unavailable');
+                    // Don't keep showing pending changes from an older preview. The detached-only
+                    // preview doesn't need the live database, so it may still be available.
+                    await this.#refreshNonInvasivePreview();
                 }
             } else if (!this.#previewRequested && includeNonInvasivePreview) {
                 this.#preview = null;
                 if (this.#status.active) {
-                    try {
-                        this.#nonInvasivePreview = await ServerCommands.detachedCommitPreview(false /*includeLiveImpact*/);
-                    } catch (err) {
-                        this.#nonInvasivePreview = null;
-                        Log.verbose(em(err), 'Detached non-invasive preview unavailable');
-                    }
+                    await this.#refreshNonInvasivePreview();
                 }
             }
 
@@ -178,6 +176,33 @@ class DetachedModeManager {
             this.#setIndicatorVisible(false);
             return false;
         }
+    }
+
+    /**
+     * Retrieve pending changes without querying the live database, clearing them if that fails. */
+    async #refreshNonInvasivePreview() {
+        try {
+            this.#nonInvasivePreview = await ServerCommands.detachedCommitPreview(false /*includeLiveImpact*/);
+        } catch (err) {
+            this.#nonInvasivePreview = null;
+            Log.verbose(err?.message ?? err, 'Detached non-invasive preview unavailable');
+        }
+    }
+
+    /**
+     * Rebuild the overlay after refreshing the current status, or show an error if the status can't be retrieved.
+     * @param {boolean} includePreview
+     * @param {string} failureMessage */
+    async #refreshOverlay(includePreview, failureMessage) {
+        if (await this.refreshStatus(includePreview, true /*includeNonInvasivePreview*/)) {
+            Overlay.replace(this.#buildOverlay());
+            return;
+        }
+
+        errorResponseOverlay(
+            failureMessage,
+            'Unable to retrieve detached mode status. The server may still be restarting.',
+            () => this.showOverlay(this.#focusBack));
     }
 
     /**
@@ -415,8 +440,7 @@ class DetachedModeManager {
         const select = $select('detachedConflictResolution', async (e) => {
             this.#resolution = e.target.value;
             // Impact numbers depend on the resolution, so refresh them.
-            await this.refreshStatus(true /*includePreview*/);
-            Overlay.replace(this.#buildOverlay());
+            await this.#refreshOverlay(true /*includePreview*/, 'Could not refresh the commit preview.');
         });
 
         select.appendChild($option('Keep their other changes, and apply mine on top', DetachedConflictResolution.Merge));
@@ -621,17 +645,22 @@ class DetachedModeManager {
         ButtonCreator.setIcon(button, Icons.Loading, ThemeColors.Primary);
 
         try {
-            await ServerCommands.detachedUndoChange(change.markerId);
+            try {
+                await ServerCommands.detachedUndoChange(change.markerId);
+            } catch (err) {
+                errorResponseOverlay(
+                    `Failed to undo pending change for marker ${change.markerId}.`,
+                    err,
+                    () => this.showOverlay(this.#focusBack));
+                return;
+            }
+
             this.#hasUndoneChanges = true;
 
-            // Only query the live database if the user already opted into it.
-            await this.refreshStatus(this.#previewRequested, true /*includeNonInvasivePreview*/);
-            Overlay.replace(this.#buildOverlay());
-        } catch (err) {
-            errorResponseOverlay(
-                `Failed to undo pending change for marker ${change.markerId}.`,
-                err,
-                () => this.showOverlay(this.#focusBack));
+            // Only query the live database if the user already opted into it. The undo already
+            // succeeded, so a failure here must not be reported (and potentially retried) as a failed undo.
+            await this.#refreshOverlay(this.#previewRequested,
+                `The pending change for marker ${change.markerId} was undone, but the updated changes could not be retrieved.`);
         } finally {
             this.#undoInProgress = false;
         }

@@ -344,6 +344,77 @@ describe('DetachedModeManager (overlay)', () => {
         expect(updated.textContent).toContain('Some changes were undone');
     });
 
+    it('does not report a successful undo as failed if refreshing the status fails', async () => {
+        const { errorResponseOverlay } = await import('../../Client/Script/ErrorHandling.js');
+        detachedCommitPreview.mockResolvedValue(previewWith([pendingAdd]));
+        detachedUndoChange.mockResolvedValue({ markerId : 50, operation : 'add', parentIds : [3] });
+
+        const content = await openOverlay(false /*includePreview*/);
+        detachedStatus.mockRejectedValue(new Error('Server unreachable'));
+        content.querySelector('.detachedPendingUndoButton').click();
+        await vi.waitFor(() => expect(errorResponseOverlay).toHaveBeenCalled());
+
+        expect(detachedUndoChange).toHaveBeenCalledExactlyOnceWith(50);
+        expect(overlayReplace).not.toHaveBeenCalled();
+        const [message, , onDismiss] = errorResponseOverlay.mock.calls.at(-1);
+        expect(message).not.toContain('Failed to undo');
+        expect(message).toContain('was undone');
+
+        // Dismissing the error should show up-to-date data once the server is back.
+        detachedStatus.mockResolvedValue({ active : true, mode : 'detached', forkDatabasePath : '/tmp/fork.db', startedAt : 1700000000 });
+        detachedCommitPreview.mockResolvedValue(previewWith([]));
+        await onDismiss();
+        /** @type {HTMLElement} */
+        const reopened = overlayBuild.mock.calls.at(-1)[1];
+        expect(reopened.querySelector('.detachedPendingUndoButton')).toBeNull();
+        expect(reopened.textContent).toContain('Some changes were undone');
+        expect(detachedUndoChange).toHaveBeenCalledTimes(1);
+    });
+
+    /**
+     * Make previews that query the live database fail, while still returning the given detached-only preview.
+     * @param {object} nonInvasivePreview */
+    function failLivePreview(nonInvasivePreview) {
+        detachedCommitPreview.mockImplementation(includeLiveImpact => (includeLiveImpact ?
+            Promise.reject(new Error('Live database is busy')) :
+            Promise.resolve(nonInvasivePreview)));
+    }
+
+    it('does not list undone changes if the live preview fails after an undo', async () => {
+        detachedCommitPreview.mockResolvedValue(previewWith([pendingAdd]));
+        detachedUndoChange.mockResolvedValue({ markerId : 50, operation : 'add', parentIds : [3] });
+
+        const content = await openOverlay(true /*includePreview*/);
+        failLivePreview(previewWith([]));
+
+        content.querySelector('.detachedPendingUndoButton').click();
+        await vi.waitFor(() => expect(overlayReplace).toHaveBeenCalled());
+
+        /** @type {HTMLElement} */
+        const updated = overlayReplace.mock.calls.at(-1)[0];
+        expect(updated.querySelector('.detachedPendingUndoButton')).toBeNull();
+        expect(updated.textContent).toContain('No pending marker edits to review.');
+    });
+
+    it('asks to confirm a discard if the live preview fails and an older preview had no changes', async () => {
+        detachedCommitPreview.mockResolvedValue(previewWith([]));
+        detachedDiscard.mockResolvedValue({ success : true });
+        const content = await openOverlay(true /*includePreview*/);
+
+        // Changes were made since the last preview, but refreshing it can't reach the live database.
+        failLivePreview(previewWith([pendingAdd]));
+
+        content.querySelector('#previewDetachedButton').click();
+        await vi.waitFor(() => expect(overlayBuild).toHaveBeenCalledTimes(2));
+
+        /** @type {HTMLElement} */
+        const refreshed = overlayBuild.mock.calls.at(-1)[1];
+        expect(refreshed.querySelector('.detachedPendingUndoButton')).not.toBeNull();
+        refreshed.querySelector('#discardDetachedButton').click();
+        await new Promise(resolve => { setTimeout(resolve, 0); });
+        expect(detachedDiscard).not.toHaveBeenCalled();
+    });
+
     const conflict = {
         parentId : 3, mediaTitle : 'Show', episodeTitle : 'Pilot', seasonIndex : 1, episodeIndex : 1, sectionName : 'TV',
     };
@@ -402,6 +473,25 @@ describe('DetachedModeManager (overlay)', () => {
         expect(updated.querySelector('#detachedConflictResolution')).toBeNull();
 
         updated.querySelector('#commitDetachedButton').click();
+        expect(detachedCommit).toHaveBeenCalledExactlyOnceWith('merge');
+    });
+
+    it('shows an error if refreshing the status fails after changing the conflict resolution', async () => {
+        const { errorResponseOverlay } = await import('../../Client/Script/ErrorHandling.js');
+        detachedCommitPreview.mockResolvedValue(previewWith([pendingAdd], [conflict]));
+        const content = await openOverlay(true /*includePreview*/);
+
+        detachedStatus.mockRejectedValue(new Error('Server unreachable'));
+        const select = content.querySelector('#detachedConflictResolution');
+        select.value = 'overwrite';
+        select.dispatchEvent(new Event('change'));
+        await vi.waitFor(() => expect(errorResponseOverlay).toHaveBeenCalled());
+        expect(overlayReplace).not.toHaveBeenCalled();
+
+        // Coming back shouldn't commit with a choice whose impact was never shown.
+        detachedStatus.mockResolvedValue({ active : true, mode : 'detached', forkDatabasePath : '/tmp/fork.db', startedAt : 1700000000 });
+        await errorResponseOverlay.mock.calls.at(-1)[2]();
+        overlayBuild.mock.calls.at(-1)[1].querySelector('#commitDetachedButton').click();
         expect(detachedCommit).toHaveBeenCalledExactlyOnceWith('merge');
     });
 
