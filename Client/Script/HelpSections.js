@@ -103,8 +103,8 @@ function getRefRows(colspan, ...notes) {
  * Navigate to the next available help section when the user presses the up or down arrow keys.
  * @param {KeyboardEvent} e */
 function nextSection(e) {
-    // Assumes we only show help via an overlay
-    const allSections = Array.from($('.helpSubsection', Overlay.get()));
+    // Assumes we only show help via an overlay. Ignore sections nested in a collapsed section, as they can't be focused.
+    const allSections = Array.from($('.helpSubsection', Overlay.get())).filter(s => !s.closest('.expandable.hidden'));
     const up = e.key === 'ArrowUp';
     let thisSection = e.target;
     while (thisSection && !thisSection.classList.contains('helpSubsection')) {
@@ -202,7 +202,8 @@ function expandContract(target, collapse=null) {
         if (isCollapsed) {
             slideDown(expandable, height + 'px', duration);
         } else {
-            slideUp(expandable, duration, () => expandable.classList.add('hidden'));
+            // Don't hide the section if it was expanded again before the animation finished.
+            slideUp(expandable, duration, () => icon.classList.contains('collapsed') && expandable.classList.add('hidden'));
         }
     }
 }
