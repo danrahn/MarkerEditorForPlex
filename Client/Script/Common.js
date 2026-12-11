@@ -97,8 +97,9 @@ export function timeToMs(value, allowNegative=false) {
             return parseInt(value);
         }
 
-        // Assume seconds.milliseconds
-        return parseInt(parseFloat(value) * 1000);
+        // Assume seconds.milliseconds. Round away floating point error (e.g. 1.005 * 1000 = 1004.999...)
+        // before truncating, so extra digits are ignored like the hh:mm:ss.000 path below.
+        return Math.trunc(Math.round(parseFloat(value) * 1000 * 1000) / 1000);
     }
 
     const result = hmsRegex.exec(value);

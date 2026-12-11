@@ -91,7 +91,7 @@ export function getDisplayDate(date) {
         return tense(getText(months || 1, 'Month'), isFuture);
     }
 
-    return tense(getText(Math.abs(now.getFullYear() - date.getFullYear()), 'Year'), isFuture);
+    return tense(getText(Math.floor(dateDiff / 365), 'Year'), isFuture);
 }
 
 /**

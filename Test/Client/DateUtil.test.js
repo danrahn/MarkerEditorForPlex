@@ -1,4 +1,4 @@
-import { beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { getDisplayDate, getFullDate } from '../../Client/Script/DateUtil.js';
 
@@ -25,6 +25,10 @@ function expectPastFuture(diff, dateString, description) {
 describe('DateUtil', () => {
     beforeEach(() => {
         setBodyWidth(1024);
+    });
+
+    afterEach(() => {
+        vi.useRealTimers();
     });
 
     it('returns Just Now for nearby timestamps', () => {
@@ -59,6 +63,15 @@ describe('DateUtil', () => {
         expectPastFuture(364 * oneDay, '12 months', '12 months');
         expectPastFuture(oneYear, '1 year', '1 year');
         expectPastFuture(2 * oneYear, '2 years', '2 years');
+    });
+
+    it('bases years on elapsed time, not calendar years', () => {
+        vi.useFakeTimers();
+        vi.setSystemTime(new Date(2026, 0, 5, 12));
+
+        expectTime(new Date(2024, 11, 20, 12), '1 year ago', 'Just over a year, spanning two new years');
+        expectTime(new Date(2023, 11, 20, 12), '2 years ago', 'Just over two years, spanning three new years');
+        expectTime(new Date(2027, 1, 1, 12), 'In 1 year', 'Just over a year in the future');
     });
 
     it('uses compact units on small screens', () => {
