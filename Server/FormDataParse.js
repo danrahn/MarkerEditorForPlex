@@ -26,7 +26,17 @@ class FormDataParse {
         /** @type {string} */
         const data = await new Promise((resolve, reject) => {
             let body = '';
-            request.on('data', chunk => {
+
+            /** Stop listening to the request, ensuring that nothing is processed after we've succeeded or failed. */
+            const cleanup = () => {
+                request.off('data', onData);
+                request.off('end', onEnd);
+                request.off('error', onClosed);
+                request.off('close', onClosed);
+            };
+
+            /** @param {Buffer|string} chunk */
+            const onData = chunk => {
                 if (Buffer.isBuffer(chunk)) {
                     body += chunk.toString('binary');
                 } else {
@@ -35,17 +45,41 @@ class FormDataParse {
 
                 if (body.length > maxSize) {
                     Log.error('Form data parse failed - data too large.');
-                    reject(new ServerError(`Form data is too large (larger than ${maxSize} bytes).`, 400));
-                }
-            });
+                    cleanup();
 
-            request.on('end', () => {
+                    // Continue to read and throw away the rest of the body instead of destroying the request. If
+                    // the connection is reset while the client is still sending data, it won't see our response.
+                    request.resume();
+                    reject(new ServerError(`Form data is too large (larger than ${maxSize} bytes).`, 413));
+                }
+            };
+
+            const onEnd = () => {
+                cleanup();
                 if (body.length > 0) {
                     Log.verbose(`Form data parsed (${body.length} bytes)`);
                 }
 
                 resolve(body);
-            });
+            };
+
+            /** @param {Error} [err] The underlying error. Not set if the request closed without an explicit error. */
+            const onClosed = err => {
+                cleanup();
+                const reason = err ? ` (${err.message})` : '';
+                reject(new ServerError(`Request closed before all form data was received${reason}.`, 400, true /*expected*/));
+            };
+
+            if (request.destroyed) {
+                // Nothing will be emitted if the request was aborted before we started listening.
+                onClosed();
+                return;
+            }
+
+            request.on('data', onData);
+            request.on('end', onEnd);
+            request.on('error', onClosed);
+            request.on('close', onClosed);
         });
 
         return FormDataParse.rebuildFormData(data);
