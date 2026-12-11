@@ -171,4 +171,44 @@ describe('ClientSettings dialog', () => {
         await vi.waitFor(() => expect(document.getElementById('serverStateMessage').innerText).toMatch(/^Failed/));
         expect(document.querySelector('#srConfirm .buttonText').innerText).toBe('Try Again.');
     });
+
+    it.each([
+        ['restart', 'Restart', 'restart', {}],
+        ['quickly reload', 'Restart', 'reload', { ctrlKey : true }],
+        ['shut down', 'Shutdown', 'shutdown', {}],
+    ])('blocks dismissing and re-clicking while waiting to %s the server', async (_desc, confirmText, command, clickOptions) => {
+        await openSettings(settings({}));
+        const { ServerCommands } = await import('../../Client/Script/Commands.js');
+        let rejectCommand;
+        vi.spyOn(ServerCommands, command).mockImplementation(() => new Promise((_, reject) => { rejectCommand = reject; }));
+        document.getElementById(`${confirmText.toLowerCase()}Server`).click();
+        await vi.waitFor(() => expect(document.getElementById('srConfirm')).toBeTruthy());
+
+        const overlay = document.getElementById('mainOverlay');
+        const cancel = document.getElementById('srCancel');
+        const confirm = document.getElementById('srConfirm');
+        confirm.dispatchEvent(new MouseEvent('click', clickOptions));
+        await vi.waitFor(() => expect(ServerCommands[command]).toHaveBeenCalledOnce());
+
+        // While the request is in flight, nothing should be able to dismiss or re-trigger it.
+        expect(overlay.getAttribute('data-dismissible')).toBe('0');
+        expect(cancel.classList.contains('disabled')).toBe(true);
+        expect(confirm.classList.contains('disabled')).toBe(true);
+        confirm.dispatchEvent(new MouseEvent('click', clickOptions));
+        cancel.click();
+        window.dispatchEvent(new KeyboardEvent('keydown', { key : 'Escape' }));
+        expect(ServerCommands[command]).toHaveBeenCalledOnce();
+        expect(document.getElementById('serverStateMessage')).toBeTruthy();
+        expect(overlay.isConnected).toBe(true);
+
+        // On failure, everything should work again so the user can try again or back out.
+        rejectCommand(new Error('Server unreachable'));
+        await vi.waitFor(() => expect(document.getElementById('serverStateMessage').innerText).toMatch(/^Failed/));
+        expect(document.querySelector('#srConfirm .buttonText').innerText).toBe('Try Again.');
+        expect(overlay.getAttribute('data-dismissible')).toBe('1');
+        expect(cancel.classList.contains('disabled')).toBe(false);
+        expect(confirm.classList.contains('disabled')).toBe(false);
+        confirm.dispatchEvent(new MouseEvent('click', clickOptions));
+        await vi.waitFor(() => expect(ServerCommands[command]).toHaveBeenCalledTimes(2));
+    });
 });

@@ -634,10 +634,11 @@ class ClientSettingsUI {
      * Do a full reload - disconnecting from the database and shutting down the HTTP server
      * before bringing everything back online. */
     async #fullRestart() {
+        this.#setServerStateBusy(true);
         try {
             await ServerCommands.restart();
-            Overlay.setDismissible(false);
         } catch (err) {
+            this.#setServerStateBusy(false);
             $('#serverStateMessage').innerText = `Failed to initiate restart: ${errorMessage(err)}`;
             ButtonCreator.setText($('#srConfirm'), 'Try Again.');
             return;
@@ -677,9 +678,11 @@ class ClientSettingsUI {
     /**
      * Do a mini-restart (quick suspend/resume), without restarting the HTTP server. */
     async #quickReload() {
+        this.#setServerStateBusy(true);
         try {
             await ServerCommands.reload();
         } catch (err) {
+            this.#setServerStateBusy(false);
             $('#serverStateMessage').innerText = `Failed to reload data: ${errorMessage(err)}`;
             ButtonCreator.setText($('#srConfirm'), 'Try Again.');
             return;
@@ -713,18 +716,30 @@ class ClientSettingsUI {
      * Removes buttons and keeps the undismissible overlay up, since we can't do anything anymore.*/
     async #onShutdownConfirm() {
         Log.info('Attempting to shut down server.');
+        this.#setServerStateBusy(true);
         try {
             await ServerCommands.shutdown();
         } catch (err) {
+            this.#setServerStateBusy(false);
             $('#serverStateMessage').innerText = `Failed to shut down server: ${errorMessage(err)}`;
             ButtonCreator.setText($('#srConfirm'), 'Try Again.');
             return;
         }
 
-        Overlay.setDismissible(false);
         $('#serverStateMessage').innerText = 'Server is shutting down now.';
         const btnHolder = $('#srCancel').parentElement;
         $clear(btnHolder);
+    }
+
+    /**
+     * Block (or unblock) the restart/shutdown confirmation UI while waiting for the server to respond,
+     * so the request can't be sent twice, and the overlay can't be dismissed out from under us.
+     * @param {boolean} busy */
+    #setServerStateBusy(busy) {
+        Overlay.setDismissible(!busy);
+        for (const button of [$('#srCancel'), $('#srConfirm')]) {
+            button?.classList[busy ? 'add' : 'remove']('disabled');
+        }
     }
 
     /**
