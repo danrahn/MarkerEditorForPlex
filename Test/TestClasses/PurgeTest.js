@@ -30,6 +30,7 @@ class PurgeTest extends TestBase {
             this.allPurgesEmptySectionReturnsEmptyTest,
             this.ignorePurgesOfNonexistentMarkerNoOpTest,
             this.restorePurgeMovieMarkerTest,
+            this.newSectionBackupTest,
             this.concurrentPurgesFromTwoSectionsTest,
             this.readdedEpisodeSkipsOtherServerActionsTest,
             this.readdedEpisodeInNewSectionTest,
@@ -520,6 +521,51 @@ class PurgeTest extends TestBase {
         const purges = await this.send(PostCommands.PurgeCheck, { id : movie.Id });
         TestHelpers.verify(purges.length === 0,
             `Expected restored movie marker to clear purge_check, found ${purges.length} entries.`);
+    }
+
+    /**
+     * Markers in a library that was created after the server started should be backed up, and
+     * found/restored if they're lost, without having to restart. */
+    async newSectionBackupTest() {
+        const movieId = TestBase.DefaultMetadata.Movie1.Id;
+        await this.#withNewSection(async sectionId => {
+            const { uuid } = this.testDb.get('SELECT uuid FROM library_sections WHERE id=?;', [sectionId]);
+            this.testDb.run('UPDATE metadata_items SET library_section_id=? WHERE id=?;', [sectionId, movieId]);
+            try {
+                const marker = await this.addMarker(movieId, 5000, 15000);
+                await this.editMarker(marker.id, 6000, 15000);
+                const deleted = await this.addMarker(movieId, 20000, 30000);
+                await this.send(PostCommands.DeleteMarker, { id : deleted.id });
+
+                /** @type {MarkerAction[]} */
+                const actions = this.backupDb.all('SELECT * FROM actions ORDER BY id;');
+                TestHelpers.verify(actions.length === 4,
+                    `Expected 4 backup actions for the new library, found ${actions.length}.`);
+                for (const action of actions) {
+                    TestHelpers.verify(action.section_id === sectionId && action.section_uuid === uuid,
+                        `Expected backup action to belong to section ${sectionId} (${uuid}), ` +
+                        `found ${action.section_id} (${action.section_uuid}).`);
+                }
+
+                this.testDb.run('DELETE FROM taggings WHERE id=?;', [marker.id]);
+                const purges = await this.send(PostCommands.PurgeCheck, { id : movieId });
+                TestHelpers.verify(purges.length === 1, `Expected 1 purged marker, found ${purges.length}.`);
+                this.#verifyPurgedAction(purges[0], marker.id, movieId, sectionId, 'intro', 6000, 15000, false);
+
+                const response = await this.sendBody(PostCommands.RestorePurges, {
+                    restoreInfo : JSON.stringify({ restoreIds : [marker.id], redeleteIds : [] }),
+                    sectionId : sectionId,
+                    resolveType : MarkerConflictResolution.Overwrite,
+                });
+
+                TestHelpers.checkError(response);
+                const restored = response.newMarkers[movieId];
+                TestHelpers.verify(restored?.length === 1 && restored[0].start === 6000 && restored[0].end === 15000,
+                    `Expected restored marker with timings [6000,15000], found ${JSON.stringify(restored)}.`);
+            } finally {
+                this.testDb.run('UPDATE metadata_items SET library_section_id=2 WHERE id=?;', [movieId]);
+            }
+        }, 1 /*sectionType*/);
     }
 
     /**

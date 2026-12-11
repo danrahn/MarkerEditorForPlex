@@ -770,9 +770,9 @@ $extraData, $sectionUUID, $restoresId, $parentGuid, $markerType, $final, $userCr
     recordAdds(markers) {
         const transaction = new TransactionBuilder(this.#actions);
         for (const marker of markers) {
-            if (!(marker.sectionId in this.#uuids)) {
+            if (!this.#ensureSection(marker.sectionId)) {
                 Log.error(marker.sectionId, 'Unable to record added marker - unexpected section id');
-                return;
+                continue;
             }
 
             this.#recordOp(transaction, MarkerOp.Add, marker);
@@ -797,7 +797,7 @@ $extraData, $sectionUUID, $restoresId, $parentGuid, $markerType, $final, $userCr
     recordEdits(markers, oldMarkerTimings) {
         const transaction = new TransactionBuilder(this.#actions);
         for (const marker of markers) {
-            if (!(marker.sectionId in this.#uuids)) {
+            if (!this.#ensureSection(marker.sectionId)) {
                 Log.error(marker.sectionId, 'Unable to record edited marker - unexpected section id');
                 continue;
             }
@@ -829,7 +829,7 @@ $extraData, $sectionUUID, $restoresId, $parentGuid, $markerType, $final, $userCr
     recordDeletes(markers) {
         const transaction = new TransactionBuilder(this.#actions);
         for (const marker of markers) {
-            if (!(marker.sectionId in this.#uuids)) {
+            if (!this.#ensureSection(marker.sectionId)) {
                 Log.error(marker.sectionId, 'Unable to record deleted marker - unexpected section id');
                 continue;
             }
@@ -872,6 +872,26 @@ $extraData, $sectionUUID, $restoresId, $parentGuid, $markerType, $final, $userCr
             // Swallow the error, though we should probably actually do something about this.
             Log.error(err.message, 'Unable to record restoration of marker');
         }
+    }
+
+    /**
+     * Return whether the given library section exists. Libraries created after we started aren't
+     * in our initial section maps, so look for unknown sections in the Plex database.
+     * @param {number} sectionId */
+    #ensureSection(sectionId) {
+        if (sectionId in this.#uuids) {
+            return true;
+        }
+
+        const section = PlexQueries.sectionUuids().find(s => s.id === Number(sectionId));
+        if (!section) {
+            return false;
+        }
+
+        Log.info(`Found new library section ${section.id} (${section.uuid}).`);
+        this.#uuids[section.id] = section.uuid;
+        this.#sectionTypes[section.id] = section.section_type;
+        return true;
     }
 
     /**
@@ -1619,7 +1639,7 @@ ORDER BY id DESC;`;
      * @param {number} sectionId The id of the section the old marker belonged to.
      * @param {number} resolveType How to resolve overlapping markers. */
     restoreMarkers(oldMarkerIds, sectionId, resolveType) {
-        if (!(sectionId in this.#uuids)) {
+        if (!this.#ensureSection(sectionId)) {
             throw new ServerError(`Unable to restore marker - unexpected section id: ${sectionId}`, 400);
         }
 
@@ -1764,7 +1784,7 @@ ORDER BY id DESC;`;
      * @param {number[]} readdedIds The ids of previously deleted markers that have been readded, but we want to ignore.
      * @param {number} sectionId The id of the section the old markers belonged to. */
     ignorePurgedMarkers(purgedIds, readdedIds, sectionId) {
-        if (!(sectionId in this.#uuids)) {
+        if (!this.#ensureSection(sectionId)) {
             throw new ServerError(`Unable to ignore marker - unexpected section id: ${sectionId}`, 400);
         }
 
@@ -1813,7 +1833,7 @@ ORDER BY id DESC;`;
             return [];
         }
 
-        if (!(sectionId in this.#uuids)) {
+        if (!this.#ensureSection(sectionId)) {
             throw new ServerError(`Unable to re-delete marker - unexpected section id: ${sectionId}`, 400);
         }
 
@@ -1887,10 +1907,10 @@ ORDER BY id DESC;`;
     }
 
     /**
-     * Return whether the given library section existed when the backup database was initialized.
+     * Return whether the given library section exists, including libraries created after we started.
      * @param {number} sectionId */
     hasSection(sectionId) {
-        return sectionId in this.#uuids;
+        return this.#ensureSection(sectionId);
     }
 
     /**

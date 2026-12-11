@@ -111,11 +111,9 @@ function nukeSection(sectionId, deleteType) {
         throw new ServerError('Action is not enabled due to a configuration setting.', 400);
     }
 
-    // We don't know about libraries that were created after we started, so make sure
-    // that we can update the backup database before deleting anything from Plex.
+    // Make sure that we can update the backup database before deleting anything from Plex.
     if (!BackupManager.hasSection(sectionId)) {
-        throw new ServerError(`Unable to delete markers - unexpected section id: ${sectionId}. ` +
-            `If this library was recently created, restart the server and try again.`, 400);
+        throw new ServerError(`Unable to delete markers - unexpected section id: ${sectionId}`, 400);
     }
 
     // Update our marker caches before touching the backup database. If we fail to delete from the

@@ -372,10 +372,10 @@ class DeleteAllTest extends TestBase {
     }
 
     /**
-     * Nothing should be deleted if the library was created after the server started, since we don't know about it yet. */
+     * Libraries that were created after the server started should be found when deleting all markers. */
     async deleteAllNewSectionTest() {
         const movieId = TestBase.DefaultMetadata.Movie2.Id;
-        const movieMarker = await this.addMarker(movieId, 500000, 510000);
+        const oldMarker = await this.addMarker(movieId, 500000, 510000);
         const showMarker = await this.addMarker(TestBase.DefaultMetadata.Show1.Season1.Episode1.Id, 10000, 20000);
 
         const sectionId = 4;
@@ -384,19 +384,20 @@ class DeleteAllTest extends TestBase {
             VALUES                       (?,  4,          'New', 1,            'b9f6cfe5-6a5d-4a5c-8f0c-3d0c6d3f6f4e');`, [sectionId]);
         try {
             this.testDb.run('UPDATE metadata_items SET library_section_id=? WHERE id=?;', [sectionId, movieId]);
-            await this.#verifyDeleteAllRejected(sectionId);
-            this.#verifyMarkerCount(movieId, 5);
-            TestHelpers.verify(MarkerCache.markerExists(movieMarker.id), `Expected marker ${movieMarker.id} to still be cached.`);
+            const newMarker = await this.addMarker(movieId, 520000, 530000);
 
-            // It should work once the server knows about the new library.
-            await this.send(PostCommands.ServerReload);
             /** @type {{ deleted : number, backupDeleted : number, cacheDeleted : number }} */
             const data = await this.send(PostCommands.Nuke, { sectionId : sectionId, deleteType : MarkerEnum.All });
-            TestHelpers.verify(data.deleted === 5 && data.cacheDeleted === 5 && data.backupDeleted === 0,
-                `Expected 5 deleted markers and no deleted backup entries, found ${JSON.stringify(data)}`);
+            TestHelpers.verify(data.deleted === 6 && data.backupDeleted === 1,
+                `Expected 6 deleted markers and 1 deleted backup entry, found ${JSON.stringify(data)}`);
             this.#verifyNoMarkers(movieId);
             this.#verifyMarkerCount(TestBase.DefaultMetadata.Movie3.Id, 1);
-            for (const id of [movieMarker.id, showMarker.id]) {
+            TestHelpers.verify(this.#backupCount(newMarker.id) === 0,
+                `Expected marker ${newMarker.id} to be removed from the backup database.`);
+            TestHelpers.verify(!MarkerCache.markerExists(newMarker.id), `Expected marker ${newMarker.id} to be removed from the cache.`);
+
+            // Backup entries recorded while the movie was in its old library belong to that library.
+            for (const id of [oldMarker.id, showMarker.id]) {
                 TestHelpers.verify(this.#backupCount(id) === 1, `Expected marker ${id} to still be in the backup database.`);
             }
         } finally {
