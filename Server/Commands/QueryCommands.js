@@ -196,12 +196,8 @@ function allStats(sectionId) {
     let countCur = 0;
 
     for (const row of rows) {
-        // TODO: better handing of non intros/credits (i.e. commercials)
-        if (!supportedMarkerType(row.marker_type)) {
-            continue;
-        }
-
-        const isMarker = row.tag_id === PlexQueries.markerTagId();
+        // Unsupported types still need to be processed, since it might be the only row for an item.
+        const isMarker = row.tag_id === PlexQueries.markerTagId() && supportedMarkerType(row.marker_type);
         if (row.parent_id === idCur) {
             countCur += isMarker ? MarkerBreakdown.deltaFromType(1, row.marker_type) : 0;
         } else {
@@ -212,7 +208,11 @@ function allStats(sectionId) {
         }
     }
 
-    ++buckets[countCur];
+    if (rows.length > 0) {
+        buckets[countCur] ??= 0;
+        ++buckets[countCur];
+    }
+
     LegacyMarkerBreakdown.Cache[sectionId] = buckets;
 
     return buckets;

@@ -21,6 +21,7 @@ import ExtraDataTest from './TestClasses/ExtraDataTest.js';
 import FileHelpersTest from './TestClasses/FileHelpersTest.js';
 import ImageTest from './TestClasses/ImageTest.js';
 import ImportExportTest from './TestClasses/ImportExportTest.js';
+import LegacyStatsTest from './TestClasses/LegacyStatsTest.js';
 import LifecycleTest from './TestClasses/LifecycleTest.js';
 import MarkerCacheManagerTest from './TestClasses/MarkerCacheManagerTest.js';
 import MarkerEditCacheTest from './TestClasses/MarkerEditCacheTest.js';
@@ -96,6 +97,7 @@ class TestRunner {
         ExtraDataTest,
         FileHelpersTest,
         ImportExportTest,
+        LegacyStatsTest,
         LifecycleTest,
         ChapterTest,
         ConfigBootstrapTest,

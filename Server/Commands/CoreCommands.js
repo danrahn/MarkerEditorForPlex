@@ -102,6 +102,7 @@ function bulkAddPostProcess(addResult, previousMarkers) {
     }
 
     for (const add of adds) {
+        markerCounts[add.parentId] ??= 0;
         LegacyMarkerBreakdown.Update(add, markerCounts[add.parentId]++, 1);
         MarkerCache?.addMarkerToCache({
             // Gross, but need to convert from MarkerData to RawMarkerData

@@ -1,0 +1,126 @@
+import TestBase from '../TestBase.js';
+import TestHelpers from '../TestHelpers.js';
+
+import { BulkMarkerResolveType } from '../../Shared/PlexTypes.js';
+import { PostCommands } from '../../Shared/PostCommands.js';
+
+import LegacyMarkerBreakdown from '../../Server/LegacyMarkerBreakdown.js';
+import { MarkerCache } from '../../Server/MarkerCacheManager.js';
+
+/**
+ * Tests section-wide marker stats when extended marker stats are disabled.
+ */
+class LegacyStatsTest extends TestBase {
+    constructor() {
+        super();
+        this.testMethods = [
+            this.sectionStatsTest,
+            this.lastItemHasUniqueBucketTest,
+            this.unsupportedRowsTest,
+            this.onlyUnsupportedRowsTest,
+            this.emptySectionTest,
+            this.bulkAddUpdatesStatsTest,
+        ];
+    }
+
+    className() { return 'LegacyStatsTest'; }
+
+    setupConfig() { this.createConfig({ features : { extendedMarkerStats : false } }); }
+
+    /**
+     * Items without any tags should be counted, just like they are with extended stats. */
+    async sectionStatsTest() {
+        await this.#verifyStats(1, { 0 : 5, 1 : 3, 8193 : 1 }, 'TV library section stats');
+        await this.#verifyStats(2, { 0 : 1, 1 : 1, 16785409 : 1 }, 'Movie library section stats');
+    }
+
+    /**
+     * The last item in a section should be counted when no other item has the same markers. */
+    async lastItemHasUniqueBucketTest() {
+        await this.addMarker(TestBase.DefaultMetadata.Movie3.Id, 300000, 310000);
+        await this.#verifyStats(2, { 0 : 1, 2 : 1, 16785409 : 1 }, 'Movie library section stats');
+    }
+
+    /**
+     * Rows that aren't supported markers shouldn't affect an item's marker count, or whether it's counted at all. */
+    async unsupportedRowsTest() {
+        const movies = TestBase.DefaultMetadata;
+        this.testDb.run('DELETE FROM taggings;');
+
+        // First item only has a non-marker tag. Second item has a real marker between unsupported rows.
+        // Last item only has an unsupported marker type.
+        this.#addTag(movies.Movie1.Id, 2, '');
+        this.#addTag(movies.Movie2.Id, 2, '');
+        this.#addTag(movies.Movie2.Id, 1, 'credits');
+        this.#addTag(movies.Movie2.Id, 1, '');
+        this.#addTag(movies.Movie3.Id, 1, 'unsupported');
+        await this.#verifyStats(2, { 0 : 2, 4096 : 1 }, 'Movie library section stats');
+    }
+
+    /**
+     * Every item should be counted when none of them have any supported markers. */
+    async onlyUnsupportedRowsTest() {
+        const movies = TestBase.DefaultMetadata;
+        this.testDb.run('DELETE FROM taggings;');
+        for (const id of [movies.Movie1.Id, movies.Movie2.Id, movies.Movie3.Id]) {
+            this.#addTag(id, 1, '');
+        }
+
+        await this.#verifyStats(2, { 0 : 3 }, 'Movie library section stats');
+        await this.#verifyStats(1, { 0 : 9 }, 'TV library section stats');
+    }
+
+    /**
+     * Nothing should be counted for a section that doesn't have any items. */
+    async emptySectionTest() {
+        this.testDb.run('UPDATE metadata_items SET library_section_id=99 WHERE library_section_id=2;');
+        try {
+            await this.#verifyStats(2, {}, 'Empty section stats');
+        } finally {
+            this.testDb.run('UPDATE metadata_items SET library_section_id=2 WHERE library_section_id=99;');
+        }
+    }
+
+    /**
+     * Bulk adding to items that don't have any markers should update the cached stats. */
+    async bulkAddUpdatesStatsTest() {
+        await this.#verifyStats(1, { 0 : 5, 1 : 3, 8193 : 1 }, 'Stats before bulk add');
+        const result = await this.send(PostCommands.BulkAdd, {
+            id : TestBase.DefaultMetadata.Show1.Season1.Id,
+            start : 100000,
+            end : 110000,
+            type : 'intro',
+            resolveType : BulkMarkerResolveType.Fail,
+            ignored : '' });
+        TestHelpers.verify(result.applied, 'Expected bulk add to be applied.');
+
+        // Two episodes without any markers, and one with an existing intro.
+        const expected = { 0 : 3, 1 : 4, 2 : 1, 8193 : 1 };
+        await this.#verifyStats(1, expected, 'Cached stats after bulk add');
+        LegacyMarkerBreakdown.Clear();
+        await this.#verifyStats(1, expected, 'Recalculated stats after bulk add');
+    }
+
+    /**
+     * Add a row to the taggings table.
+     * @param {number} metadataId
+     * @param {number} tagId 1 for markers, anything else for other tags (genres, directors, etc.)
+     * @param {string} text The marker type */
+    #addTag(metadataId, tagId, text) {
+        this.testDb.run('INSERT INTO taggings (metadata_item_id, tag_id, `index`, text) VALUES (?, ?, 0, ?);', [metadataId, tagId, text]);
+    }
+
+    /**
+     * Verify that get_stats returns the expected buckets.
+     * @param {number} sectionId
+     * @param {{[key: number]: number}} expected
+     * @param {string} description */
+    async #verifyStats(sectionId, expected, description) {
+        TestHelpers.verify(!MarkerCache, 'Expected no marker cache with extended stats disabled.');
+        const actual = await this.send(PostCommands.GetStats, { id : sectionId });
+        TestHelpers.verify(JSON.stringify(actual) === JSON.stringify(expected),
+            `${description}: expected ${JSON.stringify(expected)}, found ${JSON.stringify(actual)}.`);
+    }
+}
+
+export default LegacyStatsTest;
