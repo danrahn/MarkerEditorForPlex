@@ -6,6 +6,7 @@ import { ConsoleLog } from '../../Shared/ConsoleLog.js';
 
 import { GetServerState, ServerState } from '../../Server/ServerState.js';
 import { ServerConfigState, ServerSettings, SslState } from '../../Shared/ServerConfig.js';
+import { Config } from '../../Server/Config/MarkerEditorConfig.js';
 import { getDefaultPlexDataPath } from '../../Server/Config/ConfigHelpers.js';
 import { PostCommands } from '../../Shared/PostCommands.js';
 import { testHostPort } from '../../Server/ServerHelpers.js';
@@ -27,6 +28,9 @@ export default class ConfigTest extends TestBase {
             this.setConfigReloadsForExtendedStats,
             this.testPort,
             this.testHostPort,
+            this.testHostPortSslCombinations,
+            this.testHostPortSslInvalidPort,
+            this.testHostPortUnbindable,
             this.testLogLevel,
             this.testAutoOpen,
             this.testExtendedStats,
@@ -296,6 +300,167 @@ export default class ConfigTest extends TestBase {
             result = await this.#configValueTestResult(setting, this.#testValue(validationData('localhost', badPort), ''));
             TestHelpers.verify(!result.isValid, `Expected known bad port to be invalid, but was marked valid.`);
             TestHelpers.verify(result.invalidMessage, `Expected an invalid message, found nothing.`);
+        }
+    }
+
+    /**
+     * Verify that ports we're currently listening on can be moved between HTTP and HTTPS,
+     * and that everything else that's in use is rejected. */
+    async testHostPortSslCombinations() {
+        const { Disabled, Enabled, Forced } = SslState;
+        await this.#withTestPorts(async ({ http, https, used, free }) => {
+            // [current state, new state, new HTTP port, new HTTPS port, expected to be valid]
+            const cases = [
+                // HTTP only. The HTTPS port isn't ours, so it's "in use" by something else.
+                [Disabled, Disabled, http, https, true],
+                [Disabled, Disabled, free, https, true],
+                [Disabled, Disabled, used, https, false],
+                [Disabled, Enabled, http, free, true],
+                [Disabled, Enabled, http, used, false],
+                [Disabled, Enabled, http, http, false],
+                [Disabled, Enabled, free, http, true],
+                [Disabled, Enabled, used, http, false],
+                [Disabled, Enabled, free, https, false],
+                [Disabled, Forced, http, http, true],
+                [Disabled, Forced, http, free, true],
+                [Disabled, Forced, http, used, false],
+                // HTTP + HTTPS
+                [Enabled, Enabled, http, https, true],
+                [Enabled, Enabled, https, http, true],
+                [Enabled, Enabled, free, http, true],
+                [Enabled, Enabled, https, free, true],
+                [Enabled, Enabled, used, http, false],
+                [Enabled, Enabled, https, used, false],
+                [Enabled, Enabled, http, http, false],
+                [Enabled, Enabled, https, https, false],
+                [Enabled, Disabled, http, https, true],
+                [Enabled, Disabled, https, https, true],
+                [Enabled, Disabled, used, https, false],
+                [Enabled, Forced, http, https, true],
+                [Enabled, Forced, http, http, true],
+                [Enabled, Forced, http, free, true],
+                [Enabled, Forced, http, used, false],
+                // HTTPS only. The HTTP port isn't ours, so it's "in use" by something else.
+                [Forced, Forced, http, https, true],
+                [Forced, Forced, http, free, true],
+                [Forced, Forced, http, http, false],
+                [Forced, Disabled, https, https, true],
+                [Forced, Disabled, free, https, true],
+                [Forced, Disabled, used, https, false],
+                [Forced, Enabled, free, https, true],
+                [Forced, Enabled, https, free, true],
+                [Forced, Enabled, https, http, false],
+                [Forced, Enabled, used, https, false],
+            ];
+
+            const portNames = { [http] : 'http', [https] : 'https', [used] : 'used', [free] : 'free' };
+            const failures = [];
+            for (const [oldState, newState, newHttp, newHttps, valid] of cases) {
+                Config.sslState = () => oldState;
+                const result = await this.#validateHostPortSsl(newHttp, newHttps, newState);
+                if (result.isValid !== valid) {
+                    failures.push(`[state ${oldState}->${newState}, HTTP=${portNames[newHttp]}, HTTPS=${portNames[newHttps]}] ` +
+                        `expected isValid=${valid}, found ${result.isValid} (${result.invalidMessage})`);
+                }
+            }
+
+            TestHelpers.verify(failures.length === 0, `Unexpected host/port validation results:\n${failures.join('\n')}`);
+        });
+    }
+
+    /**
+     * Verify that the HTTPS port is range-checked, and that an unused HTTP port isn't. */
+    async testHostPortSslInvalidPort() {
+        await this.#withTestPorts(async ({ http, free }) => {
+            Config.sslState = () => SslState.Disabled;
+            for (const badPort of [-1, 0, 65536, 70000, 'abc']) {
+                for (const sslState of [SslState.Enabled, SslState.Forced]) {
+                    const result = await this.#validateHostPortSsl(http, badPort, sslState);
+                    TestHelpers.verify(!result.isValid, `Expected HTTPS port ${badPort} to be invalid, but was marked valid.`);
+                    TestHelpers.verify(result.invalidMessage?.includes('between 1 and 65535'),
+                        `Expected a port range message for HTTPS port ${badPort}, found "${result.invalidMessage}".`);
+                }
+            }
+
+            const result = await this.#validateHostPortSsl(70000, free, SslState.Forced);
+            TestHelpers.verify(result.isValid,
+                `Expected the HTTP port to be ignored when HTTPS is forced, found "${result.invalidMessage}".`);
+        });
+    }
+
+    /**
+     * Verify that a host/port that can't even be passed to listen() is reported as
+     * invalid, and doesn't break subsequent host/port validation. */
+    async testHostPortUnbindable() {
+        await this.#withTestPorts(async ({ http, free }) => {
+            const verifyFree = async () => {
+                const result = await testHostPort('127.0.0.1', free);
+                TestHelpers.verify(result.valid, `Expected free port to be valid after a failed test, found "${result.errorCode}".`);
+            };
+
+            let direct = await testHostPort('127.0.0.1', 70000);
+            TestHelpers.verify(!direct.valid, 'Expected out-of-range port to be invalid.');
+            await verifyFree();
+
+            // Make sure we don't hold on to the valid port either.
+            direct = await testHostPort('127.0.0.1', free, '127.0.0.1', 70000);
+            TestHelpers.verify(!direct.valid, 'Expected out-of-range second port to be invalid.');
+            await verifyFree();
+
+            direct = await testHostPort('local\0host', free);
+            TestHelpers.verify(!direct.valid, 'Expected hostname with null character to be invalid.');
+            await verifyFree();
+
+            // Invalid SSL settings can be saved if HTTPS is disabled, and unchanged ports aren't
+            // range-checked, so an invalid port can still make it to testHostPort.
+            Config.sslState = () => SslState.Disabled;
+            Config.sslPort = () => 70000;
+            let result = await this.#validateHostPortSsl(free, 70000, SslState.Enabled);
+            TestHelpers.verify(!result.isValid, 'Expected unchanged but invalid HTTPS port to be invalid when enabling HTTPS.');
+            result = await this.#validateHostPortSsl(http, free, SslState.Enabled);
+            TestHelpers.verify(result.isValid, `Expected valid ports to be valid, found "${result.invalidMessage}".`);
+        });
+    }
+
+    /**
+     * Validate an HTTP/HTTPS port combination.
+     * @param {number} port
+     * @param {number} sslPort
+     * @param {number} sslState
+     * @returns {Promise<TypedSetting<string>>} */
+    #validateHostPortSsl(port, sslPort, sslState) {
+        const host = '127.0.0.1';
+        const value = JSON.stringify({ host : host, port : port, sslHost : host, sslPort : sslPort, sslState : sslState });
+        return this.#configValueTestResult(ServerSettings.HostPort, this.#testValue(value, ''));
+    }
+
+    /**
+     * Pretend that we're listening on two temporary HTTP/HTTPS ports. The caller should override Config.sslState.
+     * @param {(ports: { http: number, https: number, used: number, free: number }) => Promise<void>} callback */
+    async #withTestPorts(callback) {
+        const servers = [];
+        const closeServer = server => new Promise(resolve => { server.close(_ => resolve()); });
+        try {
+            for (let i = 0; i < 4; ++i) {
+                servers.push(await new Promise((resolve, reject) => {
+                    const server = createServer();
+                    server.on('error', reject).listen(0, '127.0.0.1', () => resolve(server));
+                }));
+            }
+
+            const [http, https, used, free] = servers.map(server => server.address().port);
+            await closeServer(servers.pop());
+            Config.host = Config.sslHost = () => '127.0.0.1';
+            Config.port = () => http;
+            Config.sslPort = () => https;
+            await callback({ http, https, used, free });
+        } finally {
+            // Remove instance overrides, restoring the class methods.
+            for (const method of ['host', 'port', 'sslHost', 'sslPort', 'sslState']) {
+                delete Config[method];
+            }
+
+            await Promise.all(servers.map(closeServer));
         }
     }
 

@@ -70,7 +70,11 @@ async function testHostPortCore(host, port, ...hostsAndPorts) {
             }).on('error', err => {
                 serverPing.close(_ => resolve({ valid : false, errorCode : err.code, failedConnection : `${listenHost}:${listenPort}` }));
             });
-        });
+        }).catch(err => ({
+            // listen() itself can throw (e.g. out-of-range port). Don't let that reject, as it would
+            // leak the other servers, and leave a rejected promise in HostPortTestQueue.
+            valid : false, errorCode : err.code, failedConnection : `${listenHost}:${listenPort}`
+        }));
     };
 
     const promises = [listenTest(host, port)];

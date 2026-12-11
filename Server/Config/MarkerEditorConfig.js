@@ -1015,7 +1015,7 @@ class MarkerEditorConfig extends ConfigBase {
                 return false; // host and port are the same as our current host/port, so it's valid
             }
 
-            if (!validPort(state.port)) {
+            if (!validPort(state.sslPort)) {
                 setting.setValid(false, `Port must be between 1 and 65535`);
                 return false;
             }
@@ -1026,7 +1026,7 @@ class MarkerEditorConfig extends ConfigBase {
         const toTest = [];
         const currentState = this.sslState();
         const httpIsOldHttps = sameHostPort(state.host, this.sslHost(), state.port, this.sslPort());
-        const httpsIsOldHttp = sameHostPort(state.sslHost, this.host(), state.sslPort, this.sslPort());
+        const httpsIsOldHttp = sameHostPort(state.sslHost, this.host(), state.sslPort, this.port());
 
         switch (state.sslState) {
             case SslState.Disabled:
