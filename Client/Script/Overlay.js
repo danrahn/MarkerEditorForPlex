@@ -99,12 +99,13 @@ export default class Overlay {
     static dismiss() {
         const main = Overlay.get();
         Overlay.#dismissing ??= animateOpacity(main, 1, 0, 250, () => {
-            // We don't want the overlay to be ripped out from under us if we're in the middle of replacing it.
-            if (!Overlay.#containerLock) {
+            // If a new overlay was built in the meantime, we've already been removed, and
+            // #dismissing might now be tracking the dismissal of that new overlay.
+            if (main.isConnected) {
                 main.parentElement.removeChild(main);
+                Overlay.#dismissing = null;
             }
 
-            Overlay.#dismissing = null;
             Tooltip.clearStaleTooltips();
         });
 
@@ -141,14 +142,12 @@ export default class Overlay {
     }
 
     /**
-     * Get the overlay node and container. Abstracts away whether we're in an overlay or not.
-     * @param {OverlayOptions} options */
-    static async #getOverlayContainers(options) {
+     * If we're already showing an overlay, fade out its content in preparation for a new overlay.
+     * @param {OverlayOptions} options The options of the new overlay.
+     * @returns {Promise<boolean>} Whether the existing overlay is still in the middle of being shown. */
+    static async #fadeOutExisting(options) {
         let inTransition = false;
-        const layoutClass = options.centered ? 'centeredOverlay' : 'defaultOverlay';
         if (Overlay.showing()) {
-            // If we're already showing an overlay, fade out the content and clear it before
-            // handing back the top-level node and container
             Log.verbose('Replacing existing overlay to display a new one.');
             const overlayNode = Overlay.get();
             overlayNode.setAttribute(Attributes.OverlayDismissible, options.dismissible ? '1' : '0');
@@ -174,22 +173,41 @@ export default class Overlay {
                             `Are you sure this is what you wanted?`);
             } else {
                 await animateOpacity(container, 1, 0, delay);
-            }
 
+                // The container's opacity resets after the animation. If the overlay was dismissed in
+                // the meantime, make sure the old content doesn't reappear before it's removed.
+                $clear(container);
+            }
+        }
+
+        return inTransition;
+    }
+
+    /**
+     * Get the overlay node and container. Abstracts away whether we're in an overlay or not.
+     * @param {OverlayOptions} options */
+    static #getOverlayContainers(options) {
+        const layoutClass = options.centered ? 'centeredOverlay' : 'defaultOverlay';
+        if (Overlay.showing()) {
+            // If we're already showing an overlay, clear it before handing back the top-level node and container
+            const overlayNode = Overlay.get();
+
+            /** @type {HTMLElement} */
+            const container = $('#overlayContainer', overlayNode);
             $clear(container);
             container.className = layoutClass; // Also removes any other classes added for the previous overlay.
-            return {
-                overlayNode,
-                container,
-                inTransition
-            };
+            return { overlayNode, container };
         }
+
+        // If an overlay is being dismissed, we can't reuse it, since it's removed once it fades out. Remove
+        // it now instead of waiting for that to happen, since it'd otherwise delay showing the new overlay.
+        Overlay.get()?.remove();
+        Overlay.#dismissing = null;
 
         // We're not already showing an overlay, build one.
         return {
             overlayNode : Overlay.#overlayNode(options),
             container : $div({ id : 'overlayContainer', class : layoutClass }),
-            inTransition : false,
         };
     }
 
@@ -220,9 +238,13 @@ export default class Overlay {
         if (Overlay.#containerLock) await Overlay.#containerLock;
         Overlay.#lock();
 
-        const replaceInline = Overlay.showing();
         const delay = options.delay === 0 ? 0 : (options.delay || 250);
-        const { overlayNode, container, inTransition } = await Overlay.#getOverlayContainers(options);
+        const inTransition = await Overlay.#fadeOutExisting(options);
+
+        // The existing overlay might have been dismissed while it was fading out, so only check whether we're replacing
+        // it now. Nothing between here and #unlock can be async, otherwise we could be dismissed partway through.
+        const replaceInline = Overlay.showing();
+        const { overlayNode, container } = Overlay.#getOverlayContainers(options);
 
         if (!options.noborder) {
             container.classList.add('darkerOverlay');
@@ -410,9 +432,10 @@ export default class Overlay {
     }
 
     /**
-     * Return whether an overlay is currently showing. */
+     * Return whether an overlay is currently showing. An overlay that's being dismissed doesn't count,
+     * as it will be removed regardless of what happens to its content. */
     static showing() {
-        return !!Overlay.get();
+        return !!Overlay.get() && !Overlay.#dismissing;
     }
 
     /**

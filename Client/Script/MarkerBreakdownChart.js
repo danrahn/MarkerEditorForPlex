@@ -84,7 +84,7 @@ class MarkerBreakdownChart {
      * @param {MarkerBreakdown} breakdown The marker breakdown data */
     static #showMarkerBreakdown(breakdownType) {
         const overlay = Overlay.get();
-        if (!overlay || !MarkerBreakdownChart.#currentBreakdown) {
+        if (!Overlay.showing() || !MarkerBreakdownChart.#currentBreakdown) {
             Log.verbose('Overlay is gone, not showing stats');
             return; // User closed out of window
         }

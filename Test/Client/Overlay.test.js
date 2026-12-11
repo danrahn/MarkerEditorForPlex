@@ -1,4 +1,4 @@
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 vi.mock('../../Client/Script/AnimationHelpers.js', () => ({
     animateOpacity : vi.fn(),
@@ -98,5 +98,271 @@ describe('Overlay inline replacement', () => {
         await buildOverlay({ forceFullscreen : false, noborder : true, delay : 0 });
         expect([...container().classList]).toEqual(['defaultOverlay']);
         expect(closeButtonCount()).toBe(1);
+    });
+});
+
+describe('Overlay dismissal', () => {
+    /** @type {{ ele: HTMLElement, finish: () => Promise<void> }[]} Animations that haven't completed. */
+    let animations = [];
+
+    /** Let any pending microtasks run. */
+    const settle = () => new Promise(resolve => { setTimeout(resolve, 0); });
+
+    /**
+     * Complete all pending animations on the given element.
+     * @param {HTMLElement} ele */
+    async function finishAnimations(ele) {
+        const finished = animations.filter(a => a.ele === ele);
+        expect(finished).not.toHaveLength(0);
+        animations = animations.filter(a => a.ele !== ele);
+        for (const animation of finished) {
+            await animation.finish();
+        }
+
+        await settle();
+    }
+
+    /** Complete all pending animations, including any that are started as a result of completing another. */
+    async function finishAllAnimations() {
+        while (animations.length > 0) {
+            await finishAnimations(animations[0].ele);
+        }
+    }
+
+    /**
+     * Adjust the opacity of the current overlay, since we're mocking out the animations that would usually do so.
+     * @param {number} opacity */
+    function setOpacity(opacity) {
+        Overlay.get().style.opacity = opacity;
+        container().style.opacity = 1;
+    }
+
+    /**
+     * Start building an overlay, without waiting for it to be displayed.
+     * @param {string} name Name of the overlay. Used as the content's class, and to find its focusBack element.
+     * @param {OverlayOptions} [options={}]
+     * @returns The overlay's dismiss callback. */
+    function startBuild(name, options={}) {
+        const onDismiss = vi.fn();
+        const focusBack = document.createElement('button');
+        focusBack.id = `${name}FocusBack`;
+        document.body.appendChild(focusBack);
+
+        const children = content();
+        children.className = name;
+        Overlay.build({ dismissible : true, focusBack : focusBack, onDismiss : onDismiss, ...options }, children);
+        return onDismiss;
+    }
+
+    /**
+     * Display an overlay, waiting for all animations to complete.
+     * @param {string} name
+     * @param {OverlayOptions} [options]
+     * @returns The overlay's dismiss callback. */
+    async function showOverlay(name, options) {
+        const onDismiss = startBuild(name, options);
+        await settle();
+        await finishAllAnimations();
+        setOpacity(1);
+        return onDismiss;
+    }
+
+    /**
+     * Verify that the given overlay (and only the given overlay) is displayed.
+     * @param {string} name */
+    function verifyShowing(name) {
+        expect(document.querySelectorAll('#mainOverlay')).toHaveLength(1);
+        expect([...container().children].map(child => child.className)).toEqual([name]);
+        expect(Overlay.showing()).toBe(true);
+    }
+
+    const pressEscape = () => window.dispatchEvent(new KeyboardEvent('keydown', { key : 'Escape' }));
+
+    beforeEach(() => {
+        animations = [];
+        animateOpacity.mockReset();
+        animateOpacity.mockImplementation((ele, _start, _end, _options, callback) => new Promise(resolve => {
+            animations.push({ ele : ele, finish : async () => { await callback?.(); resolve(); } });
+        }));
+    });
+
+    // Overlay state is static, so don't let it bleed into other tests.
+    afterEach(async () => {
+        await finishAllAnimations();
+        if (Overlay.get()) {
+            Overlay.dismiss();
+            await finishAllAnimations();
+        }
+    });
+
+    it('removes the overlay once it fades out', async () => {
+        const onDismiss = await showOverlay('old');
+        verifyShowing('old');
+
+        Overlay.dismiss();
+        expect(onDismiss).toHaveBeenCalledOnce();
+        expect(document.activeElement.id).toBe('oldFocusBack');
+        expect(Overlay.get()).not.toBeNull();
+        expect(Overlay.showing()).toBe(false);
+
+        await finishAllAnimations();
+        expect(Overlay.get()).toBeNull();
+    });
+
+    it.each([
+        ['as it starts', 1, {}],
+        ['as it starts (no delay)', 1, { delay : 0 }],
+        ['partway through', 0.5, {}],
+        ['partway through (no delay)', 0.5, { delay : 0 }],
+        ['partway through (undismissible)', 0.5, { dismissible : false }],
+    ])('keeps an overlay built while another is fading out - %s', async (_, opacity, options) => {
+        const onOldDismiss = await showOverlay('old');
+        Overlay.dismiss();
+        setOpacity(opacity);
+
+        const onNewDismiss = startBuild('new', options);
+        await settle();
+        await finishAllAnimations();
+
+        verifyShowing('new');
+        expect(Overlay.get().getAttribute('data-dismissible')).toBe(options.dismissible === false ? '0' : '1');
+        expect(onOldDismiss).toHaveBeenCalledOnce();
+        expect(onNewDismiss).not.toHaveBeenCalled();
+
+        // The new overlay's callback/focus shouldn't leak into an unrelated overlay.
+        Overlay.dismiss();
+        expect(onNewDismiss).toHaveBeenCalledOnce();
+        expect(document.activeElement.id).toBe('newFocusBack');
+        await finishAllAnimations();
+        expect(Overlay.get()).toBeNull();
+
+        await showOverlay('unrelated');
+        Overlay.dismiss();
+        expect(document.activeElement.id).toBe('unrelatedFocusBack');
+        expect(onOldDismiss).toHaveBeenCalledOnce();
+        expect(onNewDismiss).toHaveBeenCalledOnce();
+    });
+
+    it.each([
+        ['the replaced content fades out first', () => container()],
+        ['the dismissed overlay fades out first', () => Overlay.get()],
+    ])('keeps a replacement when the old overlay is dismissed mid-transition - %s', async (_, getFirst) => {
+        const onOldDismiss = await showOverlay('old');
+        const onNewDismiss = startBuild('new');
+        await settle();
+        verifyShowing('old');
+
+        pressEscape();
+        expect(onOldDismiss).toHaveBeenCalledOnce();
+        expect(document.activeElement.id).toBe('oldFocusBack');
+
+        await finishAnimations(getFirst());
+        await finishAllAnimations();
+
+        verifyShowing('new');
+        expect(onNewDismiss).not.toHaveBeenCalled();
+
+        // The new overlay should be fully functional
+        pressEscape();
+        expect(onNewDismiss).toHaveBeenCalledOnce();
+        expect(document.activeElement.id).toBe('newFocusBack');
+        await finishAllAnimations();
+        expect(Overlay.get()).toBeNull();
+    });
+
+    it('keeps a replacement when the old overlay is dismissed in the same tick', async () => {
+        await showOverlay('old');
+        const onNewDismiss = startBuild('new', { delay : 0 });
+        Overlay.dismiss();
+        await settle();
+        await finishAllAnimations();
+
+        verifyShowing('new');
+        expect(onNewDismiss).not.toHaveBeenCalled();
+    });
+
+    it('dismisses the new overlay if it already replaced the old one', async () => {
+        await showOverlay('old');
+        const onNewDismiss = startBuild('new');
+        await settle();
+        await finishAnimations(container());
+        verifyShowing('new');
+
+        Overlay.dismiss();
+        expect(onNewDismiss).toHaveBeenCalledOnce();
+        await finishAllAnimations();
+        expect(Overlay.get()).toBeNull();
+    });
+
+    it('can dismiss the new overlay while the old one is still fading out', async () => {
+        await showOverlay('first');
+        Overlay.dismiss();
+        const firstOverlay = Overlay.get();
+
+        const onSecondDismiss = startBuild('second');
+        await settle();
+        verifyShowing('second');
+        pressEscape();
+        expect(onSecondDismiss).toHaveBeenCalledOnce();
+        const secondOverlay = Overlay.get();
+        expect(secondOverlay).not.toBe(firstOverlay);
+
+        // The first dismissal completing shouldn't cause us to forget about the second.
+        await finishAnimations(firstOverlay);
+        startBuild('third');
+        await settle();
+        await finishAnimations(secondOverlay);
+        verifyShowing('third');
+    });
+
+    it('displays the last of multiple overlays built while another is fading out', async () => {
+        await showOverlay('old');
+        Overlay.dismiss();
+        startBuild('second');
+        startBuild('third');
+        await settle();
+        await finishAllAnimations();
+        verifyShowing('third');
+    });
+
+    it('keeps an overlay opened by a dismiss callback', async () => {
+        await showOverlay('old', { onDismiss : () => startBuild('new') });
+        Overlay.dismiss();
+        await settle();
+        await finishAllAnimations();
+        verifyShowing('new');
+    });
+
+    it('keeps an overlay opened by a dismiss callback that waits for the dismissal', async () => {
+        const onDismiss = async () => {
+            await Overlay.waitForDismiss();
+            startBuild('new');
+        };
+
+        await showOverlay('old', { onDismiss });
+        Overlay.dismiss();
+        await settle();
+        expect(container().firstChild.className).toBe('old');
+
+        await finishAllAnimations();
+        verifyShowing('new');
+    });
+
+    it('resumes a dismiss callback waiting for the dismissal if another overlay is shown first', async () => {
+        const onDismiss = async () => {
+            await Overlay.waitForDismiss();
+            startBuild('callback');
+        };
+
+        await showOverlay('old', { onDismiss });
+        Overlay.dismiss();
+        const oldOverlay = Overlay.get();
+        startBuild('other');
+        await settle();
+        verifyShowing('other');
+
+        await finishAnimations(oldOverlay);
+        await finishAllAnimations();
+        verifyShowing('callback');
     });
 });
