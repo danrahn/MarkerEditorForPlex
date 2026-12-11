@@ -27,6 +27,9 @@ class AuthTest extends TestBase {
     static #nextUsername = 'NewAuthUser';
     static #defaultTimeout = 3600;
 
+    /** @type {string} Everything logged to the console during the last CLI setup. */
+    #cliOutput = '';
+
     constructor() {
         super();
         this.testMethods = [
@@ -50,6 +53,8 @@ class AuthTest extends TestBase {
             this.cliSetupUnchangedCredentials,
             this.cliSetupWrongPasswordChangesNothing,
             this.cliSetupAbandonedChangesNothing,
+            this.cliSetupAbandonedInitialDisablesAuth,
+            this.cliSetupDeclineAuthKeepsLogin,
             this.cliSetupFailedUpdateChangesNothing,
             this.tamperedSessionCookieRejected,
             this.emptyCredentialsRejected,
@@ -371,26 +376,53 @@ class AuthTest extends TestBase {
     }
 
     /**
-     * CLI setup shouldn't ask for new credentials if the current password is wrong. */
+     * CLI setup shouldn't ask for new credentials if the current password is wrong, and aborting
+     * at that point should keep the existing login. */
     async cliSetupWrongPasswordChangesNothing() {
         await this.#setInitialPassword();
 
         // No answers for the new username/password, so this will fail if we're asked for them.
-        await this.#runCliSetup({ 'Current password' : ['', AuthTest.#nextPassword, '-1'] });
-        this.#verifyUser(AuthTest.#username, AuthTest.#initialPassword);
+        const config = await this.#runCliSetup({ 'Current password' : ['', AuthTest.#nextPassword, '-1'] });
+        this.#verifyCliLoginKept(config, '-1 to keep the existing login');
     }
 
     /**
-     * Giving up on a new password during CLI setup shouldn't change the username or password. */
+     * Giving up on a new password during CLI setup should keep the existing login. */
     async cliSetupAbandonedChangesNothing() {
         await this.#setInitialPassword();
-        await this.#runCliSetup({
+        const config = await this.#runCliSetup({
             'Current password' : [AuthTest.#initialPassword],
             Username : [AuthTest.#nextUsername],
-            Password : [AuthTest.#nextPassword, '-1'],
-            'Confirm password' : ['a', 'b', 'c'],
+            Password : [AuthTest.#nextPassword, AuthTest.#nextPassword, '-1'],
+            'Confirm password' : ['a', 'b', 'c', 'd', 'e', 'f'],
         });
 
+        this.#verifyCliLoginKept(config, '-1 to keep the existing login and continue setup');
+    }
+
+    /**
+     * Giving up on a password during initial CLI setup should disable auth, since there's no login to keep. */
+    async cliSetupAbandonedInitialDisablesAuth() {
+        const config = await this.#runCliSetup({
+            Username : [AuthTest.#username],
+            Password : [AuthTest.#initialPassword, AuthTest.#initialPassword, '-1'],
+            'Confirm password' : ['a', 'b', 'c', 'd', 'e', 'f'],
+        });
+
+        TestHelpers.verify(config.authentication.enabled === false, 'Expected auth to be disabled after abandoning initial CLI setup.');
+        TestHelpers.verify(this.#cliOutput.includes('-1 to disable auth and continue setup'),
+            `Expected a hint that -1 disables auth, found '${this.#cliOutput}'.`);
+        TestHelpers.verify(!User.passwordSet(), 'Expected no login after abandoning initial CLI setup.');
+    }
+
+    /**
+     * Authentication can be disabled during CLI setup without knowing the existing password. */
+    async cliSetupDeclineAuthKeepsLogin() {
+        await this.#setInitialPassword();
+
+        // No answers, so this will fail if we're asked for any credentials.
+        const config = await this.#runCliSetup({}, false /*requireAuth*/);
+        TestHelpers.verify(config.authentication.enabled === false, 'Expected auth to be disabled after declining it in CLI setup.');
         this.#verifyUser(AuthTest.#username, AuthTest.#initialPassword);
     }
 
@@ -854,6 +886,17 @@ class AuthTest extends TestBase {
         this.#verifyUser(username, password);
     }
 
+    /** Verify that aborting a credential change in CLI setup kept the existing login, and that the user was told about it. */
+    #verifyCliLoginKept(config, hint) {
+        TestHelpers.verify(config.authentication.enabled === true, 'Expected auth to stay enabled after aborting a credential change.');
+        for (const message of [hint, 'keeping the existing login']) {
+            TestHelpers.verify(this.#cliOutput.includes(message),
+                `Expected CLI setup to print '${message}', found '${this.#cliOutput}'.`);
+        }
+
+        this.#verifyUser(AuthTest.#username, AuthTest.#initialPassword);
+    }
+
     /** Verify that the given username and password are the only ones that can be used to log in. */
     #verifyUser(username, password) {
         const users = AuthDB.db().all(`SELECT username FROM ${UserTableName};`);
@@ -870,10 +913,11 @@ class AuthTest extends TestBase {
     }
 
     /**
-     * Run through CLI setup with a temporary data root, enabling authentication.
+     * Run through CLI setup with a temporary data root.
      * @param {{ [prompt: string]: string[] }} answers Ordered answers to each credential prompt.
+     * @param {boolean} requireAuth Whether to enable authentication.
      * @returns {Promise<any>} The config that was written to disk. */
-    async #runCliSetup(answers) {
+    async #runCliSetup(answers, requireAuth=true) {
         const dataRoot = mkdtempSync(join(tmpdir(), 'MarkerEditorTest-'));
         const configPath = join(dataRoot, 'config.json');
         const stdin = Object.getOwnPropertyDescriptor(process, 'stdin');
@@ -888,7 +932,9 @@ class AuthTest extends TestBase {
                 callback();
                 const prompt = chunk.toString().trim().replace(/:$/, '');
                 let answer = ''; // Use the default value for anything we don't care about.
-                if (/^Do you want to (?:require a username|change the existing)/.test(prompt)) {
+                if (prompt.startsWith('Do you want to require a username')) {
+                    answer = requireAuth ? 'y' : 'n';
+                } else if (prompt.startsWith('Do you want to change the existing')) {
                     answer = 'y';
                 } else if (prompt.startsWith('Do you want to view preview thumbnails')) {
                     answer = 'n';
@@ -908,7 +954,8 @@ class AuthTest extends TestBase {
             Object.defineProperty(process, 'stdin', { configurable : true, value : input });
             Object.defineProperty(process, 'stdout', { configurable : true, value : output });
             process.env.IS_DOCKER = '1'; // Avoids having to answer questions about local paths.
-            console.log = () => {};
+            this.#cliOutput = '';
+            console.log = (...args) => { this.#cliOutput += args.join(' ') + '\n'; };
 
             await Promise.race([FirstRunConfig(dataRoot, true /*forceCli*/), unexpectedPrompt.promise]);
             return JSON.parse(readFileSync(configPath));

@@ -190,13 +190,21 @@ async function setupSsl(config) {
 }
 
 /**
- * Set up authentication related settings. */
+ * Set up authentication related settings.
+ * @returns {Promise<boolean>} Whether authentication should stay enabled. */
 async function setupUserPass() {
+    const keepLogin = () => {
+        console.log('Username/password change aborted, keeping the existing login. Authentication is still enabled.\n');
+        return true;
+    };
+
     let existingPass = '';
-    if (User.passwordSet()) {
+    const hasLogin = User.passwordSet();
+    if (hasLogin) {
         console.log(`\n!!! Existing username/password detected !!!\n`);
         console.log(`If you choose to change the username/password, you will be asked for the existing password.`);
-        console.log(`If you do not remember your old password, you will have to manually delete auth.db\n`);
+        console.log(`If you do not remember your old password, you will have to manually delete auth.db, or restart`);
+        console.log(`setup and choose not to require a username/password.\n`);
 
         const replace = await askUserYesNo('Do you want to change the existing username/password', false);
         if (replace) {
@@ -206,11 +214,10 @@ async function setupUserPass() {
                 }
 
                 return User.loginInternal(pass);
-            }, 'Passwords do not match (-1 to abort)'); // Assume the user doesn't want '-1' as their password.
+            }, 'Passwords do not match (-1 to keep the existing login)'); // Assume the user doesn't want '-1' as their password.
 
             if (existingPass === '-1') {
-                console.log('Username/password setup aborted.');
-                return false;
+                return keepLogin();
             }
         } else {
             return true;
@@ -240,7 +247,7 @@ async function setupUserPass() {
             ++failures;
             if (failures === 3) {
                 console.log('Password verification failed, please try again' +
-                    (passes > 1 ? ' (-1 to disable auth and continue setup).\n' : '\n'));
+                    (passes > 1 ? ` (-1 to ${hasLogin ? 'keep the existing login' : 'disable auth'} and continue setup).\n` : '\n'));
                 return true;
             }
         }
@@ -253,7 +260,7 @@ async function setupUserPass() {
         failures = 0;
         password = await askUserPrivate('Password', null, validatePass, 'Password cannot be empty');
         if (abort) {
-            return false;
+            return hasLogin ? keepLogin() : false;
         }
 
         await askUserPrivate(
