@@ -390,7 +390,8 @@ class MarkerEditorConfig extends ConfigBase {
         const result = {
             success : false,
             message : '',
-            config : newConfig,
+            // Sensitive fields aren't passed back to the client
+            config : { ...newConfig, pfxPassphrase : this.#pseudoSetting('') },
         };
 
         /** @type {RawConfig} */
@@ -451,9 +452,6 @@ class MarkerEditorConfig extends ConfigBase {
         }
 
         Log.info(newJson, 'Setting new Config');
-
-        // Sensitive fields aren't passed back to the client
-        newConfig.pfxPassphrase = this.#pseudoSetting('');
 
         // Try to change the internal state first, that way we don't write the config to disk if
         // we failed to update things internally for whatever reason.
@@ -664,7 +662,7 @@ class MarkerEditorConfig extends ConfigBase {
                     await updateSingle(ServerSettings.PfxPassphrase);
                 } else {
                     passphrase = this.#ssl.pfxPassphrase.value();
-                    newConfig[ServerSettings.PfxPassphrase] = this.#ssl.pfxPassphrase.serialize(true);
+                    newConfig[ServerSettings.PfxPassphrase] = pfxPass;
                 }
 
                 if (newConfig[ServerSettings.PfxPath].isValid && newConfig[ServerSettings.PfxPassphrase].isValid) {

@@ -1,3 +1,7 @@
+import { readFileSync, rmSync, writeFileSync } from 'fs';
+import { join } from 'path';
+import { tmpdir } from 'os';
+
 import { ConsoleLog } from '../../Shared/ConsoleLog.js';
 import { PostCommands } from '../../Shared/PostCommands.js';
 
@@ -7,10 +11,38 @@ import TestHelpers from '../TestHelpers.js';
 import { Config } from '../../Server/Config/MarkerEditorConfig.js';
 import SslConfig from '../../Server/Config/SslConfig.js';
 
+/** @typedef {!import('/Shared/ServerConfig').SerializedConfig} SerializedConfig */
+
+/** Passphrase for {@link TestPfx}. */
+const TestPassphrase = 'throwaway-test-passphrase';
+
+/** Self-signed certificate that was generated for (and is only used by) these tests. */
+const TestPfx =
+    'MIIELAIBAzCCA+IGCSqGSIb3DQEHAaCCA9MEggPPMIIDyzCCAnoGCSqGSIb3DQEHBqCCAmswggJnAgEAMIICYAYJKoZIhvcNAQcB' +
+    'MF8GCSqGSIb3DQEFDTBSMDEGCSqGSIb3DQEFDDAkBBAUO0RyEwBozRfVlU3vus3lAgIIADAMBggqhkiG9w0CCQUAMB0GCWCGSAFl' +
+    'AwQBKgQQ6OqBut+gvI1d6j5JnB1mL4CCAfDZY0Oy2jpP59GNhvBGH7uvIrWgTMmCHBRR+yaG4gM9VD5J1QeixG2PY39StP8zIiIC' +
+    '8qDRgwL2H1J/xfqeG/ecexCsuIXMCaclpsCdOCF5wIwoeCpLL1ZV3PT+vdJJgJ9YQh5tYQcqe7B/3GlGZ1Fn2E8jTqfwIXOevyyV' +
+    '2F1lZxF04t+Fyle+EDp73R67CtWUYTh/oRRsrTEKx60GoAWvtW8Re1PrVXhyDm8F/pfwO7TfvYR1nCDgRDyNVyWD0xjd/tN+4tjU' +
+    'jbTB7eW0TFuU1eEO6qOltP9TFc4ht+2vNzPaXHecLSufI8fERp5KqeU5xQY259Te4S7X/dJaz5ioJiu+1PsoAM5JecoZets+6mPT' +
+    'pEl+F0eJ50UghO8Hw++2ocKlJFLp+OLnnoXVQd1k1T3lOoDghV5/SQcutPgC65t9JHY72E8KO+qyV94Q48/rGGZA2p5WTVIBAtD0' +
+    'gMMD5KWbt4BAy8aCqnWUhbYaF8D0pwKbpVlv9AJ04sKMua4Zj+P9+FJsAD92UUqvkotgFp/1EPLcDaOPIOoejT/d9mWIugrmt/+Z' +
+    'roWgEAAicSgYDqsiQCExwa++5RMHVNmEiU8m3kpXm602yIxPJpHmUtgek8T0ujY5OwFdl8M66/JDsBkx2kZEvvbz5pDwOBxqMIIB' +
+    'SQYJKoZIhvcNAQcBoIIBOgSCATYwggEyMIIBLgYLKoZIhvcNAQwKAQKggfcwgfQwXwYJKoZIhvcNAQUNMFIwMQYJKoZIhvcNAQUM' +
+    'MCQEEIqEA+z5GGEQWtIaiboEG/0CAggAMAwGCCqGSIb3DQIJBQAwHQYJYIZIAWUDBAEqBBALGKh8Ajw3wqq8vhT6QqxMBIGQtKrI' +
+    'y17gyWIZ5JgJ+7VDEc91LYtZLnTjtkjKR9c3En3mXNpPxOdGw+SzxRrw4AKzV/mjbyj3EBrqadTiQyLxzOpqFcHa3Uc5Gr/ggsVY' +
+    'Qk+UnIRUA0PTf24z1p1eAZv18rHhR3haUoc6PHfPFE1pWdpZzafctk8PW0OahdnAXLHsaf3d+844v0ajR+XdHrDkMSUwIwYJKoZI' +
+    'hvcNAQkVMRYEFGgLU4PriWAtn+S7iJd1aq/LgenTMEEwMTANBglghkgBZQMEAgEFAAQgPZPksMPVqfm6gPOkcA1Q8KzYgYGDQMRu' +
+    'bhsKU+sgIEcECLdhhStC12DBAgIIAA==';
+
+/** Where {@link TestPfx} is written to while a test is running. */
+const TestPfxPath = join(tmpdir(), `MarkerEditorTest-${process.pid}.pfx`);
+
 /**
  * Tests around how "Force HTTPS" (sslOnly) interacts with HTTPS itself being unavailable.
  * The server for these tests is started with HTTPS disabled, but sslOnly still set, which
  * is the state the config is left in after turning off HTTPS that used to be forced.
+ *
+ * Also tests that the PFX passphrase saved in the config file is used, but never sent to the client.
  */
 class SslConfigTest extends TestBase {
     constructor() {
@@ -19,6 +51,12 @@ class SslConfigTest extends TestBase {
             this.forceHttpsIgnoredWhenHttpsDisabled,
             this.disabledHttpsKeepsSubSettings,
             this.forceHttpsStillAppliesWithBrokenCertificate,
+            this.validateConfigHidesSavedPassphrase,
+            this.rejectedConfigHidesSavedPassphrase,
+            this.emptyPassphraseKeepsSavedPassphrase,
+            this.newPassphraseIsValidatedAndSaved,
+            this.wrongPassphraseIsRejected,
+            this.validatedConfigCanBeSaved,
         ];
     }
 
@@ -29,8 +67,20 @@ class SslConfigTest extends TestBase {
             ssl : {
                 enabled : false,
                 sslOnly : true,
+                pfxPath : TestPfxPath,
+                pfxPassphrase : TestPassphrase,
             }
         });
+    }
+
+    testMethodSetup() {
+        writeFileSync(TestPfxPath, Buffer.from(TestPfx, 'base64'));
+    }
+
+    /** Remove the test certificate, and undo any changes made to the config file. */
+    testMethodTeardown() {
+        rmSync(TestPfxPath, { force : true });
+        this.setupConfig();
     }
 
     /**
@@ -73,6 +123,132 @@ class SslConfigTest extends TestBase {
 
         const disabled = new SslConfig({ enabled : false, sslOnly : true });
         TestHelpers.verify(disabled.enabledInConfig === false, 'Expected enabledInConfig to be false when HTTPS is off.');
+    }
+
+    /**
+     * Validating a config can use the saved passphrase, but it can't be part of the response. */
+    async validateConfigHidesSavedPassphrase() {
+        for (const [sslEnabled, certType] of [[true, 'pfx'], [true, 'pem'], [false, 'pfx']]) {
+            const config = await this.#getSslConfig(sslEnabled, certType);
+            this.#verifyPassphraseHidden(config, 'get_config');
+            const result = await this.#validateConfig(config);
+            this.#verifyPassphraseHidden(result, `validate_config (sslEnabled=${sslEnabled}, certType=${certType})`);
+            TestHelpers.verify(result.pfxPassphrase.isValid,
+                `Expected an empty passphrase to be valid when one is already saved (sslEnabled=${sslEnabled}, certType=${certType}).`);
+        }
+    }
+
+    /**
+     * A config that can't be saved is returned to the client, but without the saved passphrase. */
+    async rejectedConfigHidesSavedPassphrase() {
+        for (const [sslEnabled, certType] of [[true, 'pfx'], [true, 'pem'], [false, 'pfx']]) {
+            const config = await this.#getSslConfig(sslEnabled, certType);
+            config.logLevel.value = 'NotALogLevel';
+            const result = await this.sendBody(PostCommands.SetConfig, { config : JSON.stringify(config) });
+            TestHelpers.verify(result.success === false && result.message.includes('logLevel'),
+                `Expected set_config to reject a bad logLevel, found success=${result.success}, message='${result.message}'.`);
+            this.#verifyPassphraseHidden(result, `set_config (sslEnabled=${sslEnabled}, certType=${certType})`);
+        }
+    }
+
+    /**
+     * An empty passphrase means "don't change it", regardless of whether HTTPS is enabled. */
+    async emptyPassphraseKeepsSavedPassphrase() {
+        for (const sslEnabled of [true, false]) {
+            const result = await Config.trySetConfig(await this.#getSslConfig(sslEnabled));
+            TestHelpers.verify(result.success, `Expected config to be saved (sslEnabled=${sslEnabled}), found '${result.message}'.`);
+            this.#verifyPassphraseHidden(result, `trySetConfig (sslEnabled=${sslEnabled})`);
+            this.#verifySavedSsl(sslEnabled);
+        }
+    }
+
+    /**
+     * A passphrase entered by the user takes precedence over the one that's already saved. */
+    async newPassphraseIsValidatedAndSaved() {
+        // Start with the wrong passphrase saved, which the user is now trying to fix.
+        const wrongPassphrase = 'not-the-passphrase';
+        this.createConfig({ ssl : { enabled : false, pfxPath : TestPfxPath, pfxPassphrase : wrongPassphrase } });
+        await this.suspend();
+        await this.resume();
+
+        const config = await this.#getSslConfig(true);
+        let validated = await this.#validateConfig(config);
+        TestHelpers.verify(!validated.pfxPassphrase.isValid, 'Expected the wrong saved passphrase to be invalid.');
+        this.#verifyPassphraseHidden(validated, 'validate_config with the wrong saved passphrase', wrongPassphrase);
+
+        config.pfxPassphrase.value = TestPassphrase;
+        validated = await this.#validateConfig(config);
+        TestHelpers.verify(validated.pfxPassphrase.isValid, 'Expected the new passphrase to be valid.');
+
+        // The client saves whatever validate_config returns, so the new value can't be lost in between.
+        const result = await Config.trySetConfig(validated);
+        TestHelpers.verify(result.success, `Expected the new passphrase to be saved, found '${result.message}'.`);
+        this.#verifyPassphraseHidden(result, 'trySetConfig with a new passphrase');
+        this.#verifySavedSsl(true);
+    }
+
+    /**
+     * The wrong passphrase should be rejected, even if the right one is already saved. */
+    async wrongPassphraseIsRejected() {
+        const config = await this.#getSslConfig(true);
+        config.pfxPassphrase.value = 'not-the-passphrase';
+        const validated = await this.#validateConfig(config);
+        TestHelpers.verify(!validated.pfxPassphrase.isValid, 'Expected the wrong passphrase to be invalid.');
+        this.#verifyPassphraseHidden(validated, 'validate_config with the wrong passphrase');
+
+        const result = await this.sendBody(PostCommands.SetConfig, { config : JSON.stringify(config) });
+        TestHelpers.verify(result.success === false && result.message.includes('pfxPassphrase'),
+            `Expected set_config to reject the wrong passphrase, found success=${result.success}, message='${result.message}'.`);
+        this.#verifyPassphraseHidden(result, 'set_config with the wrong passphrase');
+    }
+
+    /**
+     * The client saves whatever validate_config returns, so hiding the saved passphrase can't overwrite it. */
+    async validatedConfigCanBeSaved() {
+        const result = await Config.trySetConfig(await this.#validateConfig(await this.#getSslConfig(true)));
+        TestHelpers.verify(result.success, `Expected a validated config to be saved, found '${result.message}'.`);
+        this.#verifySavedSsl(true);
+    }
+
+    /**
+     * Retrieve the current config as the client sees it, with the given HTTPS settings applied.
+     * @param {boolean} sslEnabled
+     * @param {'pfx'|'pem'} certType
+     * @returns {Promise<SerializedConfig>} */
+    async #getSslConfig(sslEnabled, certType='pfx') {
+        const config = await this.send(PostCommands.GetConfig);
+        config.sslEnabled.value = sslEnabled;
+        config.sslOnly.value = false;
+        config.certType.value = certType;
+        return config;
+    }
+
+    /**
+     * @param {SerializedConfig} config
+     * @returns {Promise<SerializedConfig>} */
+    #validateConfig(config) {
+        return this.sendBody(PostCommands.ValidateConfig, { config : JSON.stringify(config) });
+    }
+
+    /**
+     * Verify that the saved passphrase isn't anywhere in the given response.
+     * @param {object} response
+     * @param {string} context
+     * @param {string} [passphrase] */
+    #verifyPassphraseHidden(response, context, passphrase=TestPassphrase) {
+        const config = response.config || response;
+        TestHelpers.verify(config.pfxPassphrase, `Expected ${context} to return a config, found ${JSON.stringify(response)}.`);
+        TestHelpers.verify(!JSON.stringify(response).includes(passphrase), `Expected ${context} to hide the saved PFX passphrase.`);
+    }
+
+    /**
+     * Verify that the config file has the right HTTPS settings, including the right passphrase.
+     * @param {boolean} enabled */
+    #verifySavedSsl(enabled) {
+        const ssl = JSON.parse(readFileSync(TestBase.testConfig).toString()).ssl;
+        TestHelpers.verify(ssl.enabled === enabled, `Expected saved ssl.enabled=${enabled}, found ${ssl.enabled}.`);
+        TestHelpers.verify(ssl.pfxPassphrase === TestPassphrase,
+            `Expected saved ssl.pfxPassphrase='${TestPassphrase}', found '${ssl.pfxPassphrase}'.`);
     }
 }
 
