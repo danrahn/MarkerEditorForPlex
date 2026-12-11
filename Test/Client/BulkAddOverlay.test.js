@@ -19,7 +19,11 @@ vi.mock('../../Client/Script/Overlay.js', () => ({
 }));
 
 vi.mock('../../Client/Script/SVGHelper.js', () => ({
-    getSvgIcon : () => document.createElementNS('http://www.w3.org/2000/svg', 'svg'),
+    getSvgIcon : icon => {
+        const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+        svg.setAttribute('data-icon', icon);
+        return svg;
+    },
 }));
 
 vi.mock('../../Client/Script/Toast.js', () => ({
@@ -32,9 +36,15 @@ vi.mock('../../Client/Script/Toast.js', () => ({
     ToastType : {},
 }));
 
+import { BulkAddStickySettings, StickySettingsBase } from '../../Client/Script/StickySettings/index.js';
 import BulkAddOverlay from '../../Client/Script/BulkAddOverlay.js';
+import { BulkMarkerResolveType } from '../../Shared/PlexTypes.js';
+import Icons from '../../Client/Script/Icons.js';
+import { msToHms } from '../../Client/Script/Common.js';
 import Overlay from '../../Client/Script/Overlay.js';
 import { ServerCommands } from '../../Client/Script/Commands.js';
+import { StickySettingsType } from '../../Client/Script/StickySettings/StickySettingsTypes.js';
+import { TableElements } from '../../Client/Script/MarkerTable/index.js';
 
 const ShowId = 1;
 const EpisodeIds = [10, 11];
@@ -50,6 +60,16 @@ function dryRunResponse() {
     }
 
     return { applied : false, episodeMap : episodeMap };
+}
+
+/**
+ * Build the dry-run response where the first episode has the given existing markers.
+ * @param {{start: number, end: number}[]} markers */
+function dryRunWithMarkers(markers) {
+    const response = dryRunResponse();
+    response.episodeMap[EpisodeIds[0]].existingMarkers = markers.map((m, i) => (
+        { id : 100 + i, index : i, start : m.start, end : m.end, markerType : 'intro' }));
+    return response;
 }
 
 const byId = id => document.getElementById(id);
@@ -89,6 +109,25 @@ const failApplyAndDismissError = async () => {
     expect(Overlay.show).toHaveBeenCalledOnce();
     const dismissError = Overlay.show.mock.lastCall[2];
     dismissError();
+    await flush();
+};
+
+/** Build a chapter response where every episode has a single chapter. */
+const chapterResponse = () => Object.fromEntries(EpisodeIds.map(id => [id, [{ name : 'Intro', start : 0, end : 5000, index : 0 }]]));
+
+/** The icon currently displayed in the button with the given id. */
+const buttonIcon = id => byId(id).querySelector('svg').getAttribute('data-icon');
+
+/** The start and end text of the first episode's row in the customization table. */
+const firstRowTimes = () => {
+    const row = customizeTable().querySelector('tbody tr');
+    return [row.children[3].innerText, row.children[4].innerText];
+};
+
+/** Set the Apply Action dropdown to the given resolve type. */
+const setApplyType = async resolveType => {
+    byId('applyTypeSelect').value = resolveType;
+    byId('applyTypeSelect').dispatchEvent(new Event('change'));
     await flush();
 };
 
@@ -175,5 +214,96 @@ describe('BulkAddOverlay', () => {
         await flush(1000);
         expect(customizeTable()).toBeNull();
         expect(Overlay.show).toHaveBeenCalledOnce();
+    });
+
+    it('extends the merge preview when the new marker ends inside an existing marker', async () => {
+        ServerCommands.checkBulkAdd.mockResolvedValue(dryRunWithMarkers([{ start : 60000, end : 90000 }]));
+        new BulkAddOverlay({ metadataId : ShowId }).show();
+        await setApplyType(BulkMarkerResolveType.Merge);
+        await typeInto('addStart', '30000');
+        await typeInto('addEnd', '70000');
+        await click('bulkAddCustomize');
+        expect(firstRowTimes()).toEqual([msToHms(30000), msToHms(90000)]);
+    });
+
+    it('extends the merge preview through a chain of overlapping existing markers', async () => {
+        ServerCommands.checkBulkAdd.mockResolvedValue(dryRunWithMarkers([
+            { start : 60000, end : 90000 },
+            { start : 85000, end : 120000 },
+            { start : 120000, end : 150000 },
+            { start : 200000, end : 210000 },
+        ]));
+
+        new BulkAddOverlay({ metadataId : ShowId }).show();
+        await setApplyType(BulkMarkerResolveType.Merge);
+        await typeInto('addStart', '30000');
+        await typeInto('addEnd', '70000');
+        await click('bulkAddCustomize');
+        expect(firstRowTimes()).toEqual([msToHms(30000), msToHms(150000)]);
+    });
+
+    it('builds customization rows with the start time in the start column', async () => {
+        const timeData = vi.spyOn(TableElements, 'timeData');
+        new BulkAddOverlay({ metadataId : ShowId }).show();
+        await typeInto('addStart', '30000');
+        await typeInto('addEnd', '70000');
+        await click('bulkAddCustomize');
+        expect(timeData).toHaveBeenCalledWith(30000);
+        expect(timeData).toHaveBeenCalledWith(70000);
+    });
+
+    it.each([
+        ['succeeds', (resolve, _reject) => resolve({ applied : false }), 0],
+        ['fails', (_resolve, reject) => reject(new Error('Request failed')), 1],
+    ])('shows the loading icon until an advanced expression bulk add %s', async (_, finish, errorCount) => {
+        let resolveAdd, rejectAdd;
+        vi.spyOn(ServerCommands, 'bulkAddCustom').mockReturnValue(new Promise((res, rej) => {
+            resolveAdd = res;
+            rejectAdd = rej;
+        }));
+
+        ServerCommands.checkBulkAdd.mockResolvedValue(dryRunWithMarkers([{ start : 10000, end : 20000 }]));
+        new BulkAddOverlay({ metadataId : ShowId }).show();
+        await typeInto('addStart', '=M1E');
+        await typeInto('addEnd', '70000');
+        await click('bulkAddApply');
+        expect(ServerCommands.bulkAddCustom).toHaveBeenCalledOnce();
+        expect(buttonIcon('bulkAddApply')).toBe(Icons.Loading);
+
+        finish(resolveAdd, rejectAdd);
+        await flush(1000);
+        expect(Overlay.show).toHaveBeenCalledTimes(errorCount);
+        expect(buttonIcon('bulkAddApply')).toBe(Icons.Confirm);
+    });
+
+    describe('when the bulk add check fails', () => {
+        beforeEach(() => {
+            ServerCommands.checkBulkAdd.mockRejectedValue(new Error('Request failed'));
+            ServerCommands.getChapters.mockResolvedValue(chapterResponse());
+            StickySettingsBase.onStickyTypeChange({ detail : StickySettingsType.Session });
+        });
+
+        afterEach(() => {
+            StickySettingsBase.onStickyTypeChange({ detail : StickySettingsType.None });
+        });
+
+        it('does not switch to chapter mode', async () => {
+            new BulkAddOverlay({ metadataId : ShowId }).show();
+            await flush();
+            await click('switchInputMethod');
+            expect(Overlay.show).toHaveBeenCalledOnce();
+            expect(byId('timeZone').classList.contains('hidden')).toBe(false);
+            expect(byId('chapterZone').classList.contains('hidden')).toBe(true);
+            expect(new BulkAddStickySettings().chapterMode()).toBe(false);
+        });
+
+        it('does not build a customization table', async () => {
+            const overlay = new BulkAddOverlay({ metadataId : ShowId });
+            overlay.show();
+            await click('bulkAddCustomize');
+            expect(Overlay.show).toHaveBeenCalledOnce();
+            expect(overlay.table()).toBeUndefined();
+            expect(customizeTable()).toBeNull();
+        });
     });
 });

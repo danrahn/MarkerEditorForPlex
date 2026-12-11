@@ -282,8 +282,9 @@ class BulkAddOverlay {
     /**
      * Toggles manual input/chapter input */
     async #onInputMethodChanged() {
-        if (!this.#serverResponse) {
-            await this.#check(); // Need full episode data from a dry-run before continuing.
+        // Need full episode data from a dry-run before continuing.
+        if (!this.#serverResponse && !await this.#check()) {
+            return;
         }
 
         if ($('#baselineEpisode').children?.length === 0) {
@@ -496,8 +497,7 @@ class BulkAddOverlay {
         }
 
         if (this.#startInput.isAdvanced() || this.#endInput.isAdvanced()) {
-            this.#applyAdvancedExpression();
-            return;
+            return this.#applyAdvancedExpression();
         }
 
         // No advanced references, so we have a static start/end for all markers.
@@ -731,7 +731,9 @@ class BulkAddOverlay {
     async #onCustomizeClickAsync() {
         if (!this.#serverResponse) {
             ButtonCreator.setIcon($('#bulkAddCustomize'), Icons.Loading, ThemeColors.Primary);
-            await this.#check();
+            if (!await this.#check()) {
+                return;
+            }
         }
 
         await this.#showCustomizeTable();
@@ -740,13 +742,16 @@ class BulkAddOverlay {
 
     /**
      * Request current marker statistics for the given episode group to check whether
-     * a bulk add will conflict with anything. */
+     * a bulk add will conflict with anything.
+     * @returns {Promise<boolean>} Whether the check succeeded. On failure, an error overlay replaces this dialog. */
     async #check() {
         try {
             this.#serverResponse = await ServerCommands.checkBulkAdd(this.#mediaItem.metadataId);
             await this.#showCustomizeTable();
+            return true;
         } catch (err) {
             errorResponseOverlay('Unable to check bulk add, please try again later', err, this.show.bind(this));
+            return false;
         }
     }
 
@@ -881,7 +886,7 @@ class BulkAddRow extends BulkActionRow {
             this.createCheckbox(true, this.#episodeInfo.metadataId),
             `S${pad0(this.#episodeInfo.seasonIndex, 2)}E${pad0(this.#episodeInfo.index, 2)}`,
             this.#episodeInfo.title,
-            isNaN(startTime) ? '-' : TableElements.timeData(endTime),
+            isNaN(startTime) ? '-' : TableElements.timeData(startTime),
             isNaN(endTime) ? '-' : TableElements.timeData(endTime));
         this.#titleTd = this.row.children[2];
         this.#startTd = this.row.children[3];
@@ -1051,6 +1056,7 @@ class BulkAddRow extends BulkActionRow {
                 tt.addLine(`Overlaps with existing marker [${msToHms(existingMarker.start)}-${msToHms(existingMarker.end)}]`);
                 if (resolveType === BulkMarkerResolveType.Merge) {
                     start = Math.min(start, existingMarker.start);
+                    end = Math.max(end, existingMarker.end);
                 }
 
                 this.#startTd.classList.add(warnClass);
