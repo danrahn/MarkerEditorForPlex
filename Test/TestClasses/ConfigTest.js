@@ -46,6 +46,7 @@ export default class ConfigTest extends TestBase {
             this.validateConfigValueRejectsMalformedJsonTest,
             this.validateConfigValueRejectsUnknownSettingTest,
             this.baseUrlNormalizesMissingLeadingSlashTest,
+            this.baseUrlPostRequestsIgnoreCaseTest,
             this.baseUrlEmptyStringNormalizesToRootTest,
             // Must run last - this enables auth which persists for remaining tests.
             this.setConfigRestartsForAuthenticationToggle,
@@ -808,6 +809,42 @@ export default class ConfigTest extends TestBase {
         const updated = await this.#getConfig();
         TestHelpers.verify(updated.baseUrl.value === '/myapp/',
             `Expected baseUrl='myapp' to normalize to '/myapp/', found '${updated.baseUrl.value}'.`);
+    }
+
+    /**
+     * POST requests should be found regardless of the casing of the configured or requested base URL. */
+    async baseUrlPostRequestsIgnoreCaseTest() {
+        for (const baseUrl of ['/markerEditor', '/markereditor/']) {
+            const config = await this.#getConfig();
+            config.baseUrl.value = baseUrl;
+            await this.#setConfig(config);
+            await this.#waitForRunningState();
+
+            for (const prefix of ['markerEditor/', 'markereditor/', 'MARKEREDITOR/', '']) {
+                for (const endpoint of ['get_sections', 'GET_SECTIONS', 'get_sections?a=/b/']) {
+                    const url = prefix + endpoint;
+                    const libraries = await this.send(url);
+                    TestHelpers.verify(libraries instanceof Array && libraries.length === 2,
+                        `Expected POST "${url}" to succeed with baseUrl "${baseUrl}", found ${JSON.stringify(libraries)}.`);
+                }
+            }
+
+            for (const url of ['markerEditorOther/get_sections', 'markerEditor/get_sections/', 'markerEditor/markerEditor/get_sections']) {
+                using _expectFailure = new ExpectLog(ConsoleLog.Level.Error);
+                const response = await this.send(url, {}, true /*raw*/);
+                await TestHelpers.verifyError(response, 404, `POST "${url}" with baseUrl "${baseUrl}"`);
+            }
+
+            // Make sure the suspended whitelist looks at the URL without the base.
+            await this.send(`markerEditor/${PostCommands.ServerSuspend}`);
+            TestHelpers.verify(GetServerState() === ServerState.Suspended,
+                `Expected server state=${ServerState.Suspended} after suspending with baseUrl "${baseUrl}", found ${GetServerState()}.`);
+            const response = await this.send('markerEditor/GET_SECTIONS', {}, true /*raw*/);
+            await TestHelpers.verifyError(response, 503, `get_sections while suspended with baseUrl "${baseUrl}"`);
+            await this.send(`markerEditor/${PostCommands.ServerResume}`);
+            TestHelpers.verify(GetServerState() === ServerState.Running,
+                `Expected server state=${ServerState.Running} after resuming with baseUrl "${baseUrl}", found ${GetServerState()}.`);
+        }
     }
 
     /**

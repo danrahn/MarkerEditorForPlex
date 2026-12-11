@@ -224,7 +224,7 @@ function serverPost(req, res) {
  * @param {ExpressResponse} res */
 async function handlePost(req, res) {
     let url = req.url.toLowerCase();
-    const baseUrl = Config.baseUrl();
+    const baseUrl = Config.baseUrl().toLowerCase();
     if (url.startsWith(baseUrl)) {
         url = '/' + url.substring(baseUrl.length);
     }
