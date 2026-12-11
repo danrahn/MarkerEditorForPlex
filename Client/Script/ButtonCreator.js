@@ -154,6 +154,7 @@ class ButtonCreator {
         const svg = $$('svg', button);
         if (!svg) {
             Log.warn('Called setIcon on non-icon button!');
+            return;
         }
 
         const attrib = { width : svg.getAttribute('width') || 20, height : svg.getAttribute('height') || 20 };
