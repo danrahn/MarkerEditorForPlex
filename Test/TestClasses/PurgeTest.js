@@ -23,6 +23,8 @@ class PurgeTest extends TestBase {
             this.ignorePurgesOfNonexistentMarkerNoOpTest,
             this.restorePurgeMovieMarkerTest,
             this.concurrentPurgesFromTwoSectionsTest,
+            this.readdedEpisodeSkipsOtherServerActionsTest,
+            this.readdedEpisodeInNewSectionTest,
         ];
     }
 
@@ -412,6 +414,99 @@ class PurgeTest extends TestBase {
             `Expected TV purges to be cleared after restore, found ${Object.keys(tvAfterRestore).length} entries.`);
         TestHelpers.verify(!!movieAfterRestore[movie.Id]?.[purgedMv.id],
             `Expected movie purge ${purgedMv.id} to remain after restoring an unrelated TV purge.`);
+    }
+
+    /**
+     * Ensure that updating actions after an episode is deleted and re-added doesn't change another
+     * server's actions, even if they're for the same marker id. */
+    async readdedEpisodeSkipsOtherServerActionsTest() {
+        await this.#verifyReaddedEpisode(1 /*newSectionId*/);
+    }
+
+    /**
+     * Same as above, but the episode is re-added to a different library on the same server. The original
+     * actions are still associated with the old library's section_uuid, but should be updated. */
+    async readdedEpisodeInNewSectionTest() {
+        const newSectionId = 4;
+        this.testDb.run(`
+            INSERT INTO library_sections (id, library_id, name, section_type, uuid)
+            VALUES                       (?,  4,          'TV2', 2,           'b9f6cfe5-6a5d-4a5c-8f0c-3d0c6d3f6f4e');`,
+        [newSectionId]);
+        try {
+            await this.#verifyReaddedEpisode(newSectionId);
+        } finally {
+            this.testDb.run('DELETE FROM library_sections WHERE id=?;', [newSectionId]);
+        }
+    }
+
+    /**
+     * Add and edit a marker, then delete its episode and re-add it (i.e. the same guid, but a new metadata id), making
+     * sure that only this server's actions are updated to point to the new episode.
+     * @param {number} newSectionId The library section to add the new episode to. */
+    async #verifyReaddedEpisode(newSectionId) {
+        const show = TestBase.DefaultMetadata.Show1;
+        const season = show.Season1;
+        const episode = season.Episode3; // Episodes 1 and 2 share their guid with other items.
+        const readded = { show_id : 500, season_id : 501, parent_id : 502 };
+        const foreign = { show_id : 7600001, season_id : 7600002, parent_id : 7600003 };
+        const foreignUuid = 'foreign-server-uuid';
+
+        // Edit the marker so that there are multiple actions that need to be updated.
+        const marker = await this.addMarker(episode.Id, 5000, 15000);
+        await this.editMarker(marker.id, 6000, 16000);
+
+        const original = { show_id : show.Id, season_id : season.Id, parent_id : episode.Id };
+        const { uuid } = this.testDb.get('SELECT uuid FROM library_sections WHERE id=1;');
+        this.#verifyActionIds(marker.id, uuid, 2, original);
+
+        this.backupDb.run(`
+            INSERT INTO actions (
+                op, marker_id, parent_id, season_id, show_id, section_id, start, end, created_at, extra_data, section_uuid
+            ) VALUES (
+                1, ?, ?, ?, ?, 1, 5000, 15000, (strftime('%s','now')), '', ?
+            );`, [marker.id, foreign.parent_id, foreign.season_id, foreign.show_id, foreignUuid]);
+
+        const { guid } = this.testDb.get('SELECT guid FROM metadata_items WHERE id=?;', [episode.Id]);
+        const insertItem = (id, sectionId, type, parentId, title, index, itemGuid) => this.testDb.run(`
+            INSERT INTO metadata_items (id, library_section_id, metadata_type, parent_id, title, \`index\`, guid)
+            VALUES                     (?,  ?,                  ?,             ?,         ?,     ?,         ?);`,
+        [id, sectionId, type, parentId, title, index, itemGuid]);
+
+        this.testDb.run('DELETE FROM taggings WHERE id=?;', [marker.id]);
+        this.testDb.run('DELETE FROM metadata_items WHERE id=?;', [episode.Id]);
+        try {
+            insertItem(readded.show_id, newSectionId, 2, null, 'Readded Show', 1, 'readdedShow');
+            insertItem(readded.season_id, newSectionId, 3, readded.show_id, 'Readded Season', 1, 'readdedSeason');
+            insertItem(readded.parent_id, newSectionId, 4, readded.season_id, 'Episode3', 3, guid);
+
+            await this.send(PostCommands.ServerReload);
+
+            this.#verifyActionIds(marker.id, uuid, 2, readded);
+            this.#verifyActionIds(marker.id, foreignUuid, 1, foreign);
+        } finally {
+            // Metadata items aren't reset between tests.
+            this.testDb.run('DELETE FROM metadata_items WHERE id IN (?, ?, ?);', Object.values(readded));
+            insertItem(episode.Id, 1, 4, season.Id, 'Episode3', 3, guid);
+        }
+    }
+
+    /**
+     * Verify that all actions for the given marker have the expected metadata ids.
+     * @param {number} markerId
+     * @param {string} sectionUuid
+     * @param {number} expectedCount The number of actions we expect to find.
+     * @param {{ show_id: number, season_id: number, parent_id: number }} expectedIds */
+    #verifyActionIds(markerId, sectionUuid, expectedCount, expectedIds) {
+        const actions = this.backupDb.all(
+            'SELECT show_id, season_id, parent_id FROM actions WHERE marker_id=? AND section_uuid=?;', [markerId, sectionUuid]);
+        TestHelpers.verify(actions.length === expectedCount,
+            `Expected ${expectedCount} action(s) for marker ${markerId} in section ${sectionUuid}, found ${actions.length}.`);
+        for (const action of actions) {
+            for (const [column, expected] of Object.entries(expectedIds)) {
+                TestHelpers.verify(action[column] === expected,
+                    `Expected ${column} in section ${sectionUuid} to be ${expected}, found ${action[column]}.`);
+            }
+        }
     }
 
     /**

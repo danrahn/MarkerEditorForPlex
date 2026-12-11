@@ -1305,8 +1305,8 @@ ORDER BY id DESC;`;
      * @param {number} seasonId
      * @param {number} showId */
     #updateMarkerMetadataIds(action, episodeId, seasonId, showId) {
-        const query = `UPDATE actions SET parent_id=?, season_id=?, show_id=? WHERE marker_id=?`;
-        this.#actions.run(query, [episodeId, seasonId, showId, action.marker_id]);
+        const query = `UPDATE actions SET parent_id=?, season_id=?, show_id=? WHERE marker_id=? AND section_uuid=?`;
+        this.#actions.run(query, [episodeId, seasonId, showId, action.marker_id, action.section_uuid]);
     }
 
     /**
