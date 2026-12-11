@@ -1,5 +1,5 @@
 import { contentType, lookup } from 'mime-types';
-import { join } from 'path';
+import { join, relative, sep } from 'path';
 import { readFile } from 'fs';
 
 /** @typedef {!import('express').Request} ExpressRequest */
@@ -53,6 +53,16 @@ class GETHandler {
      * Only allow access to static resources. */
     static #noAuthRegex = /^(\/|.*\.(css|html|js|svg))$/i;
     /* eslint-enable prefer-named-capture-group */
+
+    /**
+     * Returns whether the given static file can be requested. In addition to the raw url, check where the path
+     * actually ends up, since the url might contain extra slashes that hide a '..' from the whitelist.
+     * @param {string} url
+     * @param {string} readPath The canonical path that will be read for the given url. */
+    static #isWhitelisted(url, readPath) {
+        const resolvedUrl = '/' + relative(AssetRoot(), readPath).split(sep).join('/');
+        return GETHandler.#whitelistRegex.test(url) && GETHandler.#whitelistRegex.test(resolvedUrl);
+    }
 
     /**
      * The base URL always ends with a slash. If we get a request for the base URL without it, relative paths
@@ -149,13 +159,14 @@ class GETHandler {
             return;
         }
 
-        if (!GETHandler.#whitelistRegex.test(url)) {
+        const readPath = GETHandler.#staticReadPath(url, cacheable);
+        if (!GETHandler.#isWhitelisted(url, readPath)) {
             Log.warn(url, `Attempting to access url that is not whitelisted`);
             res.writeHead(404).end('Not Found');
             return;
         }
 
-        readFile(GETHandler.#staticReadPath(url, cacheable), (err, contents) => {
+        readFile(readPath, (err, contents) => {
             if (err) {
                 Log.warn(`Unable to serve ${url}: ${err.message}`);
                 res.writeHead(404).end(`Not Found: ${err.message}`);

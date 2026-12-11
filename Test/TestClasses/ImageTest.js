@@ -16,6 +16,8 @@ class ImageTest extends TestBase {
             this.test200OnAllSVGs,
             this.testMissingSVG,
             this.testSVGPathTraversalRejected,
+            this.testStaticFilePathTraversalRejected,
+            this.testStaticFilesAvailable,
         ];
     }
 
@@ -55,15 +57,72 @@ class ImageTest extends TestBase {
     async testSVGPathTraversalRejected() {
         for (const icon of ['..\\package.json', '..\\..\\package.json', '..\\..\\Client\\Script\\index.js', '..%5C..%5Cpackage.json']) {
             using _expectFailure = new ExpectLog(ConsoleLog.Level.Error);
-            const status = await new Promise((resolve, reject) => {
-                request({ host : 'localhost', port : 3233, path : `/i/${icon}` }, res => {
-                    res.resume();
-                    resolve(res.statusCode);
-                }).on('error', reject).end();
-            });
-
+            const status = await this.#getRawStatus(`/i/${icon}`);
             TestHelpers.verify(status === 400, `Expected request for icon "${icon}" to return 400, found ${status}`);
         }
+    }
+
+    /**
+     * Static file requests must not be able to escape the Client/Shared/SVG directories. Like SVGs, send
+     * the raw path, since fetch would normalize it before it gets to the server. */
+    async testStaticFilePathTraversalRejected() {
+        const paths = [
+            '/client///../package.json',
+            '/Client///../Server/GETHandler.js',
+            '/shared///../package.json',
+            '/svg///../package.json',
+            '//client///../package.json',
+            '/client//\\../package.json',
+            '/client/\\/..\\package.json',
+            '/client/\\\\..\\package.json',
+            '/client///../../package.json',
+            '/client///%2e%2e/package.json',
+            '/client/..%2fpackage.json',
+            '/client///../package.json?/../../Client/Script/index.js',
+            '/dist///../package.json',
+            '/../package.json',
+            '/client-other/../package.json',
+        ];
+
+        const allowed = [];
+        for (const path of paths) {
+            const status = await this.#getRawStatus(path);
+            if (status !== 404) {
+                allowed.push(`${path} (${status})`);
+            }
+        }
+
+        TestHelpers.verify(allowed.length === 0, `Expected all requests to return 404, but these did not: ${allowed.join(', ')}`);
+    }
+
+    /**
+     * Files inside the Client/Shared/SVG directories (and the main page) should still be available. */
+    async testStaticFilesAvailable() {
+        const paths = [
+            '/',
+            '/index.html',
+            '/Client/Script/index.js',
+            '/Client/Style/style.css',
+            '/Shared/MarkerType.js',
+            '/SVG/favicon.svg',
+        ];
+        for (const path of paths) {
+            const status = await this.#getRawStatus(path);
+            TestHelpers.verify(status === 200, `Expected request for "${path}" to return 200, found ${status}`);
+        }
+    }
+
+    /**
+     * Send a GET request without normalizing the path, returning the status code of the response.
+     * @param {string} path
+     * @returns {Promise<number>} */
+    #getRawStatus(path) {
+        return new Promise((resolve, reject) => {
+            request({ host : 'localhost', port : 3233, path : path }, res => {
+                res.resume();
+                resolve(res.statusCode);
+            }).on('error', reject).end();
+        });
     }
 
     /**
