@@ -653,26 +653,37 @@ ORDER BY e.\`index\` ASC;`;
     /**
      * Retrieve episode info for an episode with the given guid, if any.
      * @param {string} guid
-     * @returns {{ id: number, season_id: number, show_id: number }} */
-    getEpisodeFromGuid(guid) {
+     * @param {number} sectionId The section to prefer if multiple sections have an episode with the given guid.
+     * @returns {{ id: number, season_id: number, show_id: number, section_id: number }} */
+    getEpisodeFromGuid(guid, sectionId) {
         const query = `
     SELECT
         e.id AS id,
         p.id AS season_id,
-        p.parent_id AS show_id
+        p.parent_id AS show_id,
+        e.library_section_id AS section_id
     FROM metadata_items e
         INNER JOIN metadata_items p on e.parent_id=p.id
-    WHERE e.guid=?;`;
-        return this.#database.get(query, [guid]);
+    WHERE e.guid=?
+    ORDER BY e.library_section_id=? DESC
+    LIMIT 1;`;
+        return this.#database.get(query, [guid, sectionId]);
     }
 
     /**
      * Retrieve the movie id for a movie with the given guid, if any.
      * @param {string} guid
-     * @returns {{ id: number, season_id: -1, show_id: -1 }} */
-    getMovieFromGuid(guid) {
-        const movie = this.#database.get(`SELECT movie.id AS id FROM metadata_items movie WHERE movie.guid=?;`, [guid]);
-        return movie ? { id : movie.id, season_id : -1, show_id : -1 } : movie;
+     * @param {number} sectionId The section to prefer if multiple sections have a movie with the given guid.
+     * @returns {{ id: number, season_id: -1, show_id: -1, section_id: number }} */
+    getMovieFromGuid(guid, sectionId) {
+        const query = `
+    SELECT movie.id AS id, movie.library_section_id AS section_id
+    FROM metadata_items movie
+    WHERE movie.guid=?
+    ORDER BY movie.library_section_id=? DESC
+    LIMIT 1;`;
+        const movie = this.#database.get(query, [guid, sectionId]);
+        return movie ? { id : movie.id, season_id : -1, show_id : -1, section_id : movie.section_id } : movie;
     }
 
     /**

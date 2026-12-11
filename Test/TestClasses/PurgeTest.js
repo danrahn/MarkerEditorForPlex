@@ -25,6 +25,9 @@ class PurgeTest extends TestBase {
             this.concurrentPurgesFromTwoSectionsTest,
             this.readdedEpisodeSkipsOtherServerActionsTest,
             this.readdedEpisodeInNewSectionTest,
+            this.readdedEpisodePurgeTest,
+            this.readdedMoviePurgeTest,
+            this.readdedItemWithCopyInOtherSectionTest,
         ];
     }
 
@@ -427,16 +430,62 @@ class PurgeTest extends TestBase {
      * Same as above, but the episode is re-added to a different library on the same server. The original
      * actions are still associated with the old library's section_uuid, but should be updated. */
     async readdedEpisodeInNewSectionTest() {
-        const newSectionId = 4;
-        this.testDb.run(`
-            INSERT INTO library_sections (id, library_id, name, section_type, uuid)
-            VALUES                       (?,  4,          'TV2', 2,           'b9f6cfe5-6a5d-4a5c-8f0c-3d0c6d3f6f4e');`,
-        [newSectionId]);
-        try {
-            await this.#verifyReaddedEpisode(newSectionId);
-        } finally {
-            this.testDb.run('DELETE FROM library_sections WHERE id=?;', [newSectionId]);
-        }
+        await this.#withNewSection(sectionId => this.#verifyReaddedEpisode(sectionId));
+    }
+
+    /**
+     * Ensure the purged markers of a deleted and re-added episode are reported without having to reload again. */
+    async readdedEpisodePurgeTest() {
+        const readded = { show_id : 500, season_id : 501, parent_id : 502 };
+        await this.#verifyReaddedPurges(TestBase.DefaultMetadata.Show1.Season1.Episode3.Id, 1 /*sectionId*/, readded);
+    }
+
+    /**
+     * Same as above, but for a movie. */
+    async readdedMoviePurgeTest() {
+        const readded = { show_id : -1, season_id : -1, parent_id : 502 };
+        await this.#verifyReaddedPurges(TestBase.DefaultMetadata.Movie1.Id, 2 /*sectionId*/, readded);
+    }
+
+    /**
+     * Ensure the purged markers of a deleted and re-added item aren't associated with a copy of the same
+     * item in a different library. */
+    async readdedItemWithCopyInOtherSectionTest() {
+        // Lower ids than the re-added items, so they're the first ones found when searching for the guid.
+        const showCopy = { show_id : 400, season_id : 401, parent_id : 402 };
+        const movieCopy = { show_id : -1, season_id : -1, parent_id : 403 };
+        const getGuid = id => this.testDb.get('SELECT guid FROM metadata_items WHERE id=?;', [id]).guid;
+        const verifyCopy = async (sectionId, copyId) => {
+            const purges = await this.send(PostCommands.AllPurges, { sectionId });
+            TestHelpers.verify(Object.keys(purges).length === 0,
+                `Expected no purges in the other library, found ${JSON.stringify(purges)}.`);
+            const markers = this.testDb.all('SELECT id FROM taggings WHERE metadata_item_id=?;', [copyId]);
+            TestHelpers.verify(markers.length === 0,
+                `Expected no markers to be added to the other library, found ${markers.length}.`);
+        };
+
+        await this.#withNewSection(async sectionId => {
+            const episode = TestBase.DefaultMetadata.Show1.Season1.Episode3;
+            this.#insertShowAndSeason(showCopy, sectionId);
+            this.#insertItem(showCopy.parent_id, sectionId, 4, showCopy.season_id, 'Episode3', 3, getGuid(episode.Id));
+            try {
+                await this.#verifyReaddedPurges(episode.Id, 1 /*sectionId*/, { show_id : 500, season_id : 501, parent_id : 502 });
+                await verifyCopy(sectionId, showCopy.parent_id);
+            } finally {
+                this.#deleteItems(showCopy);
+            }
+        });
+
+        await this.#withNewSection(async sectionId => {
+            const movie = TestBase.DefaultMetadata.Movie1;
+            this.#insertItem(movieCopy.parent_id, sectionId, 1, null, 'Movie1', 1, getGuid(movie.Id));
+            try {
+                await this.#verifyReaddedPurges(movie.Id, 2 /*sectionId*/, { show_id : -1, season_id : -1, parent_id : 503 });
+                await verifyCopy(sectionId, movieCopy.parent_id);
+            } finally {
+                this.#deleteItems(movieCopy);
+            }
+        }, 1 /*sectionType*/);
     }
 
     /**
@@ -466,28 +515,167 @@ class PurgeTest extends TestBase {
                 1, ?, ?, ?, ?, 1, 5000, 15000, (strftime('%s','now')), '', ?
             );`, [marker.id, foreign.parent_id, foreign.season_id, foreign.show_id, foreignUuid]);
 
-        const { guid } = this.testDb.get('SELECT guid FROM metadata_items WHERE id=?;', [episode.Id]);
-        const insertItem = (id, sectionId, type, parentId, title, index, itemGuid) => this.testDb.run(`
-            INSERT INTO metadata_items (id, library_section_id, metadata_type, parent_id, title, \`index\`, guid)
-            VALUES                     (?,  ?,                  ?,             ?,         ?,     ?,         ?);`,
-        [id, sectionId, type, parentId, title, index, itemGuid]);
-
         this.testDb.run('DELETE FROM taggings WHERE id=?;', [marker.id]);
-        this.testDb.run('DELETE FROM metadata_items WHERE id=?;', [episode.Id]);
-        try {
-            insertItem(readded.show_id, newSectionId, 2, null, 'Readded Show', 1, 'readdedShow');
-            insertItem(readded.season_id, newSectionId, 3, readded.show_id, 'Readded Season', 1, 'readdedSeason');
-            insertItem(readded.parent_id, newSectionId, 4, readded.season_id, 'Episode3', 3, guid);
-
-            await this.send(PostCommands.ServerReload);
-
+        await this.#withReaddedItem(episode.Id, newSectionId, readded, async () => {
             this.#verifyActionIds(marker.id, uuid, 2, readded);
             this.#verifyActionIds(marker.id, foreignUuid, 1, foreign);
-        } finally {
-            // Metadata items aren't reset between tests.
-            this.testDb.run('DELETE FROM metadata_items WHERE id IN (?, ?, ?);', Object.values(readded));
-            insertItem(episode.Id, 1, 4, season.Id, 'Episode3', 3, guid);
+
+            // The actions still belong to the old library, so don't report (and potentially restore) an item in a new one.
+            const purges = await this.send(PostCommands.AllPurges, { sectionId : 1 });
+            const reported = !!purges[readded.show_id]?.[readded.season_id]?.[readded.parent_id]?.[marker.id];
+            TestHelpers.verify(reported === (newSectionId === 1),
+                `Unexpected purges for an item re-added to section ${newSectionId}: ${JSON.stringify(purges)}`);
+        });
+    }
+
+    /**
+     * Delete and re-add an item that has two markers that were purged and one that still exists. Verify that only the
+     * purged markers are reported, and that they can be restored/ignored.
+     * @param {number} itemId The metadata id of the original episode/movie.
+     * @param {number} sectionId
+     * @param {{ show_id: number, season_id: number, parent_id: number }} readded The new metadata ids. */
+    async #verifyReaddedPurges(itemId, sectionId, readded) {
+        const toRestore = await this.addMarker(itemId, 5000, 15000);
+        const toIgnore = await this.addMarker(itemId, 20000, 30000);
+        const existing = await this.addMarker(itemId, 40000, 50000);
+        this.testDb.run('DELETE FROM taggings WHERE id IN (?, ?);', [toRestore.id, toIgnore.id]);
+        this.testDb.run('UPDATE taggings SET metadata_item_id=? WHERE id=?;', [readded.parent_id, existing.id]);
+
+        const isMovie = readded.show_id === -1;
+        const hierarchy = isMovie ? [readded.parent_id] : [readded.show_id, readded.season_id, readded.parent_id];
+        const verifyPurges = async (...expected) => {
+            let purges = await this.send(PostCommands.AllPurges, { sectionId });
+            for (const id of expected.length > 0 ? hierarchy : []) {
+                TestHelpers.verify(Object.keys(purges).length === 1 && purges[id],
+                    `Expected all_purges to only include ${hierarchy.join('/')}, found ${JSON.stringify(purges)}.`);
+                purges = purges[id];
+            }
+
+            TestHelpers.verify(Object.keys(purges).length === expected.length,
+                `Expected all_purges to include ${expected.length} marker(s), found ${JSON.stringify(purges)}.`);
+
+            const purgeCheck = await this.send(PostCommands.PurgeCheck, { id : readded.parent_id });
+            TestHelpers.verify(purgeCheck.length === expected.length,
+                `Expected purge_check to find ${expected.length} marker(s), found ${purgeCheck.length}.`);
+
+            for (const marker of expected) {
+                for (const action of [purges[marker.id], purgeCheck.find(a => a.marker_id === marker.id)]) {
+                    this.#verifyPurgedAction(
+                        action, marker.id, readded.parent_id, sectionId, 'intro', marker.start, marker.end, false);
+                    TestHelpers.verify(action.season_id === readded.season_id && action.show_id === readded.show_id,
+                        `Expected season/show ids ${readded.season_id}/${readded.show_id}, found ${action.season_id}/${action.show_id}.`);
+                    const itemData = isMovie ? action.movieData : action.episodeData;
+                    TestHelpers.verify(itemData?.metadataId === readded.parent_id,
+                        `Expected purge to include metadata for ${readded.parent_id}, found ${itemData?.metadataId}.`);
+                }
+            }
+        };
+
+        await this.#withReaddedItem(itemId, sectionId, readded, async () => {
+            await verifyPurges(toRestore, toIgnore);
+
+            const response = await this.sendBody(PostCommands.RestorePurges, {
+                restoreInfo : JSON.stringify({ restoreIds : [toRestore.id], redeleteIds : [] }),
+                sectionId : sectionId,
+                resolveType : MarkerConflictResolution.Overwrite,
+            });
+
+            TestHelpers.checkError(response);
+            const restored = response.newMarkers[readded.parent_id];
+            TestHelpers.verify(restored?.length === 1 && Object.keys(response.newMarkers).length === 1,
+                `Expected a single restored marker for ${readded.parent_id}, found ${JSON.stringify(response.newMarkers)}.`);
+            TestHelpers.validateMarker(restored[0], 'intro', readded.parent_id, readded.season_id, readded.show_id,
+                toRestore.start, toRestore.end, 0, false, this.testDb);
+            await verifyPurges(toIgnore);
+
+            const result = await this.send(PostCommands.IgnorePurges, {
+                purgedIds : [toIgnore.id],
+                readdedIds : [],
+                sectionId : sectionId,
+            });
+            TestHelpers.verify(result?.success === true, `Expected ignore_purge to succeed, found ${JSON.stringify(result)}.`);
+            await verifyPurges();
+
+            const markers = this.testDb.all('SELECT id FROM taggings WHERE metadata_item_id=?;', [readded.parent_id]);
+            TestHelpers.verify(markers.length === 2 && [restored[0].id, existing.id].every(id => markers.some(m => m.id === id)),
+                `Expected the re-added item to have the restored and existing markers, found ${JSON.stringify(markers)}.`);
+
+            // The markers should still be handled after rebuilding everything from the backup database.
+            await this.send(PostCommands.ServerReload);
+            await verifyPurges();
+        });
+    }
+
+    /**
+     * Temporarily give the given episode/movie new metadata ids, as if it was deleted and re-added, and run the
+     * given callback after reloading the server. Metadata isn't reset between tests, so we have to do it ourselves.
+     * @param {number} itemId The metadata id of the original episode/movie.
+     * @param {number} sectionId The library section to add the item to.
+     * @param {{ show_id: number, season_id: number, parent_id: number }} readded The new metadata ids. Show/season are -1 for movies.
+     * @param {() => Promise<void>} callback */
+    async #withReaddedItem(itemId, sectionId, readded, callback) {
+        const original = this.testDb.get('SELECT library_section_id, parent_id FROM metadata_items WHERE id=?;', [itemId]);
+        const replaceItem = (oldId, newId, newSectionId, parentId) => {
+            this.testDb.run('UPDATE metadata_items SET id=?, library_section_id=?, parent_id=? WHERE id=?;',
+                [newId, newSectionId, parentId, oldId]);
+            this.testDb.run('UPDATE media_items SET metadata_item_id=? WHERE metadata_item_id=?;', [newId, oldId]);
+        };
+
+        const isMovie = readded.show_id === -1;
+        if (!isMovie) {
+            this.#insertShowAndSeason(readded, sectionId);
         }
+
+        replaceItem(itemId, readded.parent_id, sectionId, isMovie ? null : readded.season_id);
+        try {
+            await this.send(PostCommands.ServerReload);
+            await callback();
+        } finally {
+            replaceItem(readded.parent_id, itemId, original.library_section_id, original.parent_id);
+            this.#deleteItems(readded);
+        }
+    }
+
+    /**
+     * Run the given callback with an additional library available.
+     * @param {(sectionId: number) => Promise<void>} callback
+     * @param {number} [sectionType] Defaults to a TV library. */
+    async #withNewSection(callback, sectionType=2) {
+        const sectionId = 4;
+        this.testDb.run(`
+            INSERT INTO library_sections (id, library_id, name,   section_type, uuid)
+            VALUES                       (?,  4,          'New',  ?,            'b9f6cfe5-6a5d-4a5c-8f0c-3d0c6d3f6f4e');`,
+        [sectionId, sectionType]);
+        try {
+            await callback(sectionId);
+        } finally {
+            this.testDb.run('DELETE FROM library_sections WHERE id=?;', [sectionId]);
+        }
+    }
+
+    /**
+     * Add a show and season for an episode. Use {@linkcode #deleteItems} to remove them.
+     * @param {{ show_id: number, season_id: number }} ids
+     * @param {number} sectionId */
+    #insertShowAndSeason(ids, sectionId) {
+        this.#insertItem(ids.show_id, sectionId, 2, null, 'New Show', 1, `show${ids.show_id}`);
+        this.#insertItem(ids.season_id, sectionId, 3, ids.show_id, 'New Season', 1, `season${ids.season_id}`);
+    }
+
+    /**
+     * Add an item to the Plex database. Use {@linkcode #deleteItems} to remove it. */
+    #insertItem(id, sectionId, type, parentId, title, index, guid) {
+        this.testDb.run(`
+            INSERT INTO metadata_items (id, library_section_id, metadata_type, parent_id, title, \`index\`, guid)
+            VALUES                     (?,  ?,                  ?,             ?,         ?,     ?,         ?);`,
+        [id, sectionId, type, parentId, title, index, guid]);
+    }
+
+    /**
+     * Remove an episode/movie (and its season/show) from the Plex database.
+     * @param {{ show_id: number, season_id: number, parent_id: number }} ids */
+    #deleteItems(ids) {
+        this.testDb.run('DELETE FROM metadata_items WHERE id IN (?, ?, ?);', [ids.show_id, ids.season_id, ids.parent_id]);
     }
 
     /**

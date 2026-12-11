@@ -1256,8 +1256,8 @@ ORDER BY id DESC;`;
                 }
 
                 const fromGuid = (action.show_id === -1 ?
-                    PlexQueries.getMovieFromGuid(action.parent_guid) :
-                    PlexQueries.getEpisodeFromGuid(action.parent_guid));
+                    PlexQueries.getMovieFromGuid(action.parent_guid, action.section_id) :
+                    PlexQueries.getEpisodeFromGuid(action.parent_guid, action.section_id));
                 if (!fromGuid) {
                     noGuid.add(action.id);
                     continue;
@@ -1265,7 +1265,7 @@ ORDER BY id DESC;`;
 
                 // Query should guarantee that we only parse a single marker once, so we can call this here
                 // without worrying about running this multiple times for the same marker when parsing all actions.
-                this.#updateMarkerMetadataIds(action, fromGuid.id, fromGuid.season_id, fromGuid.show_id);
+                this.#updateMarkerMetadataIds(action, fromGuid);
             }
 
             if (MarkerCache.baseItemExists(action.parent_id) && !MarkerCache.markerExists(action.marker_id)) {
@@ -1301,12 +1301,18 @@ ORDER BY id DESC;`;
     /**
      * Updates the metadata ids associated with a given marker (e.g. after an episode is deleted and re-added).
      * @param {MarkerAction} action
-     * @param {number} episodeId
-     * @param {number} seasonId
-     * @param {number} showId */
-    #updateMarkerMetadataIds(action, episodeId, seasonId, showId) {
+     * @param {{ id: number, season_id: number, show_id: number, section_id: number }} newItem The item `action` now belongs to. */
+    #updateMarkerMetadataIds(action, newItem) {
         const query = `UPDATE actions SET parent_id=?, season_id=?, show_id=? WHERE marker_id=? AND section_uuid=?`;
-        this.#actions.run(query, [episodeId, seasonId, showId, action.marker_id, action.section_uuid]);
+        this.#actions.run(query, [newItem.id, newItem.season_id, newItem.show_id, action.marker_id, action.section_uuid]);
+
+        // The action still belongs to its original library, so if the match is in a different one, we can't tell whether the
+        // item moved, or if it's a separate copy that was already there. Don't report it as a purge of the original item.
+        if (newItem.section_id === action.section_id) {
+            action.parent_id = newItem.id;
+            action.season_id = newItem.season_id;
+            action.show_id = newItem.show_id;
+        }
     }
 
     /**
