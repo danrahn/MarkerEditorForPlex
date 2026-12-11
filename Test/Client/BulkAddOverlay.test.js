@@ -45,6 +45,7 @@ import Overlay from '../../Client/Script/Overlay.js';
 import { ServerCommands } from '../../Client/Script/Commands.js';
 import { StickySettingsType } from '../../Client/Script/StickySettings/StickySettingsTypes.js';
 import { TableElements } from '../../Client/Script/MarkerTable/index.js';
+import Tooltip from '../../Client/Script/Tooltip.js';
 
 const ShowId = 1;
 const EpisodeIds = [10, 11];
@@ -274,6 +275,128 @@ describe('BulkAddOverlay', () => {
         await flush(1000);
         expect(Overlay.show).toHaveBeenCalledTimes(errorCount);
         expect(buttonIcon('bulkAddApply')).toBe(Icons.Confirm);
+    });
+
+    describe('ignores Apply clicks while a bulk add is in progress', () => {
+        let finishAdd;
+
+        /** Make the given bulk add command wait until finishAdd is called with 'resolve' or 'reject'. */
+        const pendingAdd = command => vi.spyOn(ServerCommands, command).mockImplementation(() => new Promise((res, rej) => {
+            finishAdd = result => (result === 'reject' ? rej(new Error('Request failed')) : res({ applied : false }));
+        }));
+
+        const setupPlain = async () => {
+            pendingAdd('bulkAdd');
+            await typeInto('addStart', '1000');
+            await typeInto('addEnd', '2000');
+            return ServerCommands.bulkAdd;
+        };
+
+        const setupAdvanced = async () => {
+            ServerCommands.checkBulkAdd.mockResolvedValue(dryRunWithMarkers([{ start : 10000, end : 20000 }]));
+            pendingAdd('bulkAddCustom');
+            await typeInto('addStart', '=M1E');
+            await typeInto('addEnd', '70000');
+            return ServerCommands.bulkAddCustom;
+        };
+
+        const setupChapters = async () => {
+            pendingAdd('bulkAddCustom');
+
+            // Chapter mode is kept when the dialog is reshown.
+            if (byId('chapterZone').classList.contains('hidden')) {
+                await click('switchInputMethod');
+            }
+
+            expect(byId('chapterZone').classList.contains('hidden')).toBe(false);
+            return ServerCommands.bulkAddCustom;
+        };
+
+        beforeEach(() => {
+            ServerCommands.getChapters.mockResolvedValue(chapterResponse());
+        });
+
+        afterEach(() => {
+            StickySettingsBase.onStickyTypeChange({ detail : StickySettingsType.None });
+        });
+
+        const setups = { plain : setupPlain, 'advanced expression' : setupAdvanced, chapter : setupChapters };
+
+        it.each([
+            ['plain', 'resolve'],
+            ['plain', 'reject'],
+            ['advanced expression', 'resolve'],
+            ['advanced expression', 'reject'],
+            ['chapter', 'resolve'],
+            ['chapter', 'reject'],
+        ])('in %s mode until the request completes (%s)', async (mode, result) => {
+            const setup = setups[mode];
+            const overlay = new BulkAddOverlay({ metadataId : ShowId });
+            overlay.show();
+            await flush();
+            const command = await setup();
+            await click('bulkAddApply');
+            await click('bulkAddApply');
+            expect(command).toHaveBeenCalledOnce();
+
+            finishAdd(result);
+            await flush(1000);
+            if (result === 'reject') {
+                // The error overlay replaces the dialog, and dismissing it shows the dialog again.
+                expect(Overlay.show).toHaveBeenCalledOnce();
+                Overlay.show.mock.lastCall[2]();
+                await flush();
+                await setup();
+            }
+
+            await click('bulkAddApply');
+            expect(command).toHaveBeenCalledTimes(2);
+        });
+    });
+
+    it.each([
+        ['an apply', async () => {
+            await typeInto('addStart', '1000');
+            await typeInto('addEnd', '2000');
+            await click('bulkAddApply');
+        }],
+        ['a bulk add check', async () => {
+            ServerCommands.checkBulkAdd.mockRejectedValue(new Error('Request failed'));
+            await click('bulkAddCustomize');
+        }],
+    ])('keeps the original focusBack element when reshowing after %s fails', async (_, fail) => {
+        const build = vi.spyOn(Overlay, 'build');
+        const focusBack = document.createElement('button');
+        new BulkAddOverlay({ metadataId : ShowId }).show(focusBack);
+        await flush();
+        await fail();
+        expect(Overlay.show).toHaveBeenCalledOnce();
+
+        // The OK button passes its click event to the dismiss callback.
+        Overlay.show.mock.lastCall[2](new MouseEvent('click'));
+        await flush();
+        expect(build).toHaveBeenCalledTimes(2);
+        expect(build.mock.lastCall[0].focusBack).toBe(focusBack);
+    });
+
+    it('keeps the chapter error tooltip without throwing when chapter data cannot be retrieved', async () => {
+        const unhandled = vi.fn();
+        process.on('unhandledRejection', unhandled);
+        try {
+            ServerCommands.getChapters.mockRejectedValue(new Error('Request failed'));
+            const setText = vi.spyOn(Tooltip, 'setText');
+            new BulkAddOverlay({ metadataId : ShowId }).show();
+            await flush();
+
+            // Unhandled rejections are only reported after a real macrotask.
+            vi.useRealTimers();
+            await new Promise(r => { setTimeout(r, 0); });
+            expect(unhandled).not.toHaveBeenCalled();
+            expect(setText.mock.lastCall[1]).toBe('Unable to get chapter data, chapter mode unavailable');
+            expect(byId('switchInputMethod').classList.contains('disabled')).toBe(true);
+        } finally {
+            process.off('unhandledRejection', unhandled);
+        }
     });
 
     describe('when the bulk add check fails', () => {

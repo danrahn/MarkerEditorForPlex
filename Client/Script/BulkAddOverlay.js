@@ -58,6 +58,14 @@ class BulkAddOverlay {
     /** @type {number} */
     #inputTimer = 0;
 
+    /** @type {boolean} Whether a bulk add request is in progress. */
+    #applying = false;
+
+    /**
+     * The element to set focus back to after the overlay is dismissed.
+     * @type {HTMLElement} */
+    #focusBack;
+
     /** @type {HTMLElement} Cached chapter/manual mode toggle. */
     #inputMode;
     /** @type {ChapterMap} Chapter data for all individual episodes in this overlay. */
@@ -96,6 +104,7 @@ class BulkAddOverlay {
      * Launch the bulk add overlay.
      * @param {HTMLElement} focusBack The element to set focus back to after the bulk overlay is dismissed. */
     show(focusBack) {
+        this.#focusBack = focusBack;
         // Any time we're showing the dialog we should reset any marker data we've accumulated
         this.#serverResponse = undefined;
         this.#table?.remove();
@@ -389,6 +398,7 @@ class BulkAddOverlay {
             } catch {
                 Tooltip.setText(this.#inputMode, 'Unable to get chapter data, chapter mode unavailable');
                 this.#chapterMap = null;
+                return;
             }
         }
 
@@ -482,9 +492,20 @@ class BulkAddOverlay {
     /**
      * Attempts to apply the current marker to the selected episodes. */
     async #apply() {
+        // Don't send duplicate requests if Apply is clicked again before the first one completes.
+        if (this.#applying) {
+            return;
+        }
+
+        this.#applying = true;
         const applyButton = $('#bulkAddApply');
         ButtonCreator.setIcon(applyButton, Icons.Loading, ThemeColors.Green);
-        await this.#applyInternal();
+        try {
+            await this.#applyInternal();
+        } finally {
+            this.#applying = false;
+        }
+
         // The UI might have changed after applying, make sure we exist before setting anything.
         if (applyButton.isConnected) {
             ButtonCreator.setIcon(applyButton, Icons.Confirm, ThemeColors.Green);
@@ -524,7 +545,7 @@ class BulkAddOverlay {
             await this.#postProcessBulkAdd(result);
         } catch (err) {
             await BulkActionCommon.flashButton('bulkAddApply', ThemeColors.Red, 500);
-            errorResponseOverlay('Unable to bulk add, please try again later', err, this.show.bind(this));
+            errorResponseOverlay('Unable to bulk add, please try again later', err, () => this.show(this.#focusBack));
         }
     }
 
@@ -578,7 +599,7 @@ class BulkAddOverlay {
             await this.#postProcessBulkAdd(result);
         } catch (err) {
             await BulkActionCommon.flashButton('bulkAddApply', ThemeColors.Red, 1000);
-            errorResponseOverlay('Unable to bulk add, please try again later', err, this.show.bind(this));
+            errorResponseOverlay('Unable to bulk add, please try again later', err, () => this.show(this.#focusBack));
         }
     }
 
@@ -650,7 +671,7 @@ class BulkAddOverlay {
             await this.#postProcessBulkAdd(result);
         } catch (err) {
             await BulkActionCommon.flashButton('bulkAddApply', ThemeColors.Red, 1000);
-            errorResponseOverlay('Unable to bulk add, please try again later', err, this.show.bind(this));
+            errorResponseOverlay('Unable to bulk add, please try again later', err, () => this.show(this.#focusBack));
         }
     }
 
@@ -750,7 +771,7 @@ class BulkAddOverlay {
             await this.#showCustomizeTable();
             return true;
         } catch (err) {
-            errorResponseOverlay('Unable to check bulk add, please try again later', err, this.show.bind(this));
+            errorResponseOverlay('Unable to check bulk add, please try again later', err, () => this.show(this.#focusBack));
             return false;
         }
     }
