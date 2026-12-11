@@ -11,9 +11,10 @@ import { getDefaultPlexDataPath } from '../../Server/Config/ConfigHelpers.js';
 import { PostCommands } from '../../Shared/PostCommands.js';
 import { testHostPort } from '../../Server/ServerHelpers.js';
 
+import fs, { readFileSync } from 'fs';
 import { createServer } from 'http';
 import { join } from 'path';
-import { readFileSync } from 'fs';
+import { syncBuiltinESMExports } from 'module';
 
 /** @typedef {!import('/Shared/ServerConfig').SerializedConfig} SerializedConfig */
 /** @template T @typedef {!import('/Shared/ServerConfig').TypedSetting<T>} TypedSetting<T> */
@@ -41,6 +42,7 @@ export default class ConfigTest extends TestBase {
             this.testCertType,
             this.testSslPathValidation,
             this.setConfigRejectsInvalidSslEnable,
+            this.setConfigFailedSaveKeepsExistingConfigTest,
             this.validateConfigValueRejectsMalformedJsonTest,
             this.validateConfigValueRejectsUnknownSettingTest,
             this.baseUrlNormalizesMissingLeadingSlashTest,
@@ -190,6 +192,55 @@ export default class ConfigTest extends TestBase {
         const libraries = await this.send(PostCommands.GetLibraries);
         TestHelpers.verify(libraries instanceof Array && libraries.length === 2,
             `Expected get_sections to remain available after rejected SSL config, found ${JSON.stringify(libraries)}.`);
+    }
+
+    /**
+     * If we run into problems partway through saving the config file, we shouldn't lose what's already there. */
+    async setConfigFailedSaveKeepsExistingConfigTest() {
+        const config = await this.#getConfig();
+        config.autoOpen.value = !config.autoOpen.value;
+        const before = JSON.stringify(this.#readRawConfig());
+
+        let error = null;
+        const { writeFileSync } = fs;
+        fs.writeFileSync = (file, contents) => {
+            writeFileSync(file, contents.substring(0, contents.length / 2));
+            throw Object.assign(new Error('ENOSPC: simulated write failure'), { code : 'ENOSPC' });
+        };
+
+        // Update what the config sees when it imports writeFileSync.
+        syncBuiltinESMExports();
+        try {
+            await Config.trySetConfig(config);
+        } catch (err) {
+            error = err;
+        } finally {
+            fs.writeFileSync = writeFileSync; // eslint-disable-line require-atomic-updates
+            syncBuiltinESMExports();
+        }
+
+        TestHelpers.verify(error?.code === 'ENOSPC', `Expected saving the config to fail, found "${error?.message}".`);
+        const after = readFileSync(TestBase.testConfig).toString();
+        TestHelpers.verify(this.#isJson(after) && JSON.stringify(JSON.parse(after)) === before,
+            `Expected the existing config file to be untouched, found '${after}'.`);
+
+        // Once whatever caused the problem is fixed, trying again should work.
+        const result = await Config.trySetConfig(config);
+        TestHelpers.verify(result.success, `Expected the config to be saved, found '${result.message}'.`);
+        const raw = this.#readRawConfig();
+        TestHelpers.verify(raw.features.autoOpen === config.autoOpen.value,
+            `Expected config file features.autoOpen=${config.autoOpen.value}, found ${raw.features.autoOpen}.`);
+    }
+
+    /**
+     * @param {string} value */
+    #isJson(value) {
+        try {
+            JSON.parse(value);
+            return true;
+        } catch {
+            return false;
+        }
     }
 
     /**

@@ -1,5 +1,5 @@
 import { dirname, join } from 'path';
-import { existsSync, readFileSync, statSync, writeFileSync } from 'fs';
+import { existsSync, readFileSync, statSync } from 'fs';
 import { createServer as createHttpsServer } from 'https';
 import { fileURLToPath } from 'url';
 
@@ -27,6 +27,7 @@ import { ServerEvents, waitForServerEvent } from '../ServerEvents.js';
 import AuthenticationConfig from './AuthenticationConfig.js';
 import ConfigBase from './ConfigBase.js';
 import PlexFeatures from './FeaturesConfig.js';
+import { saveFile } from '../FileHelpers.js';
 import ServerError from '../ServerError.js';
 import SslConfig from './SslConfig.js';
 import { User } from '../Authentication/Authentication.js';
@@ -470,7 +471,7 @@ class MarkerEditorConfig extends ConfigBase {
 
         // Overwrite existing contents. Using the original JSON should ensure that any extra
         // fields still remain, though order isn't guaranteed.
-        writeFileSync(this.#configPath, JSON.stringify(newJson, null, 4) + '\n', { encoding : 'utf-8' });
+        saveFile(this.#configPath, JSON.stringify(newJson, null, 4) + '\n');
         result.success = true;
         this.#configState = result.config.state;
         return result;

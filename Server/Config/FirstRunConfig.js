@@ -1,4 +1,4 @@
-import { existsSync, readFileSync, writeFileSync } from 'fs';
+import { existsSync, readFileSync } from 'fs';
 import { createServer as createHttpsServer } from 'https';
 import { join } from 'path';
 import { read } from 'read';
@@ -7,6 +7,7 @@ import { ContextualLog } from '../../Shared/ConsoleLog.js';
 
 import { testFfmpeg, testHostPort } from '../RuntimeChecks.js';
 import { getDefaultPlexDataPath } from './ConfigHelpers.js';
+import { saveFile } from '../FileHelpers.js';
 import { User } from '../Authentication/Authentication.js';
 
 /** @typedef {!import('./MarkerEditorConfig').PathMapping} PathMapping */
@@ -58,7 +59,7 @@ async function FirstRunConfig(dataRoot, forceCli) {
         if (!await askUserYesNo('Welcome to Marker Editor for Plex! It looks like this is your first run, as config.json\n' +
                                 'could not be found. Would you like to go through the first-time setup', true)) {
             if (await askUserYesNo('Would you like to skip this check in the future', false)) {
-                writeFileSync(configPath, '{}\n');
+                saveFile(configPath, '{}\n');
                 console.log('Wrote default configuration file to avoid subsequent checks.');
             } else {
                 Log.warn('Not going through first-time setup, attempting to use defaults for everything.');
@@ -143,7 +144,7 @@ async function FirstRunConfig(dataRoot, forceCli) {
 
     console.log();
     Log.info('Finished first-run setup, writing config.json and continuing');
-    writeFileSync(configPath, JSON.stringify(config, null, 4) + '\n');
+    saveFile(configPath, JSON.stringify(config, null, 4) + '\n');
 }
 
 /**
