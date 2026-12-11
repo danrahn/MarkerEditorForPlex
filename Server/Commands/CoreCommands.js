@@ -130,6 +130,15 @@ function bulkAddPostProcess(addResult, previousMarkers) {
 }
 
 /**
+ * Strictly parse a timestamp. Unlike parseInt, only accepts numbers and strings that are entirely numeric.
+ * @param {any} value
+ * @returns {number} The integer timestamp, or NaN if `value` isn't a valid timestamp. */
+function parseTimestamp(value) {
+    const timestamp = typeof value === 'string' && value.trim() ? Number(value) : value;
+    return Number.isFinite(timestamp) ? Math.trunc(timestamp) : NaN;
+}
+
+/**
  * Verify that custom marker data retrieved from form-data is correctly formatted.
  * @param {string} markers
  * @returns {CustomBulkAddMap} */
@@ -141,13 +150,15 @@ function parseCustomMarkerData(markers) {
     try {
         /** @type {{ [key: string]: any }} */
         const parsed = JSON.parse(markers);
+        /** @type {CustomBulkAddMap} */
+        const markerMap = {};
         for (const [key, value] of Object.entries(parsed)) {
-            if (isNaN(parseInt(key))) {
+            if (!/^\d+$/.test(key)) {
                 throw new ServerError(`Non-integer episode id in custom marker data.`, 400);
             }
 
-            const start = parseInt(value.start);
-            const end = parseInt(value.end);
+            const start = parseTimestamp(value.start);
+            const end = parseTimestamp(value.end);
             if (Object.values(value).length !== 2 || isNaN(start) || isNaN(end)) {
                 throw new ServerError(`Unexpected marker timestamp data in custom marker data.`, 400);
             }
@@ -155,9 +166,11 @@ function parseCustomMarkerData(markers) {
             if (start < 0 || end <= start) {
                 throw new ServerError(`Invalid marker timestamp data given [start=${start}, end=${end}]`, 400);
             }
+
+            markerMap[parseInt(key)] = { start, end };
         }
 
-        return parsed;
+        return markerMap;
     } catch (err) {
         throw new ServerError(`Failed to parse marker data: ${err.message}`, 400);
     }

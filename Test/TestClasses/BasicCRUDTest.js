@@ -3,6 +3,7 @@ import TestHelpers from '../TestHelpers.js';
 
 import { BulkMarkerResolveType } from '../../Shared/PlexTypes.js';
 import { ConsoleLog } from '../../Shared/ConsoleLog.js';
+import { PlexQueries } from '../../Server/PlexQueryManager.js';
 import { PostCommands } from '../../Shared/PostCommands.js';
 
 /**
@@ -47,6 +48,7 @@ class BasicCRUD extends TestBase {
             this.testDeleteOfNonexistentMarker,
             this.testAddWritesExtraDataToOwnMediaParts,
             this.testPlaceholderMarkerRowsAreIgnored,
+            this.testNonNumericParametersNotAdded,
         ];
     }
 
@@ -452,6 +454,33 @@ class BasicCRUD extends TestBase {
         }
 
         TestHelpers.verify(placeholders.some(p => p.id === placeholderId), 'Expected the original placeholder row to still exist.');
+    }
+
+    /**
+     * Commands validate their own parameters, but ensure we never write a marker with non-numeric
+     * timestamps to the Plex database, even if something unexpected makes it past that validation. */
+    testNonNumericParametersNotAdded() {
+        const episodeId = TestBase.DefaultMetadata.Show1.Season1.Episode1.Id;
+        const markerCount = () => this.testDb.get('SELECT COUNT(*) AS count FROM taggings;').count;
+        const initialCount = markerCount();
+        for (const bad of ['5abc', '', null, undefined, NaN, Infinity, true]) {
+            for (const [start, end] of [[bad, 10000], [1000, bad]]) {
+                using _expectFailure = new ExpectLog(ConsoleLog.Level.Error);
+                let threw = false;
+                try {
+                    PlexQueries.addMarker(episodeId, start, end, 'intro', 0 /*final*/);
+                } catch {
+                    threw = true;
+                }
+
+                TestHelpers.verify(threw, `Expected adding a marker from '${start}' to '${end}' to fail.`);
+                TestHelpers.verify(markerCount() === initialCount, `Expected no marker to be added from '${start}' to '${end}'.`);
+            }
+        }
+
+        // 0 (and -0) are valid.
+        PlexQueries.addMarker(episodeId, -0, 10000, 'intro', 0 /*final*/);
+        TestHelpers.verify(markerCount() === initialCount + 1, `Expected a marker that starts at 0 to be added.`);
     }
 
     /** Small helper that tests start > end requests for adding and editing markers. */

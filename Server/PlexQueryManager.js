@@ -1035,7 +1035,7 @@ ORDER BY e.\`index\` ASC;`;
      * @param {number} [createdAt] What to set as the 'created at' time. Used by bulkRestore to restore original timestamps. */
     #addMarkerStatement(transaction, episodeId, newIndex, startMs, endMs, markerType, final, createdAt=undefined) {
         const validNumber = (n, name) => {
-            if (isNaN(newIndex) || (!newIndex && newIndex !== 0)) {
+            if (!Number.isFinite(n)) {
                 const realValue = n === undefined ? 'undefined' : n === null ? 'null' : n === '' ? '[Empty String]' : n;
                 Log.error(`Not adding marker, expected a number for parameter ${name}, found "${realValue}"`);
                 return false;
@@ -1123,7 +1123,21 @@ ORDER BY e.\`index\` ASC;`;
         /** @type {{[id: number]: ModifiedMarkerDetails}} */
         const toModify = {};
         const transaction = new TransactionBuilder(this.#database);
-        for (const [baseItemId, markerActions] of Object.entries(actions)) {
+        for (const [baseItemId, allActions] of Object.entries(actions)) {
+            // Don't let a single bad marker prevent all other markers from being restored.
+            const markerActions = allActions.filter(action => {
+                const valid = Number.isFinite(action.start) && Number.isFinite(action.end);
+                if (!valid) {
+                    Log.warn(action, `Not restoring marker with invalid timestamps`);
+                }
+
+                return valid;
+            });
+
+            if (markerActions.length === 0) {
+                continue;
+            }
+
             markerActions.sort((a, b) => a.start - b.start);
             /** @type {MinimalMarkerAction} */
             let lastAction = { start : -2, end : -1, marker_type : 'intro', final : 0, modified_at : 0 };

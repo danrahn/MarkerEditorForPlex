@@ -56,6 +56,7 @@ class ImportExportTest extends TestBase {
             this.importChainedOverlapMerge,
             this.importWritesExtraData,
             this.importUnknownResolveTypeRejected,
+            this.importSkipsNonNumericTimestamps,
             this.exportSectionNames,
             this.canceledExportClosesFile,
             this.failedExportClosesDatabase,
@@ -521,6 +522,33 @@ class ImportExportTest extends TestBase {
         this.#writeImportDb([['intro', 0, 10000, undefined, 1000, ExtraData.Intro, '6']]);
         const response = await this.#submitImport(1 /*sectionId*/, 77 /*resolveType*/);
         await this.#verifyImportError(response, 400, 'import with an unknown resolve type');
+    }
+
+    /**
+     * Rows with timestamps that aren't numbers should be skipped without blocking the rest of the import. */
+    async importSkipsNonNumericTimestamps() {
+        const ep = TestBase.DefaultMetadata.Show1.Season1.Episode2;
+        const result = await this.#importInternal([
+            ['intro', 100000, 110000, undefined, 1000, ExtraData.Intro, '3'],
+            ['intro', '5abc', 210000, undefined, 1000, ExtraData.Intro, '3'],
+            ['intro', 300000, '5abc', undefined, 1000, ExtraData.Intro, '3'],
+            ['intro', 50000, 60000, undefined, 1000, ExtraData.Intro, '3'],
+            ['intro', '5abc', 10000, undefined, 1000, ExtraData.Intro, '4'], // Only has a bad marker
+        ], 1 /*sectionId*/, MarkerConflictResolution.Merge);
+
+        this.#verifyImportResultValues(result, {
+            added : 2,
+            identical : 0,
+            deleted : 0,
+            modified : 0,
+            ignored : 0
+        });
+
+        const markers = (await this.send(PostCommands.Query, { keys : ep.Id }))[ep.Id];
+        TestHelpers.verify(markers.length === 3, `Expected 3 markers after import, found ${markers.length}`);
+        const badCount = this.testDb.get(
+            `SELECT COUNT(*) AS count FROM taggings WHERE typeof(time_offset)='text' OR typeof(end_time_offset)='text';`).count;
+        TestHelpers.verify(badCount === 0, `Expected no markers with invalid timestamps, found ${badCount}`);
     }
 
     /**

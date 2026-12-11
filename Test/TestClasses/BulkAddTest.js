@@ -44,6 +44,8 @@ class BulkAddTest extends TestBase {
             this.bulkAddWithStartEqualsEndRejectedTest,
             this.bulkAddWithStartGreaterThanEndRejectedTest,
             this.bulkAddCustomWithInvalidEntryRejectedTest,
+            this.bulkAddCustomNonNumericTimestampRejectedTest,
+            this.bulkAddCustomTimestampsConvertedToIntegersTest,
             this.bulkAddInvalidMarkerTypeRejectedTest,
             this.bulkAddIdenticalMarkerTimingsReportedAsConflictTest,
             this.bulkAddAllEpisodesIgnoredAppliesZeroMarkersTest,
@@ -588,6 +590,61 @@ class BulkAddTest extends TestBase {
         const ep1Markers = (markerMap[season.Episode1.Id] || []).filter(m => m.start === 0 && m.end === 5000);
         TestHelpers.verify(ep1Markers.length === 0,
             `Expected the valid Episode1 entry to be rolled back, found ${ep1Markers.length} matching markers.`);
+    }
+
+    /**
+     * BulkAddCustom timestamps that aren't fully numeric should be rejected, even if they start with a number. */
+    async bulkAddCustomNonNumericTimestampRejectedTest() {
+        const season = TestBase.DefaultMetadata.Show1.Season1;
+        const markerCount = () => this.testDb.get('SELECT COUNT(*) AS count FROM taggings;').count;
+        const initialCount = markerCount();
+
+        const badEntries = ['"5abc"', '"5s"', '""', '" "', 'true', '[5]', '{}', 'null', '1e400']
+            .flatMap(bad => [`{ "start" : ${bad}, "end" : 10000 }`, `{ "start" : 1000, "end" : ${bad} }`])
+            .map(entry => `"${season.Episode3.Id}" : ${entry}`);
+        badEntries.push(`"${season.Episode3.Id}abc" : { "start" : 1000, "end" : 10000 }`);
+
+        for (const badEntry of badEntries) {
+            const form = new FormData();
+            form.append('id', season.Id);
+            form.append('type', 'intro');
+            form.append('resolveType', BulkMarkerResolveType.Fail);
+            form.append('markers', `{ "${season.Episode1.Id}" : { "start" : 0, "end" : 5000 }, ${badEntry} }`);
+
+            using _expectFailure = new ExpectLog(ConsoleLog.Level.Error);
+            const response = await new Promise(resolve => {
+                form.submit('http://localhost:3233/add_custom', (err, res) => {
+                    if (err) throw err;
+                    resolve(res);
+                });
+            });
+
+            response.resume();
+            TestHelpers.verify(response.statusCode === 400,
+                `Expected add_custom with '${badEntry}' to return 400, found ${response.statusCode}.`);
+            TestHelpers.verify(markerCount() === initialCount, `Expected add_custom with '${badEntry}' to not add any markers.`);
+        }
+    }
+
+    /**
+     * Ensure numeric strings and fractional timestamps are still accepted, but are converted to integers. */
+    bulkAddCustomTimestampsConvertedToIntegersTest() {
+        const season = TestBase.DefaultMetadata.Show1.Season1;
+        return this.#verifyCustomBulkAdd(
+            season.Id,
+            {
+                [season.Episode1.Id] : { start : '9000', end : '10000' },
+                [season.Episode3.Id] : { start : 1000.7, end : 12000.2 },
+            },
+            BulkMarkerResolveType.Fail,
+            true /*expectApply*/,
+            false /*expectConflict*/,
+            [
+                { id : TestBase.NextMarkerIndex,     start : 9000, end : 10000, index : 0 },
+                this.#testMarkerFromTestData(season.Episode2.Marker1, 0),
+                { id : TestBase.NextMarkerIndex + 1, start : 1000, end : 12000, index : 0 }
+            ]
+        );
     }
 
     /**
