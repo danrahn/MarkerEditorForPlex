@@ -1,4 +1,4 @@
-import fs, { existsSync, readFileSync, rmSync, writeFileSync } from 'fs';
+import fs, { existsSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'fs';
 import { join } from 'path';
 import { syncBuiltinESMExports } from 'module';
 
@@ -113,6 +113,10 @@ class DetachedModeTest extends TestBase {
             this.detachedSessionFileLockedTemporarilyTest,
             this.detachedSessionFileUnexpectedErrorTest,
             this.detachedSessionFileLockedPermanentlyTest,
+            this.detachedStartFailureStaysLiveTest,
+            this.detachedStartFailureBeforeForkTest,
+            this.detachedStartFailureWithLockedForkTest,
+            this.detachedStartFailureWithLockedForkAndFullDiskTest,
         ];
     }
 
@@ -2045,6 +2049,155 @@ INSERT INTO actions (
             rmSync(`${sessionFile}.tmp`, { force : true });
             DetachedSessionManager.CreateInstance(ProjectRoot());
         }
+    }
+
+    /**
+     * If we can't save that the session started, we should stay in live mode, and be able to try again. */
+    async detachedStartFailureStaysLiveTest() {
+        const forks = await this.#failStart({ renameSync : this.#failToSave() });
+        TestHelpers.verify(forks.length === 0, `Expected the fork to be deleted, found ${forks.join(', ')}.`);
+
+        // Make sure we can still make changes to the live database.
+        const marker = await this.addMarker(Episode1, 1000, 5000, 'intro');
+        const live = this.#liveMarkers(Episode1);
+        TestHelpers.verify(live.length === 1 && live[0].id === marker.id, `Expected a live marker, found ${JSON.stringify(live)}.`);
+
+        await this.#startSession();
+        const status = await this.send(PostCommands.DetachedStatus);
+        TestHelpers.verify(status.active, 'Expected to be able to start detached mode after a failed attempt.');
+        this.#verifySession('detached', []);
+    }
+
+    /**
+     * If the session file can't be written to at all, we shouldn't create a fork that we might not be able to keep track of. */
+    async detachedStartFailureBeforeForkTest() {
+        let forkCreated = false;
+        const { snapshotTo } = BackupManager;
+        BackupManager.snapshotTo = path => {
+            forkCreated = true;
+            snapshotTo.call(BackupManager, path);
+        };
+
+        try {
+            const forks = await this.#failStart({ renameSync : this.#failToSave() }, false /*afterFork*/);
+            TestHelpers.verify(!forkCreated && forks.length === 0, 'Expected starting detached mode to fail before creating a fork.');
+        } finally {
+            delete BackupManager.snapshotTo;
+        }
+
+        await this.#startSession();
+        this.#verifySession('detached', []);
+    }
+
+    /**
+     * If we can't start a session and can't delete its fork, the fork should be kept track of until it can be deleted. */
+    async detachedStartFailureWithLockedForkTest() {
+        // Only fail to save that the session started, not that the fork is stale.
+        const { renameSync } = fs;
+        const failRename = this.#failToSave();
+        const forks = await this.#failStart({
+            rmSync : this.#failToDelete(),
+            renameSync : (from, to) => JSON.parse(readFileSync(from, { encoding : 'utf-8' })).mode === 'detached' ?
+                failRename() :
+                renameSync(from, to),
+        });
+
+        TestHelpers.verify(forks.length === 1, `Expected the fork to be left behind, found ${forks.join(', ')}.`);
+        this.#verifySession('live', forks);
+
+        // Starting another session shouldn't forget about the old fork, or try to get rid of the new one.
+        await this.#startSession();
+        const active = (await this.send(PostCommands.DetachedStatus)).forkDatabasePath;
+        TestHelpers.verify(existsSync(active), `Expected the fork for the active session to exist.`);
+        TestHelpers.verify(!existsSync(forks[0]), `Expected the fork for the failed session to be deleted.`);
+        this.#verifySession('detached', []);
+    }
+
+    /**
+     * Same as above, but we can't save that the fork is stale either. */
+    async detachedStartFailureWithLockedForkAndFullDiskTest() {
+        const forks = await this.#failStart({ rmSync : this.#failToDelete(), renameSync : this.#failToSave() });
+        TestHelpers.verify(forks.length === 1, `Expected the fork to be left behind, found ${forks.join(', ')}.`);
+        this.#verifySession('live', forks);
+
+        // Rereads the session file from disk.
+        await this.send(PostCommands.ServerReload);
+        this.#verifyLiveStatus(await this.#waitForDetachedStatus());
+        TestHelpers.verify(!existsSync(forks[0]), `Expected the fork for the failed session to be deleted after reloading.`);
+        this.#verifySession('live', []);
+    }
+
+    /**
+     * Attempt to start a session, with the given fs methods replaced with ones that fail.
+     * @param {{[method: string]: (...args: any) => void}} failures
+     * @param {boolean} [afterFork=true] Whether to only start failing after the fork has been created.
+     * @returns {Promise<string[]>} The forks that were left behind. */
+    async #failStart(failures, afterFork=true) {
+        const originals = Object.fromEntries(Object.keys(failures).map(method => [method, fs[method]]));
+        const setMethods = methods => {
+            Object.assign(fs, methods);
+
+            // Update what the session manager sees when it imports these methods.
+            syncBuiltinESMExports();
+        };
+
+        const forksBefore = new Set(this.#forks());
+        const { snapshotTo } = BackupManager;
+        if (afterFork) {
+            // The backup database is copied after the fork is created, but before the session is saved.
+            BackupManager.snapshotTo = path => {
+                snapshotTo.call(BackupManager, path);
+                setMethods(failures);
+            };
+        } else {
+            setMethods(failures);
+        }
+
+        try {
+            using _expectFailure = new ExpectLog(ConsoleLog.Level.Error);
+            const response = await this.send(PostCommands.DetachedStart, {}, true /*raw*/);
+            TestHelpers.verify(response.status === 500, `Expected starting detached mode to fail, found status ${response.status}.`);
+            const message = (await response.json()).Error;
+            TestHelpers.verify(message.includes('simulated rename failure'), `Expected the original error, found "${message}".`);
+        } finally {
+            setMethods(originals);
+            if (afterFork) {
+                delete BackupManager.snapshotTo;
+            }
+        }
+
+        this.#verifyLiveStatus(await this.send(PostCommands.DetachedStatus));
+        TestHelpers.verify(DetachedSession.runtimeDatabasePath() === null, 'Expected to still be using the live database.');
+        return this.#forks().filter(fork => !forksBefore.has(fork));
+    }
+
+    /** @returns {() => never} */
+    #failToSave() {
+        return () => { throw Object.assign(new Error('ENOSPC: simulated rename failure'), { code : 'ENOSPC' }); };
+    }
+
+    /** @returns {() => never} */
+    #failToDelete() {
+        return () => { throw Object.assign(new Error('EBUSY: simulated delete failure'), { code : 'EBUSY' }); };
+    }
+
+    /**
+     * @returns {string[]} Paths to all existing forks. */
+    #forks() {
+        const root = join(TestBase.root, 'Backup', 'Detached');
+        const files = existsSync(root) ? readdirSync(root) : [];
+        return files.filter(file => /^fork-[^-]*-[^-]*-\d+\.db$/.test(file)).map(file => join(root, file));
+    }
+
+    /**
+     * Verify the session that's currently saved to disk.
+     * @param {string} mode
+     * @param {string[]} staleForks */
+    #verifySession(mode, staleForks) {
+        const session = JSON.parse(readFileSync(join(TestBase.root, 'Backup', 'detachedSession.json'), { encoding : 'utf-8' }));
+        TestHelpers.verify(session.mode === mode, `Expected a saved session with mode='${mode}', found '${session.mode}'.`);
+        TestHelpers.verify(JSON.stringify(session.staleForks) === JSON.stringify(staleForks),
+            `Expected stale forks ${JSON.stringify(staleForks)}, found ${JSON.stringify(session.staleForks)}.`);
     }
 
     /**

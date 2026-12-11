@@ -186,7 +186,10 @@ class DetachedSessionManager {
      * 2. Snapshot all markers in the fork. This is the baseline everything else is compared against.
      * 3. Snapshot the backup database and record the action checkpoint (both synchronous, so nothing can
      *    sneak in between them). Any action before the checkpoint is reflected in the fork's baseline.
-     * @param {DetachedStartParameters} params */
+     *
+     * Until the session is saved, the fork is tracked as stale, so that it's cleaned up if we don't make it that far.
+     * @param {DetachedStartParameters} params
+     * @throws {Error} If the session couldn't be started, in which case we stay in live mode. */
     async start(params) {
         if (this.active() || this.#starting) {
             throw new ServerError('Detached mode is already active.', 409);
@@ -196,12 +199,17 @@ class DetachedSessionManager {
         const forkDatabasePath = join(this.#detachedRoot, this.#newForkFilename());
         const actionsSnapshotPath = DetachedSessionManager.#actionsSnapshotPathFor(forkDatabasePath);
         try {
+            const { staleForks } = this.#state;
+            const pendingState = { ...this.#state, staleForks : [...staleForks, forkDatabasePath] };
+            this.#writeToDisk(pendingState);
+            this.#state = pendingState;
+
             await this.#createForkDatabase(params.liveDatabase, params.liveDatabasePath, forkDatabasePath);
             this.#createBaseline(forkDatabasePath, params.markerTagId);
             params.snapshotActions(actionsSnapshotPath);
             const checkpoint = params.latestActionId();
 
-            this.#state = {
+            const newState = {
                 ...DetachedSessionManager.#defaultState(),
                 mode : 'detached',
                 liveDatabasePath : params.liveDatabasePath,
@@ -209,16 +217,18 @@ class DetachedSessionManager {
                 actionsSnapshotPath : actionsSnapshotPath,
                 actionCheckpoint : Number.isInteger(checkpoint) && checkpoint >= 0 ? checkpoint : 0,
                 startedAt : Math.floor(Date.now() / 1000),
-                staleForks : this.#state.staleForks,
+                staleForks : staleForks,
             };
 
-            this.#writeToDisk();
+            this.#writeToDisk(newState);
+            this.#state = newState;
             return this.status();
         } catch (err) {
             // Don't leave a partial fork behind. If we can't remove it now, it'll be retried on the next boot.
-            if (!this.#tryRemoveForkFiles(forkDatabasePath)) {
-                this.#state.staleForks.push(forkDatabasePath);
-                this.#writeToDisk();
+            try {
+                this.cleanupStaleForks();
+            } catch (cleanupErr) {
+                Log.warn(`Unable to save that stale forks were removed: ${cleanupErr.message}`);
             }
 
             throw err;
