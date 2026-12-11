@@ -476,7 +476,7 @@ class PlexClientStateManager {
             for (const token of tokens.slice(1)) {
                 const next = tokenMap[token];
                 if (!next) {
-                    intersection.clear();
+                    intersection = new Set(); // Not clear(), since this might be the cached set from the token map.
                     break;
                 }
 
