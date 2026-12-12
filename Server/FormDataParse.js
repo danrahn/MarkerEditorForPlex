@@ -130,7 +130,7 @@ class FormDataParse {
                     }
 
                     if (!fields.name) {
-                        throw new ServerError('Invalid form data - no name for field', 500);
+                        throw new ServerError('Invalid form data - no name for field', 400);
                     }
 
                     name = fields.name;
@@ -141,10 +141,14 @@ class FormDataParse {
                 }
             }
 
+            if (!name) {
+                throw new ServerError('Invalid form data - missing Content-Disposition: form-data header', 400);
+            }
+
             const dataStart = index;
             const dataEnd = raw.indexOf(sentinelBase, index);
             if (dataEnd === -1) {
-                throw new ServerError('Invalid form input - could not find data sentinel', 500);
+                throw new ServerError('Invalid form input - could not find data sentinel', 400);
             }
 
             data[name].data = raw.substring(dataStart, dataEnd - 2); // Don't include CRLF before sentinel

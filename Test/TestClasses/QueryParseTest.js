@@ -46,6 +46,7 @@ export default class QueryParseTest extends TestBase {
             this.formBodyErrorRejects,
             this.formBodyAlreadyClosedRejects,
             this.formBodyNormalEndCleansUp,
+            this.malformedFormDataReturns400,
         ];
     }
 
@@ -416,5 +417,26 @@ export default class QueryParseTest extends TestBase {
         TestHelpers.verify(!error, `Expected parsing to succeed, found "${error?.message}".`);
         TestHelpers.verify(data.name.data === 'Tester', `Expected name='Tester', found '${data.name.data}'.`);
         this.#verifyNoListeners(req, initialCounts);
+    }
+
+    malformedFormDataReturns400() {
+        const boundary = '--TestBoundary12345';
+        const cases = {
+            'missing Content-Disposition' : `${boundary}\r\nContent-Type: text/plain\r\n\r\nvalue\r\n${boundary}--\r\n`,
+            'missing field name' : `${boundary}\r\nContent-Disposition: form-data; filename="a.txt"\r\n\r\nvalue\r\n${boundary}--\r\n`,
+            'missing end sentinel' : `${boundary}\r\nContent-Disposition: form-data; name="a"\r\n\r\nvalue`,
+        };
+
+        for (const [description, body] of Object.entries(cases)) {
+            let error;
+            try {
+                FormDataParse.rebuildFormData(body);
+            } catch (err) {
+                error = err;
+            }
+
+            TestHelpers.verify(error?.code === 400,
+                `Expected form data with ${description} to return 400, found ${error?.code} ("${error?.message}").`);
+        }
     }
 }
