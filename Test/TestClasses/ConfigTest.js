@@ -8,7 +8,9 @@ import { GetServerState, ServerState } from '../../Server/ServerState.js';
 import { ServerConfigState, ServerSettings, SslState } from '../../Shared/ServerConfig.js';
 import AuthenticationConfig from '../../Server/Config/AuthenticationConfig.js';
 import { Config } from '../../Server/Config/MarkerEditorConfig.js';
+import { PlexQueryManager } from '../../Server/PlexQueryManager.js';
 import { PostCommands } from '../../Shared/PostCommands.js';
+import SqliteDatabase from '../../Server/SqliteDatabase.js';
 import { testHostPort } from '../../Server/ServerHelpers.js';
 
 import fs, { readFileSync } from 'fs';
@@ -56,6 +58,7 @@ export default class ConfigTest extends TestBase {
             this.validatingBadDataPathKeepsConfigValidTest,
             this.savedUsernameIsRemovedFromConfigTest,
             this.setConfigRestartsForTrustProxyTest,
+            this.failedDatabaseValidationClosesDatabaseTest,
             // Must run last - this enables auth which persists for remaining tests.
             this.setConfigRestartsForAuthenticationToggle,
         ];
@@ -1100,5 +1103,73 @@ export default class ConfigTest extends TestBase {
         TestHelpers.verify(!Object.prototype.hasOwnProperty.call(saved.authentication ?? {}, 'authUsername')
             && !Object.prototype.hasOwnProperty.call(saved, 'authUsername'),
         `Expected the username to be removed from the config file, found ${JSON.stringify(saved)}.`);
+    }
+
+    /**
+     * Neither checking whether a file looks like the Plex database nor failing to connect to it should leave it open. */
+    async failedDatabaseValidationClosesDatabaseTest() {
+        const databasePath = join(TestBase.root, 'notPlexDb.db');
+        /** @type {{ [description: string]: () => void }} */
+        const badDatabases = {
+            'a file that is not a database' : () => fs.writeFileSync(databasePath, 'Not a database'),
+            'a database without a tags table' : () => SqliteDatabase.OpenDatabase(databasePath, true /*allowCreate*/).close(),
+            'a database without a marker tag' : () => {
+                const db = SqliteDatabase.OpenDatabase(databasePath, true /*allowCreate*/);
+                db.run('CREATE TABLE tags (id INTEGER PRIMARY KEY, tag_type INTEGER);');
+                db.close();
+            },
+        };
+
+        const openDatabase = SqliteDatabase.OpenDatabase;
+        /** @type {{ closed: boolean }[]} */
+        let opened = [];
+        SqliteDatabase.OpenDatabase = (path, ...args) => {
+            const db = openDatabase(path, ...args);
+            if (path === databasePath) {
+                const entry = { closed : false };
+                opened.push(entry);
+                const close = db.close.bind(db);
+                db.close = () => { entry.closed = true; close(); };
+            }
+
+            return db;
+        };
+
+        const verifyClosed = context => {
+            TestHelpers.verify(opened.length === 1, `Expected ${context} to open the database once, found ${opened.length}.`);
+            TestHelpers.verify(opened[0].closed, `Expected ${context} to close the database.`);
+            opened = [];
+        };
+
+        try {
+            for (const [description, create] of Object.entries(badDatabases)) {
+                fs.rmSync(databasePath, { force : true });
+                create();
+                opened = []; // Creating the database doesn't count.
+
+                const result = await this.#configValueTestResult(ServerSettings.Database, this.#testValue(databasePath, null));
+                TestHelpers.verify(result?.isValid === false, `Expected ${description} to be invalid, found ${JSON.stringify(result)}.`);
+                verifyClosed(`validating ${description}`);
+
+                await this.suspend();
+                try {
+                    using _expectFailure = new ExpectLog(ConsoleLog.Level.Error);
+                    let threw = false;
+                    try {
+                        PlexQueryManager.CreateInstance(databasePath);
+                    } catch {
+                        threw = true;
+                    }
+
+                    TestHelpers.verify(threw, `Expected connecting to ${description} to fail.`);
+                    verifyClosed(`connecting to ${description}`);
+                } finally {
+                    await this.resume();
+                }
+            }
+        } finally {
+            SqliteDatabase.OpenDatabase = openDatabase;
+            fs.rmSync(databasePath, { force : true });
+        }
     }
 }

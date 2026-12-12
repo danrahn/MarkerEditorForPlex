@@ -297,6 +297,8 @@ FROM taggings
             // Need to check extra_data of a marker to determine whether we should use plain text or JSON strings
             // for markers' extra_data.
             const marker = db.get('SELECT extra_data FROM taggings WHERE tag_id=?', [row.id]);
+            // Always reset, since we might have previously been connected to a different (or not yet upgraded) database.
+            ExtraData.isLegacy = false;
             if (!marker) {
                 Log.warn('No existing markers found. Assuming PMS >=1.40. If you are not running PMS >= 1.40, DO NOT ADD CUSTOM MARKERS.');
             } else if (marker.extra_data && marker.extra_data[0] !== '{') {
@@ -317,6 +319,10 @@ FROM taggings
                 Log.error(`\tNOTE: This might be caused by attempting to open a database stored on a network drive.`);
             }
 
+            try {
+                db.close();
+            } catch { /* We're already failing, don't replace the original error. */ }
+
             throw ServerError.FromDbError(err);
         }
     }
@@ -330,18 +336,17 @@ FROM taggings
             return false;
         }
 
+        let db;
         try {
-            const db = SqliteDatabase.OpenDatabase(databasePath, false /*fAllowCreate*/);
-            const row = db.get('SELECT id FROM tags WHERE tag_type=12;');
-            db.close();
-            if (!row) {
-                return false;
-            }
+            db = SqliteDatabase.OpenDatabase(databasePath, false /*fAllowCreate*/);
+            return !!db.get('SELECT id FROM tags WHERE tag_type=12;');
         } catch (err) {
             return false;
+        } finally {
+            try {
+                db?.close();
+            } catch { /* Ignore, we already have our answer. */ }
         }
-
-        return true;
     }
 
     /** Close the query connection. */
@@ -394,9 +399,14 @@ FROM taggings
             const transaction = new TransactionBuilder(this.#database);
             const ids = new Set(Array.from(metadataIds, id => parseInt(id)).filter(id => !isNaN(id)));
             for (const metadataId of ids) {
-                const markers = this.getBaseTypeMarkers(metadataId);
-                for (const extraData of new MediaAnalysisWriter(metadataId, this.#database).getExtraData(markers)) {
-                    transaction.addStatement(extraData.query, extraData.parameters);
+                // Don't let one bad item prevent the rest from being updated.
+                try {
+                    const markers = this.getBaseTypeMarkers(metadataId);
+                    for (const extraData of new MediaAnalysisWriter(metadataId, this.#database).getExtraData(markers)) {
+                        transaction.addStatement(extraData.query, extraData.parameters);
+                    }
+                } catch (err) {
+                    Log.error(err.message, `Markers were updated, but media part extra_data for item ${metadataId} could not be`);
                 }
             }
 
@@ -410,7 +420,9 @@ FROM taggings
     checkWriteExtraData(writeExtraData) {
         if (writeExtraData && (ExtraData.isLegacy || !(MediaAnalysisWriter.hasExpectedData(this.#database)))) {
             this.#writeExtraData = false;
-            Log.error('Cannot enable writeExtraData with legacy extra_data format. Disabling.');
+            Log.error(ExtraData.isLegacy ?
+                'Cannot enable writeExtraData with legacy extra_data format. Disabling.' :
+                'Cannot enable writeExtraData, existing media part extra_data is not in the expected format. Disabling.');
             return false;
         }
 
@@ -720,8 +732,8 @@ ORDER BY e.\`index\` ASC;`;
     #postProcessExtendedMarkerFields(markerData) {
         const markerArray = markerData ? (markerData instanceof Array) ? markerData : [markerData] : [];
         for (const marker of markerArray) {
-            // extra_data should never be null, but better safe than sorry
-            marker.final = marker.extra_data?.indexOf('final=1') === -1 ? 0 : 1;
+            // Commercials don't have extra_data, and are never final.
+            marker.final = marker.extra_data?.includes('final=1') ? 1 : 0;
 
             // TODO: With newly added/edited markers, our cache is not yet updated,
             // so there's a brief period where these values are incorrect, and we rely

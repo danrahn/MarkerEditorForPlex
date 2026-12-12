@@ -3,6 +3,8 @@ import { BulkMarkerResolveType } from '../../Shared/PlexTypes.js';
 import { MarkerEnum } from '../../Shared/MarkerType.js';
 import { PostCommands } from '../../Shared/PostCommands.js';
 
+import { ExtraData, PlexQueries } from '../../Server/PlexQueryManager.js';
+
 import TestBase from '../TestBase.js';
 import TestHelpers from '../TestHelpers.js';
 
@@ -56,6 +58,9 @@ class ExtraDataTest extends TestBase {
             this.unusableExtraDataIsSkipped,
             this.malformedMarkerDataIsReplaced,
             this.validationIsNotReusedAcrossDatabases,
+            this.legacyFormatIsRedetectedOnReconnect,
+            this.failingItemDoesNotBlockOtherItems,
+            this.commercialMarkersAreNotFinal,
         ];
     }
 
@@ -378,6 +383,52 @@ class ExtraDataTest extends TestBase {
         await this.addMarker(episodeId, 1000, 5000, 'intro');
         for (const partId of this.#partIds(episodeId)) {
             this.#verifyValue(this.#partFromId(partId), BaseExtraData, `part ${partId} of episode ${episodeId}`);
+        }
+    }
+
+    /**
+     * Whether the database uses the legacy extra_data format must be determined again when reconnecting, since
+     * PMS might have been upgraded while suspended, or the database path might now point to a different database. */
+    async legacyFormatIsRedetectedOnReconnect() {
+        // Pretend the last database we connected to used the legacy format. The test database uses the modern one.
+        ExtraData.isLegacy = true;
+        await this.suspend();
+        await this.resume();
+        TestHelpers.verify(!ExtraData.isLegacy, `Expected a database with JSON extra_data to not be treated as legacy after resuming.`);
+
+        const episodeId = TestBase.DefaultMetadata.Show1.Season1.Episode1.Id;
+        const marker = await this.addMarker(episodeId, 1000, 5000, 'intro');
+        this.#verifyValue(this.testDb.get('SELECT extra_data FROM taggings WHERE id=?;', [marker.id]).extra_data,
+            ExtraData.Intro, 'new marker');
+        for (const part of this.#partData(episodeId)) {
+            TestHelpers.verify(part.intros?.includes('"startTimeOffset":1000,"endTimeOffset":5000'),
+                `Expected writeExtraData to still be enabled after resuming, found intros ${part.intros}`);
+        }
+    }
+
+    /**
+     * An item whose media parts can't be updated shouldn't prevent the other items of the same operation from being updated. */
+    failingItemDoesNotBlockOtherItems() {
+        const episode = TestBase.DefaultMetadata.Show1.Season1.Episode2;
+        const errors = BaseLog.getHitCount(ConsoleLog.Level.Error);
+        PlexQueries.syncExtraData([99999 /*Not a real item*/, episode.Id]);
+        this.#verifyValue(BaseLog.getHitCount(ConsoleLog.Level.Error) - errors, 1, 'error count');
+        for (const part of this.#partData(episode.Id)) {
+            this.#verifyValue(part.intros,
+                '{"MediaPartMarkersArray":{"attributeName":"intros","version":5,' +
+                `"MediaPartMarker":[{"startTimeOffset":${episode.Marker1.Start},"endTimeOffset":${episode.Marker1.End}}]}}`, 'intros');
+        }
+
+        this.#verifyUntouched([episode.Id]);
+    }
+
+    /**
+     * Commercials have no extra_data, which shouldn't make them look like final (credits) markers. */
+    commercialMarkersAreNotFinal() {
+        const movie = TestBase.DefaultMetadata.Movie2;
+        for (const marker of PlexQueries.getBaseTypeMarkers(movie.Id)) {
+            const expected = marker.id === movie.Marker3.Id ? 1 : 0;
+            this.#verifyValue(marker.final, expected, `final flag of ${marker.marker_type} marker ${marker.id}`);
         }
     }
 
