@@ -84,6 +84,11 @@ export class CopyMarkerOverlay {
         Overlay.build(overlayOpts, loading);
 
         const rawData = await ServerCommands.getAllEpisodes(this.#episode.metadataId);
+        if (!loading.isConnected || !Overlay.showing()) {
+            // User canceled (and possibly opened a different overlay) before data request completed.
+            return;
+        }
+
         const episodes = [];
         for (const episode of rawData) {
             episodes.push(new EpisodeAndMarkerData().setFromJson(episode));
@@ -98,7 +103,7 @@ export class CopyMarkerOverlay {
                 return a.seasonIndex - b.seasonIndex;
             }
 
-            return a.episodeIndex - b.episodeIndex;
+            return a.index - b.index;
         });
 
         const container = $div({ id : 'markerCopyOverlay', class : 'bulkActionContainer' });
@@ -139,11 +144,6 @@ export class CopyMarkerOverlay {
                 this.#getEpisodeSelectionTable(episodes),
             ),
         );
-
-        if (!Overlay.showing()) {
-            // User canceled before data request completed?
-            return;
-        }
 
         // In-place replacement to avoid the transition animation.
         Overlay.replace(container);
@@ -382,6 +382,12 @@ class MarkerCopyTargetRow extends BulkActionRow {
             // The marker is completely off the end of the episode.
             tt.addLine(`Marker ${shortMarker(markerToCopy)} is completely off the end of the episode.`);
             return MarkerApplyState.PastEnd;
+        }
+
+        if (markerToCopy.end > this.#episode.duration) {
+            // Part of the marker extends past the end of the episode.
+            tt.addLine(`Marker ${shortMarker(markerToCopy)} extends past the end of the episode.`);
+            currentStatus = Math.max(currentStatus, MarkerApplyState.TooLong);
         }
 
         for (const marker of markers) {
