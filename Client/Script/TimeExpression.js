@@ -594,12 +594,14 @@ export class TimeExpression {
             if (c === 'C' && text[i + 1] === 'h') {
                 i = this.#parseChapterReference(text, i, negative);
                 if (!i) return state;
+                foundOp = false; // The next operand needs its own operator.
                 continue;
             }
 
             if (validMarkerTypeChars.has(c)) {
                 i = this.#parseMarkerReference(text, i, negative);
                 if (!i) return state;
+                foundOp = false; // The next operand needs its own operator.
                 continue;
             }
 
@@ -608,6 +610,7 @@ export class TimeExpression {
                 if (!i) return state;
                 negative = false;
                 foundNumber = true;
+                foundOp = false; // The next operand needs its own operator.
                 continue;
             }
 

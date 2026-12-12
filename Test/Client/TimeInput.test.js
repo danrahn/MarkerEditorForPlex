@@ -2,7 +2,7 @@ import { describe, expect, it } from 'vitest';
 
 import { msToHms, pad0 } from '../../Client/Script/Common.js';
 import { roundDelta, TimeInput } from '../../Client/Script/TimeInput.js';
-import { TimeExpression } from '../../Client/Script/TimeExpression.js';
+import { TimeExpression, TimestampInvalidReason } from '../../Client/Script/TimeExpression.js';
 
 /**
  * Tests for the time formatter (msToHms) and its round-trip pairing with TimeExpression. These functions
@@ -89,6 +89,34 @@ describe('msToHms <-> TimeExpression round-trip', () => {
         const values = [-1, -500, -1000, -60000, -3600000];
         for (const ms of values) {
             expect(roundTrip(ms)).toBe(ms);
+        }
+    });
+});
+
+describe('TimeExpression operator validation', () => {
+    /** Parse the given text as a non-plain expression without any marker/chapter data. */
+    const parse = (text) => new TimeExpression(null /*markers*/, null /*chapters*/, false /*isEnd*/, false /*plainOnly*/).parse(text);
+
+    it('accepts operands separated by operators', () => {
+        for (const text of ['=1+2', '=1 + 2', '=-5', '=+5', '=1+2-3', '=M1+5', '=M1 + 5', '=I@M1+5', '=Ch1-1', '=1:00+30']) {
+            expect(parse(text).valid, text).toBe(true);
+        }
+
+        expect(parse('=1+2-3').ms).toBe(0);
+        expect(parse('=1 + 2').ms).toBe(3);
+    });
+
+    it('rejects a missing operator before the first operator', () => {
+        const state = parse('=1 2');
+        expect(state.valid).toBe(false);
+        expect(state.invalidReason).toBe(TimestampInvalidReason.NoOperator());
+    });
+
+    it('rejects a missing operator after an earlier operator', () => {
+        for (const text of ['=1+2 3', '=M1+1 30', '=Ch1+1 30', '=1-2 3']) {
+            const state = parse(text);
+            expect(state.valid, text).toBe(false);
+            expect(state.invalidReason, text).toBe(TimestampInvalidReason.NoOperator());
         }
     });
 });
