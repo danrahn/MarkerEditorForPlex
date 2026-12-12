@@ -44,6 +44,12 @@ let ResumeResponse = null;
 let ResumeData;
 
 /**
+ * The automatic resume that's currently in progress, if any. Requests that come in while
+ * we're resuming wait on this instead of being rejected because the server is suspended.
+ * @type {Promise<void>|null} */
+let AutoResumePromise = null;
+
+/**
  * Callback to restart the server. Set by MarkerEditor.js to avoid circular dependency.
  * @type {() => Promise<void>} */
 let restartCallback = () => { Log.error('restartCallback not set!'); };
@@ -281,17 +287,41 @@ function userReload(res, data) {
 }
 
 /**
- * Automatically resumes the server after it was previously suspended due to inactivity. */
+ * Return whether we're in the middle of automatically resuming the server. The server state is
+ * Suspended while that happens, but requests should wait for it instead of being rejected. */
+export function isAutoResuming() {
+    return !!AutoResumePromise;
+}
+
+/**
+ * Automatically resumes the server after it was previously suspended due to inactivity.
+ * If it's already being resumed, waits for that resume to finish instead. */
 export async function autoResume() {
-    if (GetServerState() !== ServerState.AutoSuspended) {
-        Log.verbose(`autoResume: Server isn't auto-suspended (${GetServerState()})`);
-        return;
+    if (!AutoResumePromise) {
+        if (GetServerState() !== ServerState.AutoSuspended) {
+            Log.verbose(`autoResume: Server isn't auto-suspended (${GetServerState()})`);
+            return;
+        }
+
+        // TODO: Do we need to handle any potential issues with ResumeResponse/ResumeData?
+        Log.info('Resuming server after auto-suspended.');
+        SetServerState(ServerState.Suspended);
+        const resume = (async () => {
+            await restartCallback();
+            Log.info('Server automatically resumed after inactivity.');
+        })();
+
+        // finally() always runs asynchronously, so this can't be cleared before it's set.
+        AutoResumePromise = resume.finally(() => { AutoResumePromise = null; });
     }
 
-    // TODO: Do we need to handle any potential issues with ResumeResponse/ResumeData?
-    SetServerState(ServerState.Suspended);
-    await restartCallback();
-    Log.info('Server automatically resumed after inactivity.');
+    try {
+        await AutoResumePromise;
+    } catch (err) {
+        // Every waiting request gets its own error, since the original one is shared between all of them.
+        // The server is left suspended, so the user can try to resume it themselves.
+        throw new ServerError(`Failed to resume server: ${err.message}`, 500);
+    }
 }
 
 /**

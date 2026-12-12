@@ -68,6 +68,8 @@ class LifecycleTest extends TestBase {
             this.suspendBlocksRequestsUntilResume,
             this.resumeWhileRunningIsNoOp,
             this.autoSuspendAutoResumesOnRequest,
+            this.concurrentRequestsWaitForAutoResume,
+            this.failedAutoResumeReturnsErrors,
             this.autoSuspendKeepsManualSuspend,
             this.autoSuspendDuringResumeIsSkipped,
             this.autoSuspendInDetachedModeIsSkipped,
@@ -137,6 +139,58 @@ class LifecycleTest extends TestBase {
         await this.#verifyLibraryQueryAvailable('after auto-resume request');
         TestHelpers.verify(GetServerState() === ServerState.Running,
             `Expected server state=${ServerState.Running} after auto-resume, found ${GetServerState()}.`);
+    }
+
+    /**
+     * Ensure requests that come in while the server is automatically resuming wait for that resume to finish,
+     * instead of failing because the server looks suspended. */
+    async concurrentRequestsWaitForAutoResume() {
+        await waitForServerEvent(ServerEvents.AutoSuspend);
+        TestHelpers.verify(GetServerState() === ServerState.AutoSuspended,
+            `Expected server state=${ServerState.AutoSuspended} after auto-suspend, found ${GetServerState()}.`);
+
+        const resume = this.#holdResume(run);
+        try {
+            const responses = await this.#sendDuringResume(resume, 3);
+            for (const response of responses) {
+                TestHelpers.verify(response.status === 200,
+                    `Expected requests sent during auto-resume to succeed, found ${responses.map(r => r.status).join()}.`);
+                const libraries = await response.json();
+                TestHelpers.verify(libraries instanceof Array && libraries.length === 2,
+                    `Expected get_sections to return libraries after auto-resume, found ${JSON.stringify(libraries)}.`);
+            }
+        } finally {
+            resume.finish();
+            setRestartCallback(run);
+        }
+
+        TestHelpers.verify(GetServerState() === ServerState.Running,
+            `Expected server state=${ServerState.Running} after auto-resume, found ${GetServerState()}.`);
+    }
+
+    /**
+     * Ensure all requests waiting on an automatic resume get an error if it fails. */
+    async failedAutoResumeReturnsErrors() {
+        await waitForServerEvent(ServerEvents.AutoSuspend);
+        const resume = this.#holdResume(() => { throw new Error('Test failure'); });
+        try {
+            using _expectFailure = new ExpectLog(ConsoleLog.Level.Error);
+            const responses = await this.#sendDuringResume(resume, 3);
+            for (const response of responses) {
+                await TestHelpers.verifyError(response, 500, 'get_sections during failed auto-resume');
+            }
+        } finally {
+            resume.finish();
+            setRestartCallback(run);
+        }
+
+        // The user should still be able to resume the server themselves.
+        TestHelpers.verify(GetServerState() === ServerState.Suspended,
+            `Expected server state=${ServerState.Suspended} after failed auto-resume, found ${GetServerState()}.`);
+        const resumeResult = await this.send(PostCommands.ServerResume);
+        TestHelpers.verify(resumeResult?.message === 'Server resumed',
+            `Expected resume to report 'Server resumed', found ${JSON.stringify(resumeResult)}.`);
+        await this.#verifyLibraryQueryAvailable('after resuming from a failed auto-resume');
     }
 
     /**
@@ -442,6 +496,58 @@ class LifecycleTest extends TestBase {
         await this.#verifyLibraryQueryAvailable('after auto-suspend');
         TestHelpers.verify(GetServerState() === ServerState.Running,
             `Expected server state=${ServerState.Running} after auto-resume, found ${GetServerState()}.`);
+    }
+
+    /**
+     * Hold up the next server resume until it's told to finish.
+     * @param {() => (Promise<void>|void)} restart What to do once the resume is allowed to continue.
+     * @returns {{ started: Promise<void>, finish: () => void }} */
+    #holdResume(restart) {
+        let resumeStarted;
+        let finish;
+        const started = new Promise(resolve => { resumeStarted = resolve; });
+        const finished = new Promise(resolve => { finish = resolve; });
+        setRestartCallback(async () => {
+            resumeStarted();
+            await finished;
+            await restart();
+        });
+
+        return { started, finish };
+    }
+
+    /**
+     * Send requests while a held resume is in progress, and return their responses once the resume is allowed to finish.
+     * The first request starts the resume, and the rest are sent while it's in progress.
+     * @param {{ started: Promise<void>, finish: () => void }} resume
+     * @param {number} count The total number of requests to send.
+     * @returns {Promise<Response[]>} */
+    async #sendDuringResume(resume, count) {
+        const requests = [this.send(PostCommands.GetLibraries, {}, true /*raw*/)];
+        await resume.started;
+        for (let i = 1; i < count; ++i) {
+            const received = this.#nextRequestReceived();
+            const request = this.send(PostCommands.GetLibraries, {}, true /*raw*/);
+            requests.push(request);
+            await Promise.race([received, request]);
+        }
+
+        resume.finish();
+        return Promise.all(requests);
+    }
+
+    /**
+     * Resolves once the server starts handling the next POST request. Handling is synchronous up until the request
+     * either fails or starts waiting on something, so by the time this resolves, that has already been decided. */
+    #nextRequestReceived() {
+        const baseUrl = MarkerEditorConfig.prototype.baseUrl;
+        return new Promise(resolve => {
+            MarkerEditorConfig.prototype.baseUrl = function() {
+                MarkerEditorConfig.prototype.baseUrl = baseUrl;
+                resolve();
+                return baseUrl.call(this);
+            };
+        });
     }
 
     /**

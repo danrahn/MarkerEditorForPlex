@@ -9,10 +9,11 @@ import TestHelpers from '../TestHelpers.js';
 
 import { GetServerState, ServerState } from '../../Server/ServerState.js';
 import { getTestHarnessToken, TestHarnessHeader } from '../../Server/CLIHandler.js';
-import { ServerEventHandler, ServerEvents } from '../../Server/ServerEvents.js';
+import { ServerEventHandler, ServerEvents, waitForServerEvent } from '../../Server/ServerEvents.js';
 import { SessionTableName, UserTableName } from '../../Server/Authentication/AuthenticationConstants.js';
 import { AuthDB } from '../../Server/Authentication/AuthDatabase.js';
 import FirstRunConfig from '../../Server/Config/FirstRunConfig.js';
+import { MarkerEditorConfig } from '../../Server/Config/MarkerEditorConfig.js';
 import Sqlite3Store from '../../Server/Authentication/SqliteSessionStore.js';
 import { User } from '../../Server/Authentication/Authentication.js';
 
@@ -74,6 +75,7 @@ class AuthTest extends TestBase {
             this.veryLongPasswordHandledSafely,
             this.loginUsernameIsCaseInsensitive,
             this.loginWithMismatchedUsernameRejected,
+            this.unauthenticatedRequestsDontAutoResume,
             this.loginAllowedWhileServerSuspended,
             this.coreCommandsBlockedWhileSuspendedEvenWhenAuthenticated,
             this.loginAllowedWithInvalidConfig,
@@ -791,6 +793,52 @@ class AuthTest extends TestBase {
             password : AuthTest.#initialPassword,
         }, true /*raw*/);
         await TestHelpers.verifyError(response, 401, 'login with mismatched username');
+    }
+
+    /**
+     * Requests that aren't allowed without signing in shouldn't reconnect an auto-suspended server
+     * to the database, or keep it from auto-suspending again. */
+    async unauthenticatedRequestsDontAutoResume() {
+        await this.#setInitialPassword();
+        this.#verifySuccess(await this.send(PostCommands.Logout), 'logout before auto-suspend');
+        await waitForServerEvent(ServerEvents.AutoSuspend);
+        TestHelpers.verify(GetServerState() === ServerState.AutoSuspended,
+            `Expected server state=${ServerState.AutoSuspended} after auto-suspend, found ${GetServerState()}.`);
+
+        // Resetting the inactivity timer always checks whether auto-suspend is enabled.
+        const autoSuspend = MarkerEditorConfig.prototype.autoSuspend;
+        let timerResets = 0;
+        MarkerEditorConfig.prototype.autoSuspend = function() {
+            ++timerResets;
+            return autoSuspend.call(this);
+        };
+
+        try {
+            using _expectFailure = new ExpectLog(ConsoleLog.Level.Error);
+            for (const endpoint of [PostCommands.GetLibraries, 'not_a_real_endpoint']) {
+                const response = await this.send(endpoint, {}, true /*raw*/);
+                await TestHelpers.verifyError(response, 401, `unauthenticated ${endpoint} while auto-suspended`);
+            }
+
+            // No harness header, since that allows server lifecycle commands without signing in.
+            const response = await fetch(`http://localhost:3233/${PostCommands.ServerReload}`,
+                { method : 'POST', headers : { accept : 'application/json' } });
+            await TestHelpers.verifyError(response, 401, 'unauthenticated reload while auto-suspended');
+        } finally {
+            MarkerEditorConfig.prototype.autoSuspend = autoSuspend; // eslint-disable-line require-atomic-updates
+        }
+
+        TestHelpers.verify(GetServerState() === ServerState.AutoSuspended,
+            `Expected unauthenticated requests to leave the server auto-suspended, found state=${GetServerState()}.`);
+        TestHelpers.verify(timerResets === 0,
+            `Expected unauthenticated requests to not reset the inactivity timer, found ${timerResets} resets.`);
+
+        // Signing back in should still bring the server back.
+        await this.#verifyLogin(AuthTest.#username, 'login while auto-suspended');
+        TestHelpers.verify(Array.isArray(await this.send(PostCommands.GetLibraries)),
+            'Expected get_sections to resume the server after signing in.');
+        TestHelpers.verify(GetServerState() === ServerState.Running,
+            `Expected server state=${ServerState.Running} after auto-resume, found ${GetServerState()}.`);
     }
 
     /**

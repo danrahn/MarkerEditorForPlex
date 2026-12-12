@@ -39,16 +39,24 @@ const noAuthWhitelist = new Set([
 ]);
 
 /**
- * Verify that the given endpoint is allowed given the current server state.
+ * Verify that the given endpoint is allowed for the current user.
  * @param {string} endpoint
  * @param {ExpressRequest} request */
-function throwIfBadEndpoint(endpoint, request) {
+export function throwIfUnauthorized(endpoint, request) {
     if (Config.useAuth() && !User.signedIn(request)) {
         // Only exception - change_password if a password isn't set yet.
         if (!noAuthWhitelist.has(endpoint) && (endpoint !== PostCommands.ChangePassword || User.passwordSet())) {
             throw new ServerError(`${endpoint} is not allowed without authentication`, 401);
         }
     }
+}
+
+/**
+ * Verify that the given endpoint is allowed given the current server state.
+ * @param {string} endpoint
+ * @param {ExpressRequest} request */
+function throwIfBadEndpoint(endpoint, request) {
+    throwIfUnauthorized(endpoint, request);
 
     // Like above, allow change_password if a password isn't set, as that may be part of the initial setup.
     if (GetServerState() === ServerState.RunningWithoutConfig

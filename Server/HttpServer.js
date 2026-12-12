@@ -13,14 +13,14 @@ import rateLimit from 'express-rate-limit';
 /** @typedef {!import('express').Response} ExpressResponse */
 /** @typedef {!import('http').Server} httpServer */
 
-import { autoResume, ServerActionMap, setServer, setServerSSL, shouldCreateServer } from './ServerLifecycle.js';
+import { autoResume, isAutoResuming, ServerActionMap, setServer, setServerSSL, shouldCreateServer } from './ServerLifecycle.js';
 import { GetServerState, ServerState, SetServerState } from './ServerState.js';
 import { isBinary, resetAutoSuspendTimeout, sendJsonError } from './ServerHelpers.js';
 import { PostCommands, SuspendedWhitelist } from '../Shared/PostCommands.js';
+import { runPostCommand, throwIfUnauthorized } from './PostCommands.js';
 import { Config } from './Config/MarkerEditorConfig.js';
 import { ContextualLog } from '../Shared/ConsoleLog.js';
 import { isTestHarnessRequest } from './CLIHandler.js';
-import { runPostCommand } from './PostCommands.js';
 import { User } from './Authentication/Authentication.js';
 
 import GETHandler from './GETHandler.js';
@@ -231,26 +231,34 @@ async function handlePost(req, res) {
 
     const endpointIndex = url.indexOf('?');
     const endpoint = endpointIndex === -1 ? url.substring(1) : url.substring(1, endpointIndex);
-    if (GetServerState() === ServerState.Suspended && !SuspendedWhitelist.has(endpoint)) {
+    // The server is also suspended while it's automatically resuming, but requests should wait for that to finish.
+    if (GetServerState() === ServerState.Suspended && !isAutoResuming() && !SuspendedWhitelist.has(endpoint)) {
         return sendJsonError(res, new ServerError('Server is suspended', 503, true /*expected*/));
     }
 
-    if (GetServerState() === ServerState.AutoSuspended && !SuspendedWhitelist.has(endpoint)) {
-        Log.info('Resuming server after auto-suspended.');
-        await autoResume();
-    }
-
-    resetAutoSuspendTimeout();
-
     try {
-        if (Object.prototype.hasOwnProperty.call(ServerActionMap, endpoint)
-            && typeof ServerActionMap[endpoint] === 'function') {
-            if (!Config?.useAuth() || User.signedIn(req) || isTestHarnessRequest(req)) {
-                await ServerActionMap[endpoint](res);
-            } else {
-                sendJsonError(res, new ServerError('Not authorized', 401));
-            }
+        const isServerAction = Object.prototype.hasOwnProperty.call(ServerActionMap, endpoint)
+            && typeof ServerActionMap[endpoint] === 'function';
 
+        // Check authentication first, so requests that aren't allowed can't reconnect
+        // to the database or keep the server from auto-suspending.
+        if (isServerAction) {
+            if (Config?.useAuth() && !User.signedIn(req) && !isTestHarnessRequest(req)) {
+                sendJsonError(res, new ServerError('Not authorized', 401));
+                return;
+            }
+        } else {
+            throwIfUnauthorized(endpoint, req);
+        }
+
+        if ((GetServerState() === ServerState.AutoSuspended || isAutoResuming()) && !SuspendedWhitelist.has(endpoint)) {
+            await autoResume();
+        }
+
+        resetAutoSuspendTimeout();
+
+        if (isServerAction) {
+            await ServerActionMap[endpoint](res);
             return;
         }
 
