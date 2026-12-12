@@ -66,6 +66,9 @@ class BulkAddOverlay {
      * @type {HTMLElement} */
     #focusBack;
 
+    /** @type {HTMLElement} The main dialog container for the current instance of this overlay. */
+    #container;
+
     /** @type {HTMLElement} Cached chapter/manual mode toggle. */
     #inputMode;
     /** @type {ChapterMap} Chapter data for all individual episodes in this overlay. */
@@ -109,7 +112,7 @@ class BulkAddOverlay {
         this.#serverResponse = undefined;
         this.#table?.remove();
         this.#table = undefined;
-        const container = $div({ id : 'bulkAddContainer', class : 'bulkActionContainer' });
+        const container = this.#container = $div({ id : 'bulkAddContainer', class : 'bulkActionContainer' });
         const title = $h(1, 'Bulk Add Markers');
         this.#startInput = new TimeInput(
             { isEnd : false, plainOnly : false, customValidate : true, onExpressionChanged : this.#onStartExpressionChanged.bind(this) },
@@ -205,6 +208,14 @@ class BulkAddOverlay {
 
         // We could/should share chapter data for season-level bulk adds, but just grab it again.
         this.#checkForChapters();
+    }
+
+    /**
+     * Determine whether the given dialog container is still showing, i.e. the dialog
+     * wasn't dismissed or reshown while we were waiting for something.
+     * @param {HTMLElement} container */
+    #isLive(container) {
+        return container === this.#container && container.isConnected;
     }
 
     /**
@@ -392,12 +403,21 @@ class BulkAddOverlay {
     async #checkForChapters() {
         // This will already be set if we're reshowing the dialog after a
         // successful/failed operation, and chapter data should always be static.
+        const container = this.#container;
         if (!this.#chapterMap) {
             try {
                 this.#chapterMap = await ServerCommands.getChapters(this.#mediaItem.metadataId);
             } catch {
-                Tooltip.setText(this.#inputMode, 'Unable to get chapter data, chapter mode unavailable');
                 this.#chapterMap = null;
+                if (this.#isLive(container)) {
+                    Tooltip.setText(this.#inputMode, 'Unable to get chapter data, chapter mode unavailable');
+                }
+
+                return;
+            }
+
+            // The dialog was dismissed while we were waiting.
+            if (!this.#isLive(container)) {
                 return;
             }
         }
@@ -766,11 +786,22 @@ class BulkAddOverlay {
      * a bulk add will conflict with anything.
      * @returns {Promise<boolean>} Whether the check succeeded. On failure, an error overlay replaces this dialog. */
     async #check() {
+        const container = this.#container;
         try {
-            this.#serverResponse = await ServerCommands.checkBulkAdd(this.#mediaItem.metadataId);
+            const response = await ServerCommands.checkBulkAdd(this.#mediaItem.metadataId);
+            if (!this.#isLive(container)) {
+                return false;
+            }
+
+            this.#serverResponse = response;
             await this.#showCustomizeTable();
-            return true;
+            return this.#isLive(container);
         } catch (err) {
+            // The user already dismissed the dialog, don't bring it back with an error.
+            if (!this.#isLive(container)) {
+                return false;
+            }
+
             errorResponseOverlay('Unable to check bulk add, please try again later', err, () => this.show(this.#focusBack));
             return false;
         }
@@ -780,6 +811,7 @@ class BulkAddOverlay {
      * Displays a table of all episodes in the group, with color coded columns
      * to let the user know when a marker add will fail/be merged with existing markers. */
     async #showCustomizeTable() {
+        const container = this.#container;
         this.#table?.remove();
         const table = this.#table = new BulkActionTable();
 
@@ -805,6 +837,11 @@ class BulkAddOverlay {
                 const msg = `Chapter data took too long, cannot use chapter data for this customization table.`;
                 new Toast(ToastType.Warning, msg).showSimple(2000);
                 Log.error(msg);
+            }
+
+            // The dialog was dismissed while we were waiting.
+            if (!this.#isLive(container)) {
+                return;
             }
 
             ButtonCreator.setIcon($('#bulkAddCustomize'), Icons.Table, ThemeColors.Primary);

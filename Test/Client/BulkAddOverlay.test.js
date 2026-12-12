@@ -399,6 +399,68 @@ describe('BulkAddOverlay', () => {
         }
     });
 
+    describe('when the dialog is dismissed while a request is in flight', () => {
+        let finishCheck;
+
+        /** Simulate Overlay.dismiss removing the dialog from the document. */
+        const dismiss = () => document.body.replaceChildren();
+
+        /** Make the bulk add check wait until finishCheck is called with 'resolve' or 'reject'. */
+        const pendingCheck = () => new Promise((res, rej) => {
+            finishCheck = result => (result === 'reject' ? rej(new Error('Request failed')) : res(dryRunResponse()));
+        });
+
+        beforeEach(() => {
+            ServerCommands.checkBulkAdd.mockImplementation(pendingCheck);
+        });
+
+        afterEach(() => {
+            StickySettingsBase.onStickyTypeChange({ detail : StickySettingsType.None });
+        });
+
+        it.each(['resolve', 'reject'])('does not show an error after a customize check completes (%s)', async result => {
+            const overlay = new BulkAddOverlay({ metadataId : ShowId });
+            overlay.show();
+            await click('bulkAddCustomize');
+            expect(ServerCommands.checkBulkAdd).toHaveBeenCalledOnce();
+            dismiss();
+
+            finishCheck(result);
+            await flush(5000);
+            expect(Overlay.show).not.toHaveBeenCalled();
+            expect(overlay.table()).toBeUndefined();
+        });
+
+        it.each(['resolve', 'reject'])('does not show an error after a sticky chapter mode check completes (%s)', async result => {
+            StickySettingsBase.onStickyTypeChange({ detail : StickySettingsType.Session });
+            new BulkAddStickySettings().setChapterMode(true);
+            ServerCommands.getChapters.mockResolvedValue(chapterResponse());
+            new BulkAddOverlay({ metadataId : ShowId }).show();
+            await flush();
+            expect(ServerCommands.checkBulkAdd).toHaveBeenCalledOnce();
+            dismiss();
+
+            finishCheck(result);
+            await flush(5000);
+            expect(Overlay.show).not.toHaveBeenCalled();
+        });
+
+        it('does not start a check after chapter data comes in', async () => {
+            StickySettingsBase.onStickyTypeChange({ detail : StickySettingsType.Session });
+            new BulkAddStickySettings().setChapterMode(true);
+            let resolveChapters;
+            ServerCommands.getChapters.mockReturnValue(new Promise(r => { resolveChapters = r; }));
+            new BulkAddOverlay({ metadataId : ShowId }).show();
+            await flush();
+            dismiss();
+
+            resolveChapters(chapterResponse());
+            await flush(5000);
+            expect(ServerCommands.checkBulkAdd).not.toHaveBeenCalled();
+            expect(Overlay.show).not.toHaveBeenCalled();
+        });
+    });
+
     describe('when the bulk add check fails', () => {
         beforeEach(() => {
             ServerCommands.checkBulkAdd.mockRejectedValue(new Error('Request failed'));
