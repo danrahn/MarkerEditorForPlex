@@ -1,16 +1,18 @@
-import { readFileSync, rmSync, writeFileSync } from 'fs';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'fs';
+import { PassThrough, Writable } from 'stream';
 import { inspect } from 'util';
 import { join } from 'path';
 import { tmpdir } from 'os';
 
 import { BaseLog, ConsoleLog } from '../../Shared/ConsoleLog.js';
+import { ServerConfigState, SslState } from '../../Shared/ServerConfig.js';
 import { PostCommands } from '../../Shared/PostCommands.js';
-import { ServerConfigState } from '../../Shared/ServerConfig.js';
 
 import TestBase, { ExpectLog } from '../TestBase.js';
 import TestHelpers from '../TestHelpers.js';
 
 import { Config } from '../../Server/Config/MarkerEditorConfig.js';
+import FirstRunConfig from '../../Server/Config/FirstRunConfig.js';
 import SslConfig from '../../Server/Config/SslConfig.js';
 
 /** @typedef {!import('/Shared/ServerConfig').SerializedConfig} SerializedConfig */
@@ -38,6 +40,9 @@ const TestPfx =
 
 /** Where {@link TestPfx} is written to while a test is running. */
 const TestPfxPath = join(tmpdir(), `MarkerEditorTest-${process.pid}.pfx`);
+
+/** A PFX path that doesn't exist until a test "fixes" the certificate by writing {@link TestPfx} to it. */
+const MissingPfxPath = join(tmpdir(), `MarkerEditorTest-${process.pid}-missing.pfx`);
 
 /** Self-signed PEM certificate that was generated for (and is only used by) these tests. */
 const TestPemCert = `-----BEGIN CERTIFICATE-----
@@ -90,6 +95,8 @@ class SslConfigTest extends TestBase {
             this.explicitCertTypeIsNotOverridden,
             this.detectedCertTypeIsKeptWhenSaving,
             this.passphraseChangeRequiresRestart,
+            this.brokenCertificateKeepsHttpsInConfig,
+            this.cliSetupSavesHttpsHostAndPort,
         ];
     }
 
@@ -114,7 +121,7 @@ class SslConfigTest extends TestBase {
 
     /** Remove the test certificates, and undo any changes made to the config file. */
     testMethodTeardown() {
-        for (const path of [TestPfxPath, TestPemCertPath, TestPemKeyPath]) {
+        for (const path of [TestPfxPath, MissingPfxPath, TestPemCertPath, TestPemKeyPath]) {
             rmSync(path, { force : true });
         }
 
@@ -155,12 +162,13 @@ class SslConfigTest extends TestBase {
             pemKey : '/path/that/does/not/exist/key.pem',
         });
 
-        TestHelpers.verify(ssl.enabled.value() === false, 'Expected HTTPS to be disabled when the certificate is missing.');
-        TestHelpers.verify(ssl.enabledInConfig === true, 'Expected to remember that HTTPS was enabled in the config.');
+        TestHelpers.verify(ssl.active === false, 'Expected HTTPS to be disabled when the certificate is missing.');
+        TestHelpers.verify(ssl.enabled.value() === true, 'Expected to remember that HTTPS was enabled in the config.');
+        TestHelpers.verify(!ssl.enabled.valid() && ssl.enabled.message(), 'Expected enabled to say why HTTPS is disabled.');
         TestHelpers.verify(ssl.sslOnly.value() === true, 'Expected sslOnly to remain set.');
 
         const disabled = new SslConfig({ enabled : false, sslOnly : true });
-        TestHelpers.verify(disabled.enabledInConfig === false, 'Expected enabledInConfig to be false when HTTPS is off.');
+        TestHelpers.verify(disabled.active === false && disabled.enabled.value() === false, 'Expected HTTPS to be off.');
     }
 
     /**
@@ -380,12 +388,122 @@ class SslConfigTest extends TestBase {
     }
 
     /**
+     * A certificate problem at startup means HTTPS can't run, but that shouldn't be saved to config.json
+     * when other settings are changed. Once the certificate is fixed, HTTPS should come back. */
+    async brokenCertificateKeepsHttpsInConfig() {
+        this.createConfig({ ssl : { enabled : true, pfxPath : MissingPfxPath, pfxPassphrase : TestPassphrase } });
+        {
+            using _expectWarning = new ExpectLog(ConsoleLog.Level.Warn);
+            await this.suspend();
+            await this.resume();
+        }
+
+        TestHelpers.verify(!Config.useSsl(), 'Expected HTTPS to not be running with a missing certificate.');
+        TestHelpers.verify(Config.sslState() === SslState.Disabled, `Expected sslState to be Disabled, found ${Config.sslState()}.`);
+
+        // Change an unrelated setting, sending back everything else as get_config returned it, like the client does.
+        const config = await this.send(PostCommands.GetConfig);
+        config.autoOpen.value = true;
+        await Config.trySetConfig(config);
+        let { ssl } = JSON.parse(readFileSync(TestBase.testConfig).toString());
+        TestHelpers.verify(ssl.enabled === true, `Expected saved ssl.enabled to stay true, found ${ssl.enabled}.`);
+
+        // The client should know that HTTPS is still enabled, and why it isn't running.
+        TestHelpers.verify(config.sslEnabled.value === true, `Expected sslEnabled to be true, found ${config.sslEnabled.value}.`);
+        TestHelpers.verify(config.sslEnabled.isValid === false && config.sslEnabled.invalidMessage,
+            `Expected sslEnabled to be invalid with a message, found ${JSON.stringify(config.sslEnabled)}.`);
+
+        // Once the certificate is fixed, saving works, and the restart it requires brings HTTPS back.
+        writeFileSync(MissingPfxPath, Buffer.from(TestPfx, 'base64'));
+        const result = await Config.trySetConfig(config);
+        TestHelpers.verify(result.success, `Expected config to be saved with a fixed certificate, found '${result.message}'.`);
+        TestHelpers.verify(result.config.state === ServerConfigState.FullReloadNeeded,
+            `Expected a fixed certificate to require a restart, found state ${result.config.state}.`);
+        ({ ssl } = JSON.parse(readFileSync(TestBase.testConfig).toString()));
+        TestHelpers.verify(ssl.enabled === true, `Expected saved ssl.enabled=true, found ${ssl.enabled}.`);
+        const restarted = new SslConfig(ssl);
+        TestHelpers.verify(restarted.active && restarted.enabled.valid(), 'Expected HTTPS to be enabled after a restart.');
+    }
+
+    /**
+     * The HTTPS host and port chosen during CLI setup should be saved where they'll be read. */
+    async cliSetupSavesHttpsHostAndPort() {
+        for (const [sslOnly, host, port] of [[false, 'localhost', 3241], [true, '127.0.0.1', 3240]]) {
+            const config = await this.#runCliSetup({
+                'Do you want to enable secure (HTTPS)' : 'y',
+                'Force secure connections' : sslOnly ? 'y' : 'n',
+                'Editor host' : '127.0.0.1',
+                'Editor port' : '3240',
+                'HTTPS host' : 'localhost',
+                'HTTPS port' : '3241',
+                'Path to PKCS#12 certificate file' : TestPfxPath,
+                'Certificate passphrase' : TestPassphrase,
+                'Do you want to view preview thumbnails' : 'n',
+            });
+
+            const ssl = new SslConfig(config.ssl);
+            TestHelpers.verify(ssl.sslHost.value() === host && ssl.sslPort.value() === port,
+                `Expected HTTPS on ${host}:${port} (sslOnly=${sslOnly}), found ${ssl.sslHost.value()}:${ssl.sslPort.value()}.`);
+            TestHelpers.verify(ssl.sslOnly.value() === sslOnly, `Expected sslOnly=${sslOnly}, found ${ssl.sslOnly.value()}.`);
+            TestHelpers.verify(ssl.active, `Expected HTTPS to be enabled after CLI setup (sslOnly=${sslOnly}).`);
+        }
+    }
+
+    /**
+     * Run through CLI setup with a temporary data root.
+     * @param {{ [prompt: string]: string }} answers Answers to prompts that start with the given text.
+     *                                               Anything else uses the default value.
+     * @returns {Promise<any>} The config that was written to disk. */
+    async #runCliSetup(answers) {
+        const dataRoot = mkdtempSync(join(tmpdir(), 'MarkerEditorTest-'));
+        const stdin = Object.getOwnPropertyDescriptor(process, 'stdin');
+        const stdout = Object.getOwnPropertyDescriptor(process, 'stdout');
+        const isDocker = process.env.IS_DOCKER;
+        const consoleLog = console.log;
+
+        const input = new PassThrough();
+        const output = new Writable({
+            write(chunk, _encoding, callback) {
+                callback();
+                const prompt = chunk.toString().trim();
+                if (/^\**$/.test(prompt)) {
+                    return; // Not a prompt (e.g. masked input)
+                }
+
+                const answer = Object.entries(answers).find(([question]) => prompt.startsWith(question))?.[1] ?? '';
+                setImmediate(() => input.write(answer + '\n'));
+            }
+        });
+
+        try {
+            Object.defineProperty(process, 'stdin', { configurable : true, value : input });
+            Object.defineProperty(process, 'stdout', { configurable : true, value : output });
+            process.env.IS_DOCKER = '1'; // Avoids having to answer questions about local paths.
+            console.log = () => {};
+
+            await FirstRunConfig(dataRoot, true /*forceCli*/);
+            return JSON.parse(readFileSync(join(dataRoot, 'config.json')));
+        } finally {
+            Object.defineProperty(process, 'stdin', stdin);
+            Object.defineProperty(process, 'stdout', stdout);
+            console.log = consoleLog; // eslint-disable-line require-atomic-updates
+            if (isDocker === undefined) {
+                delete process.env.IS_DOCKER;
+            } else {
+                process.env.IS_DOCKER = isDocker;
+            }
+
+            rmSync(dataRoot, { recursive : true });
+        }
+    }
+
+    /**
      * @param {SslConfig} ssl
      * @param {boolean} enabled Whether HTTPS is expected to be enabled.
      * @param {'pfx'|'pem'} certType
      * @param {string} context */
     #verifyCertType(ssl, enabled, certType, context) {
-        TestHelpers.verify(ssl.enabled.value() === enabled, `Expected HTTPS enabled=${enabled} with ${context}.`);
+        TestHelpers.verify(ssl.active === enabled, `Expected HTTPS enabled=${enabled} with ${context}.`);
         TestHelpers.verify(ssl.certType.value() === certType,
             `Expected certType='${certType}' with ${context}, found '${ssl.certType.value()}'.`);
     }

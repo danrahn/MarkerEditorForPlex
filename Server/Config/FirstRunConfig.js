@@ -154,11 +154,11 @@ async function setupSsl(config) {
     ssl.sslOnly = await askUserYesNo('Force secure connections');
 
     if (ssl.sslOnly) {
-        ssl.host = config.host;
-        ssl.port = config.port;
+        ssl.sslHost = config.host;
+        ssl.sslPort = config.port;
     } else {
-        ssl.host = await askUser('HTTPS host', '0.0.0.0');
-        ssl.port = parseInt(await askUser('HTTPS port', '3233', validPort, 'Invalid port number'));
+        ssl.sslHost = await askUser('HTTPS host', '0.0.0.0');
+        ssl.sslPort = parseInt(await askUser('HTTPS port', '3233', validPort, 'Invalid port number'));
     }
 
     ssl.certType = (await askUser(

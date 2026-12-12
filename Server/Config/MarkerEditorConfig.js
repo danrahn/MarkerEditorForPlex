@@ -308,14 +308,14 @@ class MarkerEditorConfig extends ConfigBase {
     host() { return this.#host.value(); }
     port() { return this.#port.value(); }
     baseUrl() { return this.#baseUrl.value(); }
-    useSsl() { return this.#ssl.enabled.value(); }
+    useSsl() { return this.#ssl.active; }
     sslHost() { return this.#ssl.sslHost.value(); }
     sslPort() { return this.#ssl.sslPort.value(); }
     sslOpts() { return this.#ssl.sslKeys(); }
     /**
      * Whether only the HTTPS server should be launched. Only applies if the user asked for HTTPS in the first place,
      * as this is a sub-setting of HTTPS that can still be set after HTTPS itself has been turned off. */
-    sslOnly() { return this.#ssl.enabledInConfig && this.#ssl.sslOnly.value(); }
+    sslOnly() { return this.#ssl.enabled.value() && this.#ssl.sslOnly.value(); }
     sslState() { return this.useSsl() ? (this.sslOnly() ? SslState.Forced : SslState.Enabled) : SslState.Disabled; }
     useAuth() { return this.#auth.enabled.value(); }
     authSessionTimeout() { return this.#auth.sessionTimeout.value(); }

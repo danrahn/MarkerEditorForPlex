@@ -285,4 +285,17 @@ describe('ServerSettingsDialog', () => {
         expectInvalidClass(dataPath, null);
         expect(tooltips.has(dataPath)).toBe(false);
     });
+
+    it('shows why HTTPS is enabled but not running', () => {
+        const config = makeConfig();
+        config.state = ServerConfigState.Invalid;
+        const reason = 'HTTPS is enabled, but could not be started: PEM cert/key not found.';
+        config.sslEnabled = { value : true, defaultValue : false, isValid : false, invalidMessage : reason };
+        expect(LaunchFirstRunSetup(config)).toBe(true);
+
+        const sslEnabled = settingInput(ServerSettings.UseSsl);
+        expect(sslEnabled.value).toBe('1');
+        expectInvalidClass(sslEnabled, 'invalid');
+        expect(tooltips.get(sslEnabled)).toBe(reason);
+    });
 });

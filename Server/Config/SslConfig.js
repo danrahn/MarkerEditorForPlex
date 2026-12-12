@@ -52,10 +52,11 @@ export default class SslConfig extends ConfigBase {
     sslOnly;
 
     /**
-     * Whether HTTPS is enabled in the config file, regardless of whether we were actually
-     * able to enable it. 'enabled' is turned off if there's a problem with the certificate.
+     * Whether HTTPS is actually enabled. 'enabled' reflects the config file, so it stays on (but is marked
+     * invalid) if there's a problem with the certificate, otherwise saving unrelated settings would also
+     * permanently turn HTTPS off in the config file.
      * @type {boolean} */
-    enabledInConfig = false;
+    active = false;
 
     constructor(json) {
         const baseClass = {};
@@ -74,7 +75,6 @@ export default class SslConfig extends ConfigBase {
         this.pemCert = this.#getOrDefault('pemCert', '');
         this.pemKey = this.#getOrDefault('pemKey', '');
         this.sslOnly = this.#getOrDefault('sslOnly', false);
-        this.enabledInConfig = !!this.enabled.value();
 
         const pfxSet = this.pfxPath.value() && this.pfxPassphrase.value();
         const pemSet = this.pemCert.value() && this.pemKey.value();
@@ -90,8 +90,7 @@ export default class SslConfig extends ConfigBase {
         }
 
         if (!pfxSet && !pemSet) {
-            Log.warn('SSL enabled, but no valid PFX or PEM certificate. Disabling SSL');
-            this.enabled.setValue(false);
+            this.#disable('SSL enabled, but no valid PFX or PEM certificate.');
             return;
         }
 
@@ -100,8 +99,7 @@ export default class SslConfig extends ConfigBase {
             // Empty cert type - prefer PFX, but if not set, try PEM
             this.certType.setValue(pfxSet ? 'pfx' : 'pem');
         } else if (certType.toLowerCase() === 'pfx' ? !pfxSet : !pemSet) {
-            Log.warn(`SSL enabled with ${certType}, but cert/key not set. Disabling SSL`);
-            this.enabled.setValue(false);
+            this.#disable(`SSL enabled with ${certType}, but cert/key not set.`);
             return;
         }
 
@@ -111,13 +109,11 @@ export default class SslConfig extends ConfigBase {
         // Ensure files exist
         if (this.certType.value() === 'pfx') {
             if (!existsSync(this.pfxPath.value())) {
-                Log.warn(`PFX file "${this.pfxPath.value()}" could not be found. Disabling SSL`);
-                this.enabled.setValue(false);
+                this.#disable(`PFX file "${this.pfxPath.value()}" could not be found.`);
                 return;
             }
         } else if (!existsSync(this.pemCert.value()) || !existsSync(this.pemKey.value())) {
-            Log.warn('PEM cert/key not found. Disabling SSL');
-            this.enabled.setValue(false);
+            this.#disable('PEM cert/key not found.');
             return;
         }
 
@@ -125,10 +121,20 @@ export default class SslConfig extends ConfigBase {
         try {
             createHttpsServer(this.sslKeys(), () => {}).close();
         } catch (err) {
-            Log.warn(err.message, `SSL server creation failed`);
-            Log.warn('Disabling SSL.');
-            this.enabled.setValue(false);
+            this.#disable(`SSL server creation failed: ${err.message}`);
+            return;
         }
+
+        this.active = true;
+    }
+
+    /**
+     * Don't enable HTTPS for this run because of a certificate problem. The config file's value is left
+     * alone, but marked invalid so the client can show why HTTPS isn't running.
+     * @param {string} reason */
+    #disable(reason) {
+        Log.warn(`${reason} Disabling SSL.`);
+        this.enabled.setValid(false, `HTTPS is enabled, but could not be started: ${reason}`);
     }
 
     /**

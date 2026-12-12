@@ -945,6 +945,10 @@ class ServerSettingsDialog {
         if (realInput) realInput.id = id;
         if (!settingInfo.isValid) {
             realInput?.classList.add('invalid');
+            if (realInput && settingInfo.invalidMessage) {
+                // E.g. HTTPS is enabled, but couldn't be started.
+                Tooltip.setTooltip(realInput, settingInfo.invalidMessage, { maxWidth : 450 });
+            }
         }
 
         const subSetting = attributes.class && /\bsubSetting\b/.test(attributes.class);
