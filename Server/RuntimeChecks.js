@@ -69,7 +69,7 @@ async function testHostPortCore(host, port, ...hostsAndPorts) {
             });
         }).catch(err => ({
             // listen() itself can throw (e.g. out-of-range port). Don't let that reject, as it would
-            // leak the other servers, and leave a rejected promise in HostPortTestQueue.
+            // leak the other servers.
             valid : false, errorCode : err.code, failedConnection : `${listenHost}:${listenPort}`
         }));
     };
