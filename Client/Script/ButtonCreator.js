@@ -1,4 +1,4 @@
-import { $, $$, $append, $div, $span, addEventsToElement  } from './HtmlHelpers.js';
+import { $$, $append, $div, $span, addEventsToElement  } from './HtmlHelpers.js';
 import { ContextualLog } from '/Shared/ConsoleLog.js';
 import { toggleVisibility } from './Common.js';
 
@@ -18,6 +18,13 @@ import Tooltip from './Tooltip.js';
 const Log = ContextualLog.Create('ButtonCreator');
 
 /**
+ * All dynamic buttons that are still alive. Tracked directly instead of querying the document so
+ * that detached buttons (e.g. in cached marker tables) are also updated when the window is resized.
+ * @type {Set<WeakRef<HTMLElement>>} */
+const dynamicButtons = new Set();
+const dynamicButtonRegistry = new FinalizationRegistry(ref => dynamicButtons.delete(ref));
+
+/**
  * A static class that creates various buttons used throughout the app.
  */
 class ButtonCreator {
@@ -28,7 +35,13 @@ class ButtonCreator {
     static Setup() {
         addWindowResizedListener(() => {
             const small = isSmallScreen();
-            $('.button.resizable').forEach((button) => {
+            for (const ref of dynamicButtons) {
+                const button = ref.deref();
+                if (!button) {
+                    dynamicButtons.delete(ref);
+                    continue;
+                }
+
                 const reverse = button.classList.contains('reverse');
                 const showText = small === reverse;
                 const buttonText = $$('.buttonText', button);
@@ -36,7 +49,7 @@ class ButtonCreator {
 
                 // Don't override the tooltip if it was user-set.
                 if (!button.hasAttribute(Attributes.UseDefaultTooltip)) {
-                    return;
+                    continue;
                 }
 
                 if (showText) {
@@ -44,8 +57,7 @@ class ButtonCreator {
                 } else {
                     Tooltip.setTooltip(button, buttonText.innerText);
                 }
-
-            });
+            }
         });
     }
 
@@ -91,6 +103,9 @@ class ButtonCreator {
             }
         }
 
+        const ref = new WeakRef(button);
+        dynamicButtons.add(ref);
+        dynamicButtonRegistry.register(button, ref);
         return button;
     }
 

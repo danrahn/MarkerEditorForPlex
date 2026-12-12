@@ -40,3 +40,61 @@ describe('ButtonCreator.setIcon', () => {
         expect(setIcon).not.toThrow();
     });
 });
+
+describe('ButtonCreator dynamic buttons', () => {
+    let resizeHandler = null;
+
+    function setBodyWidth(width) {
+        Object.defineProperty(document.body, 'clientWidth', {
+            configurable : true,
+            value : width,
+        });
+    }
+
+    beforeEach(() => {
+        vi.resetModules();
+        vi.stubGlobal('fetch', vi.fn(() => new Promise(noop)));
+        resizeHandler = null;
+        setBodyWidth(1024);
+        vi.spyOn(window, 'addEventListener').mockImplementation((event, handler) => {
+            if (event === 'resize') {
+                resizeHandler = handler;
+            }
+        });
+    });
+
+    afterEach(() => {
+        vi.restoreAllMocks();
+        vi.unstubAllGlobals();
+        delete document.body.clientWidth;
+    });
+
+    it('updates buttons that were detached when the small-screen threshold was crossed', async () => {
+        const { SetupWindowResizeEventHandler } = await import('../../Client/Script/WindowResizeEventHandler.js');
+        const { default : FreshButtonCreator } = await import('../../Client/Script/ButtonCreator.js');
+        const { default : FreshTooltip } = await import('../../Client/Script/Tooltip.js');
+        SetupWindowResizeEventHandler();
+        FreshButtonCreator.Setup();
+
+        const holder = document.createElement('div');
+        document.body.appendChild(holder);
+        const button = FreshButtonCreator.dynamicButton('Edit', Icons.Edit, ThemeColors.Primary, noop);
+        holder.appendChild(button);
+        const buttonText = button.querySelector('.buttonText');
+        expect(buttonText.classList.contains('hidden')).toBe(false);
+
+        // Detach (as a cached marker table is between searches), then shrink the window.
+        holder.removeChild(button);
+        const setTooltip = vi.spyOn(FreshTooltip, 'setTooltip');
+        setBodyWidth(500);
+        resizeHandler(new Event('resize'));
+
+        // Reattach: the button should reflect the small screen.
+        holder.appendChild(button);
+        expect(buttonText.classList.contains('hidden')).toBe(true);
+        expect(setTooltip).toHaveBeenCalledOnce();
+        expect(setTooltip.mock.calls[0][0]).toBe(button);
+
+        holder.remove();
+    });
+});
