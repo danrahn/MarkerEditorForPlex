@@ -515,6 +515,7 @@ class MarkerEditorConfig extends ConfigBase {
             || changedKeys.has(ServerSettings.BaseUrl)
             || changedKeys.has(ServerSettings.UseAuthentication)
             || changedKeys.has(ServerSettings.SessionTimeout)
+            || changedKeys.has(ServerSettings.TrustProxy) // Only read when the HTTP server is created.
             || changedKeys.has(ServerSettings.UseSsl)
             || changedKeys.has(ServerSettings.SslOnly)
             || changedKeys.has(ServerSettings.SslHost)

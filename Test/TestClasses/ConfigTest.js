@@ -56,6 +56,7 @@ export default class ConfigTest extends TestBase {
             this.badDataPathAtStartupCanBeIgnoredTest,
             this.validatingBadDataPathKeepsConfigValidTest,
             this.savedUsernameIsRemovedFromConfigTest,
+            this.setConfigRestartsForTrustProxyTest,
             // Must run last - this enables auth which persists for remaining tests.
             this.setConfigRestartsForAuthenticationToggle,
         ];
@@ -1043,6 +1044,33 @@ export default class ConfigTest extends TestBase {
         const config = await this.#getConfig();
         TestHelpers.verify(config.state === ServerConfigState.Valid,
             `Expected state=${ServerConfigState.Valid} after validating a bad data path, found ${config.state}.`);
+    }
+
+    /**
+     * Trust proxy is only read when the HTTP server is created, so changing it needs a full restart. */
+    async setConfigRestartsForTrustProxyTest() {
+        const setTrustProxy = async (value, expectedState) => {
+            const config = await this.#getConfig();
+            config.trustProxy.value = value;
+            const result = await this.#setConfig(config);
+            this.#verifySetConfigResponse(result, expectedState, `trustProxy=${value}`);
+            await this.#waitForRunningState();
+        };
+
+        const original = (await this.#getConfig()).trustProxy.value;
+        try {
+            await setTrustProxy(true, ServerConfigState.FullReloadNeeded);
+            TestHelpers.verify(Config.trustProxy() === true,
+                `Expected trustProxy=true after a restart, found ${Config.trustProxy()}.`);
+            const raw = this.#readRawConfig();
+            TestHelpers.verify(raw.authentication?.trustProxy === true,
+                `Expected config file authentication.trustProxy=true, found ${raw.authentication?.trustProxy}.`);
+        } finally {
+            const config = await this.#getConfig();
+            config.trustProxy.value = original;
+            await this.#setConfig(config);
+            await this.#waitForRunningState();
+        }
     }
 
     /**
