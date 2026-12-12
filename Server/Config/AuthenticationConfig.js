@@ -38,9 +38,9 @@ export default class AuthenticationConfig extends ConfigBase {
         this.enabled = this.#getOrDefault('enabled', false);
         this.sessionTimeout = this.#getOrDefault('sessionTimeout', 86_400);
         this.trustProxy = this.#getOrDefault('trustProxy', false, 'any');
-        if (this.sessionTimeout < 300) {
-            Log.warn(`Session timeout must be at least 300 seconds, found ${this.sessionTimeout}. Setting to 300.`);
-            this.sessionTimeout = 300;
+        if (this.sessionTimeout.value() < 300) {
+            Log.warn(`Session timeout must be at least 300 seconds, found ${this.sessionTimeout.value()}. Setting to 300.`);
+            this.sessionTimeout.setValue(300);
         }
     }
 

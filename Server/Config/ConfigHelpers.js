@@ -105,11 +105,11 @@ export function validPort(port) {
 }
 
 /**
- * Verify that the given session timeout is at least 60 seconds.
+ * Verify that the given session timeout is at least 300 seconds.
  * @param {string} timeout The user-supplied timeout. */
 export function validSessionTimeout(timeout) {
     const timeoutInt = parseInt(timeout);
-    return !isNaN(timeoutInt) && timeoutInt > 59 && timeoutInt.toString() === timeout.toString();
+    return !isNaN(timeoutInt) && timeoutInt >= 300 && timeoutInt.toString() === timeout.toString();
 }
 
 /**

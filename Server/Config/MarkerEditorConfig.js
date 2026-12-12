@@ -878,7 +878,7 @@ class MarkerEditorConfig extends ConfigBase {
             case ServerSettings.SessionTimeout:
                 setting.setUnchanged(setting.value() === this.authSessionTimeout());
                 return setting.setValid(
-                    validSessionTimeout(setting.value()), `Session timeout must be at least 60 seconds.`);
+                    validSessionTimeout(setting.value()), `Session timeout must be at least 300 seconds.`);
             case ServerSettings.TrustProxy:
                 setting.setUnchanged(setting.value() === this.trustProxy());
                 if (setting.value() === undefined || setting.value() === '') {

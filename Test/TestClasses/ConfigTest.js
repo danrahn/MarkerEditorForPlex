@@ -6,6 +6,7 @@ import { ConsoleLog } from '../../Shared/ConsoleLog.js';
 
 import { GetServerState, ServerState } from '../../Server/ServerState.js';
 import { ServerConfigState, ServerSettings, SslState } from '../../Shared/ServerConfig.js';
+import AuthenticationConfig from '../../Server/Config/AuthenticationConfig.js';
 import { Config } from '../../Server/Config/MarkerEditorConfig.js';
 import { getDefaultPlexDataPath } from '../../Server/Config/ConfigHelpers.js';
 import { PostCommands } from '../../Shared/PostCommands.js';
@@ -38,6 +39,8 @@ export default class ConfigTest extends TestBase {
             this.testPreviewThumbnails,
             this.testAutoSuspend,
             this.testAutoSuspendTimeout,
+            this.testSessionTimeout,
+            this.sessionTimeoutBelowMinimumIsClampedTest,
             this.testPathMappings,
             this.testCertType,
             this.testSslPathValidation,
@@ -599,6 +602,43 @@ export default class ConfigTest extends TestBase {
             TestHelpers.verify(result.invalidMessage,
                 `Expected autoSuspendTimeout ${timeout} to have an invalid message, found nothing.`);
         }
+    }
+
+    /**
+     * Validate that the session timeout must be at least 300 seconds. */
+    async testSessionTimeout() {
+        const setting = ServerSettings.SessionTimeout;
+        for (const timeout of [300, 3600, 86_400]) {
+            const result = await this.#configValueTestResult(setting, this.#testValue(timeout, 86_400));
+            TestHelpers.verify(result.isValid,
+                `Expected sessionTimeout ${timeout} to be valid, found invalid.`);
+        }
+
+        for (const timeout of [-1, 0, 60, 299, 'sixty']) {
+            const result = await this.#configValueTestResult(setting, this.#testValue(timeout, 86_400));
+            TestHelpers.verify(!result.isValid,
+                `Expected sessionTimeout ${timeout} to be invalid, found valid.`);
+            TestHelpers.verify(result.invalidMessage?.includes('300'),
+                `Expected sessionTimeout ${timeout} invalid message to mention 300, found '${result.invalidMessage}'.`);
+        }
+    }
+
+    /**
+     * Ensure a session timeout below the minimum in config.json is clamped to 300 seconds,
+     * and that the setting remains a Setting. */
+    sessionTimeoutBelowMinimumIsClampedTest() {
+        for (const timeout of [-1, 0, 5, 299]) {
+            using _expectWarn = new ExpectLog(ConsoleLog.Level.Warn);
+            const auth = new AuthenticationConfig({ sessionTimeout : timeout });
+            TestHelpers.verify(typeof auth.sessionTimeout?.value === 'function',
+                `Expected sessionTimeout to still be a Setting after clamping ${timeout}.`);
+            TestHelpers.verify(auth.sessionTimeout.value() === 300,
+                `Expected sessionTimeout ${timeout} to be clamped to 300, found ${auth.sessionTimeout.value()}.`);
+        }
+
+        const auth = new AuthenticationConfig({ sessionTimeout : 300 });
+        TestHelpers.verify(auth.sessionTimeout.value() === 300,
+            `Expected sessionTimeout 300 to be kept, found ${auth.sessionTimeout.value()}.`);
     }
 
     /**
