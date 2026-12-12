@@ -1432,9 +1432,10 @@ class ServerSettingsDialog {
         } catch (ex) {
             errorToast(`Could not validate setting: ${errorMessage(ex)}`, 5000);
             e.target.classList.add('invalid');
+        } finally {
+            this.#inValidate = false;
         }
 
-        this.#inValidate = false;
         return false;
     }
 
@@ -1449,7 +1450,7 @@ class ServerSettingsDialog {
         if (portInput.classList.contains('invalid')) {
             // The port itself is invalid, so we can't really test the host
             /** @type {HTMLInputElement} */
-            const hostInput = settingInput(ssl ? ServerSettings.Host : ServerSettings.SslHost);
+            const hostInput = settingInput(ssl ? ServerSettings.SslHost : ServerSettings.Host);
             Tooltip.removeTooltip(hostInput);
             hostInput.classList.remove('invalid');
         } else {
