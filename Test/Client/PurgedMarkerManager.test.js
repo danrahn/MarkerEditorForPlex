@@ -20,12 +20,14 @@ const mocks = vi.hoisted(() => ({
         setFocusBackElement : vi.fn(),
     },
     errorResponseOverlay : vi.fn(),
+    // Invoke the completion callback immediately so failure paths reset the row synchronously.
+    flashBackground : vi.fn((_ele, _color, _duration, callback) => { callback?.(); return Promise.resolve(); }),
+    notifyPurgeChange : vi.fn(() => Promise.resolve()),
 }));
 
 vi.mock('../../Client/Script/AnimationHelpers.js', () => ({
     animateOpacity : vi.fn(),
-    // Invoke the completion callback immediately so failure paths reset the row synchronously.
-    flashBackground : vi.fn((_ele, _color, _duration, callback) => { callback?.(); return Promise.resolve(); }),
+    flashBackground : mocks.flashBackground,
     slideUp : vi.fn(),
 }));
 
@@ -48,7 +50,7 @@ vi.mock('../../Client/Script/PlexClientState.js', () => ({
     PlexClientState : {
         activeSection : () => mocks.clientState.section,
         activeSectionType : () => mocks.clientState.sectionType,
-        notifyPurgeChange : vi.fn(() => Promise.resolve()),
+        notifyPurgeChange : mocks.notifyPurgeChange,
         setInBulkOperation : vi.fn(),
     },
 }));
@@ -93,6 +95,16 @@ function deferred() {
     let reject;
     const promise = new Promise((res, rej) => { resolve = res; reject = rej; });
     return { promise, resolve, reject };
+}
+
+/**
+ * Hold the next flashBackground animation until the returned function is called.
+ * @returns {() => Promise<void>} */
+function holdNextFlash() {
+    const animation = deferred();
+    mocks.flashBackground.mockImplementationOnce((_ele, _color, _duration, callback) =>
+        animation.promise.then(() => callback?.()));
+    return async () => { animation.resolve(); await animation.promise; };
 }
 
 /**
@@ -175,6 +187,8 @@ describe('PurgedMarkerManager', () => {
 
         mocks.overlay.build.mockClear();
         mocks.errorResponseOverlay.mockClear();
+        mocks.flashBackground.mockClear();
+        mocks.notifyPurgeChange.mockClear();
         await loadManager();
     });
 
@@ -334,6 +348,96 @@ describe('PurgedMarkerManager', () => {
             await flushPromises();
             expect(mocks.serverCommands.restorePurge).toHaveBeenCalledOnce();
             expect(restoreIcon()).toBe('confirm');
+        });
+    });
+
+    describe('overlapping actions', () => {
+        const restoreResponse = () => ({ newMarkers : {}, deletedMarkers : {}, modifiedMarkers : {}, ignoredMarkers : 0 });
+        const restoredIds = (call) => call[0].restoreIds.slice().sort((a, b) => a - b);
+
+        /** Show the section-wide overlay for two shows with two purged markers each. */
+        async function showSectionOverlay() {
+            mocks.serverCommands.allPurges.mockResolvedValueOnce(tvPurgeSection([
+                tvAction(100, { showId : 10, seasonId : 20, episodeId : 30 }),
+                tvAction(101, { showId : 10, seasonId : 20, episodeId : 30 }),
+                tvAction(200, { showId : 11, seasonId : 21, episodeId : 31 }),
+                tvAction(201, { showId : 11, seasonId : 21, episodeId : 31 }),
+            ]));
+            await PurgedMarkers.findPurgedMarkers();
+            expect(mocks.overlay.build).toHaveBeenCalledOnce();
+        }
+
+        it('does not send a show\'s markers again while its Restore All is pending', async () => {
+            await showSectionOverlay();
+            const request = deferred();
+            mocks.serverCommands.restorePurge.mockReturnValueOnce(request.promise);
+
+            $$('#purgeshow_bulk_10 .restoreButton').click();
+            expect(mocks.serverCommands.restorePurge).toHaveBeenCalledOnce();
+            expect(restoredIds(mocks.serverCommands.restorePurge.mock.calls[0])).toEqual([100, 101]);
+
+            // Restore All Markers while the show's request is in flight.
+            $$('#purge_all .restoreButton').click();
+            expect(mocks.serverCommands.restorePurge).toHaveBeenCalledOnce();
+
+            // The show's request succeeds, but the success animation hasn't finished yet.
+            const finishFlash = holdNextFlash();
+            request.resolve(restoreResponse());
+            await flushPromises();
+            expect(mocks.flashBackground).toHaveBeenCalledOnce();
+
+            $$('#purge_all .restoreButton').click();
+            $$('#purgeshow_bulk_11 .ignoreButton').click();
+            $$('#purgeshow_bulk_11 .ignoreConfirm').click();
+            expect(mocks.serverCommands.restorePurge).toHaveBeenCalledOnce();
+            expect(mocks.serverCommands.ignorePurge).not.toHaveBeenCalled();
+
+            await finishFlash();
+            await flushPromises();
+            expect(mocks.notifyPurgeChange).toHaveBeenCalledOnce();
+
+            // Now that the first show is handled, Restore All Markers only applies to the second.
+            $$('#purge_all .restoreButton').click();
+            expect(mocks.serverCommands.restorePurge).toHaveBeenCalledTimes(2);
+            expect(restoredIds(mocks.serverCommands.restorePurge.mock.calls[1])).toEqual([200, 201]);
+        });
+
+        it('does not let a table action include a row whose restore is pending', async () => {
+            mocks.serverCommands.purgeCheck.mockResolvedValueOnce([tvAction(100), tvAction(101)]);
+            await PurgedMarkers.getPurgedShowMarkers(10);
+            PurgedMarkers.showSingleShow(10, null);
+
+            const request = deferred();
+            mocks.serverCommands.restorePurge.mockReturnValueOnce(request.promise);
+            $$('#purgerow_100 .restoreButton').click();
+            expect(mocks.serverCommands.restorePurge).toHaveBeenCalledOnce();
+            expect(restoredIds(mocks.serverCommands.restorePurge.mock.calls[0])).toEqual([100]);
+
+            $$('#purgeshow_bulk_10 .restoreButton').click();
+            $$('#purgerow_101 .restoreButton').click();
+            expect(mocks.serverCommands.restorePurge).toHaveBeenCalledOnce();
+
+            request.resolve(restoreResponse());
+            await flushPromises();
+            expect(mocks.notifyPurgeChange).toHaveBeenCalledOnce();
+
+            $$('#purgeshow_bulk_10 .restoreButton').click();
+            expect(mocks.serverCommands.restorePurge).toHaveBeenCalledTimes(2);
+            expect(restoredIds(mocks.serverCommands.restorePurge.mock.calls[1])).toEqual([101]);
+        });
+
+        it('lets other actions through after a failed request', async () => {
+            await showSectionOverlay();
+            mocks.serverCommands.ignorePurge.mockRejectedValueOnce(new Error('Failed'));
+            $$('#purgeshow_bulk_10 .ignoreButton').click();
+            $$('#purgeshow_bulk_10 .ignoreConfirm').click();
+            expect(mocks.serverCommands.ignorePurge).toHaveBeenCalledOnce();
+            await flushPromises();
+
+            mocks.serverCommands.restorePurge.mockResolvedValueOnce(restoreResponse());
+            $$('#purge_all .restoreButton').click();
+            expect(mocks.serverCommands.restorePurge).toHaveBeenCalledOnce();
+            expect(restoredIds(mocks.serverCommands.restorePurge.mock.calls[0])).toEqual([100, 101, 200, 201]);
         });
     });
 });

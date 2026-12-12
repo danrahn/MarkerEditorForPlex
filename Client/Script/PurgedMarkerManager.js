@@ -49,7 +49,7 @@ class PurgeActionInfo {
     text;
     /** @type {string} */
     icon;
-    /** @type {(newMarkers: MarkerDataMap, deletedMarkers: MarkerDataMap, modifiedMarkers: MarkerDataMap) => void} */
+    /** @type {(newMarkers: MarkerDataMap, deletedMarkers: MarkerDataMap, modifiedMarkers: MarkerDataMap) => void|Promise<void>} */
     successFn;
     /** @type {() => void} */
     failureFn;
@@ -95,6 +95,13 @@ class PurgeNonActionInfo {
  * used at any level, i.e. at the section, season, or individual marker level.
  */
 class PurgeOptions {
+    /**
+     * Whether any restore/ignore request is in progress. Shared across all instances, since row, table,
+     * and section-wide actions can apply to the same markers, and those markers aren't removed from the
+     * purge cache until the request (and for bulk actions, its success animation) completes.
+     * @type {boolean} */
+    static #anyInOperation = false;
+
     /** @type {HTMLElement} */
     #parent;
     /** @type {boolean} */
@@ -169,12 +176,13 @@ class PurgeOptions {
      * @returns {boolean} Whether it's okay to begin the operation.
      */
     #enterOperation() {
-        if (this.#inOperation) {
+        if (this.#inOperation || PurgeOptions.#anyInOperation) {
             Log.verbose('Already in an operation, ignoring action click.');
             return false;
         }
 
         this.#inOperation = true;
+        PurgeOptions.#anyInOperation = true;
         return true;
     }
 
@@ -216,11 +224,13 @@ class PurgeOptions {
                 d => modifiedMarkers[d[0]] = d[1].map(m => new MarkerData().setFromJson(m)));
 
             this.#resetButtonImg('restoreButton', this.#restoreInfo.icon);
-            this.#restoreInfo.successFn(newMarkers, deletedMarkers, modifiedMarkers, restoreData.ignoredMarkers);
+            await this.#restoreInfo.successFn(newMarkers, deletedMarkers, modifiedMarkers, restoreData.ignoredMarkers);
         } catch (err) {
             errorMessage(err); // For logging
             this.#resetButtonImg('restoreButton', this.#restoreInfo.icon);
             this.#restoreInfo.failureFn();
+        } finally {
+            PurgeOptions.#anyInOperation = false;
         }
     }
 
@@ -231,7 +241,7 @@ class PurgeOptions {
 
     /** Shows the confirmation buttons after 'Ignore' is clicked. */
     #onIgnoreClick() {
-        if (this.#inOperation) { return; }
+        if (this.#inOperation || PurgeOptions.#anyInOperation) { return; }
 
         $$('.restoreButton', this.#parent).classList.add('hidden');
         $$('.ignoreButton', this.#parent).classList.add('hidden');
@@ -254,11 +264,13 @@ class PurgeOptions {
         try {
             await ServerCommands.ignorePurge(purged, readded, PlexClientState.activeSection());
             this.#resetButtonImg('ignoreConfirm', Icons.Confirm);
-            this.#ignoreConfirmInfo.successFn();
+            await this.#ignoreConfirmInfo.successFn();
         } catch (err) {
             errorMessage(err); // For logging
             this.#resetButtonImg('ignoreConfirm', Icons.Confirm);
             this.#ignoreConfirmInfo.failureFn();
+        } finally {
+            PurgeOptions.#anyInOperation = false;
         }
     }
 
@@ -646,7 +658,7 @@ class BulkPurgeAction {
      * @param {MarkerDataMap} modifiedMarkers
      * @param {number} ignoredMarkers */
     #onRestoreSuccess(newMarkers, deletedMarkers, modifiedMarkers, ignoredMarkers) {
-        this.#onActionSuccess(newMarkers, deletedMarkers, modifiedMarkers, ignoredMarkers);
+        return this.#onActionSuccess(newMarkers, deletedMarkers, modifiedMarkers, ignoredMarkers);
     }
 
     /** Callback invoked when markers were unsuccessfully restored. */
@@ -658,7 +670,7 @@ class BulkPurgeAction {
     /** Callback invoked when markers were successfully ignored. */
     #onIgnoreSuccess() {
         // Don't exit bulk update, since changes have been committed and the table should be invalid now.
-        this.#onActionSuccess();
+        return this.#onActionSuccess();
     }
 
     /** Callback invoked when we failed to ignore this marker group. */
@@ -666,10 +678,11 @@ class BulkPurgeAction {
         flashBackground(this.#html, Theme.getHex(ThemeColors.Red, 4), 1000, this.#options.resetViewState.bind(this.#options));
     }
 
-    /** Common actions done when markers were successfully restored or ignored. */
+    /** Common actions done when markers were successfully restored or ignored.
+     * @returns {Promise<void>} Resolves after the purge cache has been updated. */
     #onActionSuccess(newMarkers, deletedMarkers, modifiedMarkers, _ignoredMarkers) {
         // Don't exit bulk update, since changes have been committed and the table should be invalid now.
-        flashBackground(this.#html, Theme.getHex(ThemeColors.Green, 6), 750, /**@this {BulkPurgeAction}*/function() {
+        return flashBackground(this.#html, Theme.getHex(ThemeColors.Green, 6), 750, /**@this {BulkPurgeAction}*/function() {
             // TODO: find a different way to show stats, since getting here doesn't necessarily mean
             //       all markers in the overlay are taken care of, and we don't want to interrupt with an overlay.
             // const arrLen = (x) => x ? Object.values(x).reduce((sum, arr) => sum + arr.length, 0) : 0;
