@@ -494,4 +494,27 @@ describe('MarkerEdit repeated confirmation', () => {
             expect(document.getElementById(label.htmlFor)).toBe(holder.querySelector('select'));
         }
     });
+
+    /** The thumbnails that were hidden since the last time slideUp was cleared. */
+    const hiddenThumbnails = () => slideUp.mock.calls.map(([ele]) => ele);
+
+    it('edit (thumbnails): starting an edit again while editing keeps thumbnails working', async () => {
+        createTable('thumbnails');
+        navTarget('thumb-collapse').click(); // Show static thumbnails, which need to be hidden before editing.
+        await flush();
+
+        // Both clicks wait for the static thumbnails to be hidden before starting the edit session.
+        fade = Promise.withResolvers();
+        navTarget('edit').click();
+        navTarget('edit').click();
+        fade.resolve();
+        await flush();
+        expect(inSession()).toBe(true);
+
+        slideUp.mockClear();
+        timeInput(false /*end*/).dispatchEvent(new KeyboardEvent('keydown', { key : 't', bubbles : true, cancelable : true }));
+        await flush();
+        expect(hiddenThumbnails()).toEqual([...markerRow().querySelectorAll('.inputThumb')]);
+        expect(hiddenThumbnails().length).toBe(2);
+    });
 });

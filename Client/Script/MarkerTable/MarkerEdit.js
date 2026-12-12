@@ -719,14 +719,20 @@ class ThumbnailMarkerEdit extends MarkerEdit {
 
     /**
      * Start an edit session that has thumbnails enabled.
-     * @param {boolean} startInChapterMode */
+     * @param {boolean} startInChapterMode
+     * @returns {boolean} Whether we actually started editing the marker (i.e. it wasn't already being edited). */
     onEdit(startInChapterMode) {
+        // Don't replace the thumbnails of an existing edit session.
+        if (this.editing) {
+            return false;
+        }
+
         // It's easier to just reset TimestampThumbnails between edit sessions than
         // handle proper state changes.
         this.#thumbnails = new TimestampThumbnails(this.markerRow, true /*forEdit*/, this.#getNewTimestamp.bind(this));
 
         if (!super.onEdit(startInChapterMode)) {
-            return;
+            return false;
         }
 
         const btn = this.#thumbnails.getToggleIcon(true /*dynamic*/);
@@ -735,6 +741,7 @@ class ThumbnailMarkerEdit extends MarkerEdit {
         // We want this as the first option. insertBefore properly handles the case where firstChild is null
         options.insertBefore(btn, options.firstChild);
         this.#toggleRowTextAlignment();
+        return true;
     }
 
     /**
