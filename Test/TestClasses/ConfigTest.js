@@ -34,6 +34,7 @@ export default class ConfigTest extends TestBase {
             this.testHostPortSslCombinations,
             this.testHostPortSslInvalidPort,
             this.testHostPortUnbindable,
+            this.testHostPortOverlapping,
             this.testLogLevel,
             this.testAutoOpen,
             this.testExtendedStats,
@@ -490,6 +491,25 @@ export default class ConfigTest extends TestBase {
             TestHelpers.verify(!result.isValid, 'Expected unchanged but invalid HTTPS port to be invalid when enabling HTTPS.');
             result = await this.#validateHostPortSsl(http, free, SslState.Enabled);
             TestHelpers.verify(result.isValid, `Expected valid ports to be valid, found "${result.invalidMessage}".`);
+        });
+    }
+
+    /**
+     * Verify that overlapping checks of the same free host/port are serialized, so the
+     * second check doesn't fail because the first one is still bound to the port. */
+    async testHostPortOverlapping() {
+        await this.#withTestPorts(async ({ free }) => {
+            const results = await Promise.all([
+                testHostPort('127.0.0.1', free),
+                testHostPort('127.0.0.1', free),
+                testHostPort('127.0.0.1', 70000),
+                testHostPort('127.0.0.1', free),
+            ]);
+
+            TestHelpers.verify(results[0].valid, `Expected first overlapping check to be valid, found "${results[0].errorCode}".`);
+            TestHelpers.verify(results[1].valid, `Expected second overlapping check to be valid, found "${results[1].errorCode}".`);
+            TestHelpers.verify(!results[2].valid, 'Expected out-of-range port to be invalid.');
+            TestHelpers.verify(results[3].valid, `Expected check after a failed check to be valid, found "${results[3].errorCode}".`);
         });
     }
 

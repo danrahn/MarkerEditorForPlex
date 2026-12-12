@@ -23,24 +23,21 @@ export function testFfmpeg() {
     }
 }
 
-/** @type {Promise<void>[]} */
-const HostPortTestQueue = [];
+/**
+ * The most recently queued host/port test. Tests are chained onto this so that only one
+ * test binds to ports at a time, as overlapping tests of the same port would conflict.
+ * @type {Promise<unknown>} */
+let lastHostPortTest = Promise.resolve();
 
 /**
  * Determine if the given host/port is in use.
  * @param {string} host
  * @param {number} port
  * @returns {Promise<{ valid: boolean, errorCode?: string, failedConnection?: string }>}*/
-export async function testHostPort(host, port, ...hostsAndPorts) {
-    const promise = testHostPortCore(host, port, ...hostsAndPorts);
-    if (HostPortTestQueue.length > 0) {
-        await HostPortTestQueue[HostPortTestQueue.length - 1];
-    }
-
-    HostPortTestQueue.push(promise);
-    const result = await promise;
-    HostPortTestQueue.splice(HostPortTestQueue.indexOf(promise), 1);
-    return result;
+export function testHostPort(host, port, ...hostsAndPorts) {
+    const promise = lastHostPortTest.then(() => testHostPortCore(host, port, ...hostsAndPorts));
+    lastHostPortTest = promise.catch(() => {}); // Don't let a failed test break the chain.
+    return promise;
 }
 
 /**
