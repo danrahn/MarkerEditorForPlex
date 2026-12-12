@@ -279,7 +279,7 @@ class ImageHandler {
      * Retrieve a thumbnail for the episode and timestamp denoted by the url, /t/metadataId/timestampInSeconds.
      * @param {string} url Thumbnail url
      * @param {ExpressResponse} res */
-    static GetThumbnail(url, res) {
+    static async GetThumbnail(url, res) {
         const badRequest = (msg, errorCode=400) => {
             Log.error(msg, `Unable to retrieve thumbnail`);
             res.writeHead(errorCode).end(msg);
@@ -331,7 +331,7 @@ class ImageHandler {
         }
 
         try {
-            const data = Thumbnails.getThumbnail(metadataId, timestamp);
+            const data = await Thumbnails.getThumbnail(metadataId, timestamp);
             res.writeHead(200, {
                 'Content-Type' : 'image/jpeg',
                 'Content-Length' : data.length,

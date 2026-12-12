@@ -1,7 +1,8 @@
+import { access, constants as fsConstants } from 'fs/promises';
 import { accessSync, mkdirSync, readFileSync, rmSync, statSync } from 'fs';
 import { join, join as joinPath } from 'path';
-import { execFileSync } from 'child_process';
-import { constants as fsConstants } from 'fs/promises';
+import { execFile } from 'child_process';
+import { promisify } from 'util';
 
 import { ContextualLog } from '../Shared/ConsoleLog.js';
 
@@ -13,6 +14,8 @@ import ServerError from './ServerError.js';
 
 
 const Log = ContextualLog.Create('ThumbManager');
+
+const execFileAsync = promisify(execFile);
 
 /**
  * Thin wrapper around a ServerError to let callers know that
@@ -97,7 +100,7 @@ class ThumbnailManager {
      * check that before looking for the thumbnail itself.
      * @param {number} metadataId The metadata id for the episode.
      * @param {number} timestamp The timestamp of the thumbnail, in milliseconds.
-     * @returns {Buffer} The thumbnail `Buffer` if the thumbnail retrieval was successful.
+     * @returns {Promise<Buffer>|Buffer} The thumbnail `Buffer` if the thumbnail retrieval was successful.
      * @throws {ThumbnailNotGeneratedError} If the thumbnail doesn't exist or we were otherwise unable to retrieve it. */
     getThumbnail(metadataId, timestamp) {
         Log.error(`getThumbnail: This should not be called on the base class ${metadataId}:${timestamp}`);
@@ -211,7 +214,22 @@ class BifThumbnailManager extends ThumbnailManager {
             this.hasThumbnails(metadataId);
         }
 
-        return this.#getThumbnailCore(metadataId, timestamp);
+        try {
+            return this.#getThumbnailCore(metadataId, timestamp);
+        } catch (err) {
+            if (err.code !== 'ENOENT') {
+                throw err;
+            }
+
+            // The BIF file we found earlier is gone (e.g. Plex regenerated it). Look for it again, once.
+            Log.verbose(`Cached thumbnail index for ${metadataId} no longer exists, looking for it again.`);
+            this.#cache.removeItem(metadataId);
+            if (!this.hasThumbnails(metadataId)) {
+                throw err;
+            }
+
+            return this.#getThumbnailCore(metadataId, timestamp);
+        }
     }
 
     /**
@@ -317,9 +335,17 @@ class FfmpegThumbnailManager extends ThumbnailManager {
      * that noticeably different? */
     static #maxCache = 200;
 
+    /** Thumbnails currently being generated, keyed by `metadataId:timestamp`.
+     * @type {Map<string, Promise<Buffer>>} */
+    #inFlight = new Map();
+
     constructor(db) {
         super(db);
         this.#cache = new FfmpegCacheMap(FfmpegThumbnailManager.#maxCache);
+
+        // Cached files are keyed by metadata id only, and might be left over from a previous
+        // session that used a different database or a since-replaced file, so start fresh.
+        FfmpegThumbnailManager.#clearFileCache();
     }
 
     /**
@@ -396,7 +422,7 @@ class FfmpegThumbnailManager extends ThumbnailManager {
      * Retrieve the thumbnail for the given episode at the given timestamp (to the nearest tenth, rounded down).
      * @param {number} metadataId Episode metadata id.
      * @param {number} timestamp Timestamp, in milliseconds. */
-    getThumbnail(metadataId, timestamp) {
+    async getThumbnail(metadataId, timestamp) {
         let thumbCache = this.#cache.getItem(metadataId);
         if (!thumbCache) {
             this.hasThumbnails(metadataId);
@@ -406,7 +432,49 @@ class FfmpegThumbnailManager extends ThumbnailManager {
             }
         }
 
-        return this.#getThumbnailCore(metadataId, timestamp, thumbCache);
+        try {
+            return await this.#getThumbnailCore(metadataId, timestamp, thumbCache);
+        } catch (err) {
+            // If the file we found earlier is gone (e.g. it was renamed or replaced), look for it again, once.
+            const newCache = await this.#refreshIfMissing(metadataId, thumbCache);
+            if (!newCache) {
+                throw err;
+            }
+
+            return this.#getThumbnailCore(metadataId, timestamp, newCache);
+        }
+    }
+
+    /**
+     * If the file associated with the given cache entry can no longer be read, drop the
+     * entry and look for the item's file again.
+     * @param {number} metadataId
+     * @param {FfmpegMediaItemCache} thumbCache The entry that failed to produce a thumbnail.
+     * @returns {Promise<FfmpegMediaItemCache|undefined>} The new entry, if it points to a different file. */
+    async #refreshIfMissing(metadataId, thumbCache) {
+        if (!thumbCache.hasThumbs) {
+            return;
+        }
+
+        try {
+            await access(thumbCache.filePath, fsConstants.R_OK);
+            return; // File is still there, so the failure is unrelated to a stale entry.
+        } catch {
+            // Fall through.
+        }
+
+        // Another request might have already refreshed this entry.
+        if (this.#cache.getItem(metadataId) === thumbCache) {
+            Log.verbose(thumbCache.filePath, `File for ${metadataId} can no longer be read, looking for it again.`);
+            this.#cache.removeItem(metadataId);
+            FfmpegThumbnailManager.#clearFileCache(metadataId);
+            this.hasThumbnails(metadataId);
+        }
+
+        const newCache = this.#cache.getItem(metadataId);
+        if (newCache?.hasThumbs && newCache.filePath !== thumbCache.filePath) {
+            return newCache;
+        }
     }
 
     /**
@@ -425,7 +493,8 @@ class FfmpegThumbnailManager extends ThumbnailManager {
      * Extract a precise thumbnail from the given file.
      * @param {number} metadataId Metadata id of the episode
      * @param {number} timestamp Timestamp, in milliseconds
-     * @param {FfmpegMediaItemCache} thumbCache */
+     * @param {FfmpegMediaItemCache} thumbCache
+     * @returns {Buffer|Promise<Buffer>} */
     #getThumbnailCore(metadataId, timestamp, thumbCache) {
         if (!thumbCache.hasThumbs) {
             throw new ServerError(`No thumbnails for ${metadataId}`, 500);
@@ -437,7 +506,9 @@ class FfmpegThumbnailManager extends ThumbnailManager {
         // Also don''t get too close to the supposed end. There are a fair number of cases where our max
         // duration doesn't actually line up with the video stream of the file. Give ourselves some leeway
         // by grabbing a timestamp that's a bit earlier, and hopefully within the bounds of the stream.
-        timestamp = Math.round(Math.min(maxDuration - 1000, Math.floor(timestamp / 100) * 100));
+        // Only do that if we know the duration though, as it might be NULL (or just wrong) in the database.
+        const floored = Math.floor(timestamp / 100) * 100;
+        timestamp = Math.round(Math.max(0, maxDuration > 1000 ? Math.min(maxDuration - 1000, floored) : floored));
 
         const cachedThumb = this.#cache.tryGet(metadataId, timestamp);
         if (cachedThumb) {
@@ -445,7 +516,15 @@ class FfmpegThumbnailManager extends ThumbnailManager {
             return cachedThumb;
         }
 
-        return this.#fileCacheOrGenerate(metadataId, timestamp, thumbCache);
+        // Multiple requests for the same thumbnail can come in before the first one completes. Share the result.
+        const key = `${metadataId}:${timestamp}`;
+        let pending = this.#inFlight.get(key);
+        if (!pending) {
+            pending = this.#fileCacheOrGenerate(metadataId, timestamp, thumbCache).finally(() => this.#inFlight.delete(key));
+            this.#inFlight.set(key, pending);
+        }
+
+        return pending;
     }
 
     /**
@@ -454,7 +533,7 @@ class FfmpegThumbnailManager extends ThumbnailManager {
      * @param {number} metadataId
      * @param {number} timestamp Timestamp, in milliseconds
      * @param {FfmpegMediaItemCache} episodeCache */
-    #fileCacheOrGenerate(metadataId, timestamp, episodeCache) {
+    async #fileCacheOrGenerate(metadataId, timestamp, episodeCache) {
         const savePath = join(ProjectRoot(), 'cache', `${metadataId}`);
         const saveFile = join(savePath, `${timestamp}.jpg`);
         if (this.#canReadFile(saveFile)) {
@@ -467,7 +546,7 @@ class FfmpegThumbnailManager extends ThumbnailManager {
         mkdirSync(savePath, { recursive : true });
         const execStart = performance.now();
         try {
-            execFileSync('ffmpeg',
+            await execFileAsync('ffmpeg',
                 [   '-loglevel', 'error',        // We don't care about the output
                     '-noaccurate_seek',          // Seek quickly, it's okay if we're slightly off
                     '-ss', `${timestamp}ms`,     // NOTE: 000ms syntax requires a somewhat modern version of ffmpeg (>=4?)
@@ -476,8 +555,7 @@ class FfmpegThumbnailManager extends ThumbnailManager {
                     '-vframes', '1',             // Grab a single frame
                     '-y',                        // Force overwrite (though we shouldn't get here if that's the case)
                     saveFile],
-                {   timeout : 10000,             // Give up if it takes more than 10 seconds.
-                    stdio : 'ignore' }           // Don't output anything to the console, even on error, since we'll handle that ourselves.
+                {   timeout : 10000 }            // Give up if it takes more than 10 seconds.
             );
         } catch (err) {
             Log.tmi(err.message, `Failed to generate thumbnail for ${metadataId}:${timestamp} with ffmpeg`);
@@ -508,7 +586,14 @@ class FfmpegThumbnailManager extends ThumbnailManager {
             return;
         }
 
-        const cacheRoot = join(ProjectRoot(), 'cache');
+        FfmpegThumbnailManager.#clearFileCache();
+    }
+
+    /**
+     * Remove cached thumbnail files, either for a single item or all items.
+     * @param {number} [metadataId] The item to clear. Clears everything if not provided. */
+    static #clearFileCache(metadataId) {
+        const cacheRoot = join(ProjectRoot(), 'cache', metadataId === undefined ? '' : `${metadataId}`);
         try {
             accessSync(cacheRoot);
         } catch (ex) {
@@ -540,6 +625,9 @@ class CacheMap {
     #maxTick = 20;
     /** @type {{[metadataId: number]: MediaItemCache}} */
     #cacheMap = {};
+    /** How long to remember that an episode doesn't have thumbnails, in milliseconds.
+     * @type {number} */
+    static #negativeTtl = 30000;
 
     /**
      * Construct a new cache.
@@ -572,11 +660,25 @@ class CacheMap {
     }
 
     /**
-     * Retrieve episode thumbnail information.
+     * Retrieve episode thumbnail information. Negative results are only kept for a short time,
+     * since the file might have been temporarily unavailable, or its thumbnails not generated yet.
      * @param {number} metadataId Episode metadata id.
      * @returns {MediaItemCache|undefined} */
     getItem(metadataId) {
-        return this.#cacheMap[metadataId];
+        const item = this.#cacheMap[metadataId];
+        if (item && !item.hasThumbs && Date.now() - item.created > CacheMap.#negativeTtl) {
+            this.removeItem(metadataId);
+            return undefined;
+        }
+
+        return item;
+    }
+
+    /**
+     * Remove all information about the given episode.
+     * @param {number} metadataId Episode metadata id. */
+    removeItem(metadataId) {
+        delete this.#cacheMap[metadataId];
     }
 
     /**
@@ -670,6 +772,10 @@ class MediaItemCache {
     /** The cache of current thumbnails.
      * @type {ThumbnailMap} */
     cachedThumbnails = {};
+
+    /** When this entry was created, as returned by Date.now().
+     * @type {number} */
+    created = Date.now();
 
     constructor(hasThumbs) {
         this.hasThumbs = hasThumbs;
