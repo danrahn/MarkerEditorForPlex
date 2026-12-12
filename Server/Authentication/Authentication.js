@@ -95,6 +95,9 @@ export class UserAuthentication {
 
         /** @type {DBUser} */
         const userInfo = AuthDB.db().get(`SELECT * FROM ${UserTableName} WHERE user_norm=?;`, this.usernameNorm());
+        if (!userInfo) {
+            return false;
+        }
 
         const [salt, iterations, algorithm, hash] = userInfo.password.split('/');
 
@@ -128,12 +131,13 @@ export class UserAuthentication {
 
             this.#username = newUsername;
         } else {
-            // Initial setup.
-            this.#username = username;
+            // Initial setup. Only set the username once the user exists, so a failure leaves us needing setup.
             AuthDB.db().run(
                 `INSERT INTO ${UserTableName} (username, user_norm, password) VALUES (?, ?, ?)`,
-                [username, this.usernameNorm(), pass]
+                [username, username.toLowerCase(), pass]
             );
+
+            this.#username = username;
         }
 
         return true;

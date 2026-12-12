@@ -13,6 +13,7 @@ import { ServerEventHandler, ServerEvents } from '../../Server/ServerEvents.js';
 import { SessionTableName, UserTableName } from '../../Server/Authentication/AuthenticationConstants.js';
 import { AuthDB } from '../../Server/Authentication/AuthDatabase.js';
 import FirstRunConfig from '../../Server/Config/FirstRunConfig.js';
+import Sqlite3Store from '../../Server/Authentication/SqliteSessionStore.js';
 import { User } from '../../Server/Authentication/Authentication.js';
 
 import { ConsoleLog } from '../../Shared/ConsoleLog.js';
@@ -44,6 +45,8 @@ class AuthTest extends TestBase {
             this.changePasswordRequiresAuthentication,
             this.changePasswordValidation,
             this.changePasswordRotatesCredentials,
+            this.failedInitialPasswordSetupCanBeRetried,
+            this.loginWithMissingUserRowRejected,
             this.changeUsernameUpdatesCredentials,
             this.changeUsernameCasing,
             this.changeUsernameRejectsInvalidNames,
@@ -76,6 +79,7 @@ class AuthTest extends TestBase {
             this.activeSessionIsExtendedTest,
             this.inactiveSessionIsNotRevivedTest,
             this.timeoutChangeAppliesToExistingSessionsTest,
+            this.sessionStoreErrorsCallBackOnce,
         ];
     }
 
@@ -259,6 +263,48 @@ class AuthTest extends TestBase {
             username : AuthTest.#username,
             password : AuthTest.#nextPassword,
         }), 'login with updated password');
+    }
+
+    /**
+     * If the initial user can't be written to auth.db, the server should still require initial setup,
+     * and a later attempt should succeed. */
+    async failedInitialPasswordSetupCanBeRetried() {
+        const db = AuthDB.db();
+        const errorMessage = 'Blocked user insert';
+        db.exec(`CREATE TEMP TRIGGER block_user_insert BEFORE INSERT ON ${UserTableName}
+            BEGIN SELECT RAISE(ABORT, '${errorMessage}'); END;`);
+        try {
+            using _expectFailure = new ExpectLog(ConsoleLog.Level.Error);
+            const response = await this.sendBody(PostCommands.ChangePassword, {
+                username : AuthTest.#username,
+                oldPass : '',
+                newPass : AuthTest.#initialPassword,
+            }, true /*raw*/);
+            await TestHelpers.verifyError(response, 500, 'initial password setup with a failed insert');
+        } finally {
+            db.exec(`DROP TRIGGER block_user_insert;`);
+        }
+
+        TestHelpers.verify(!User.passwordSet(), `Expected no user after a failed initial setup, found '${User.username()}'.`);
+        const needsPassword = await this.send(PostCommands.NeedsPassword);
+        TestHelpers.verify(needsPassword?.value === true,
+            `Expected check_password to report setup needed after a failed setup, found ${JSON.stringify(needsPassword)}.`);
+
+        await this.#setInitialPassword();
+        this.#verifySuccess(await this.send(PostCommands.Logout), 'logout after retried initial setup');
+        await this.#verifyLogin(AuthTest.#username, 'login after retried initial setup');
+    }
+
+    /**
+     * If the user's row disappears from auth.db, login attempts should be rejected instead of throwing. */
+    async loginWithMissingUserRowRejected() {
+        await this.#setInitialPassword();
+        this.#verifySuccess(await this.send(PostCommands.Logout), 'logout before removing user row');
+        AuthDB.db().run(`DELETE FROM ${UserTableName};`);
+
+        TestHelpers.verify(User.loginInternal(AuthTest.#initialPassword) === false,
+            'Expected password check to fail without a user row.');
+        await this.#verifyLoginRejected(AuthTest.#username, 'login without a user row');
     }
 
     /**
@@ -949,6 +995,42 @@ class AuthTest extends TestBase {
             await this.#verifySessionRejected(idle, 'idle session after restoring timeout');
         } finally {
             await this.#restartWithTimeout(AuthTest.#defaultTimeout);
+        }
+    }
+
+    /**
+     * Database errors in the session store should be reported to express-session exactly once. */
+    sessionStoreErrorsCallBackOnce() {
+        const store = new Sqlite3Store({ expire : AuthTest.#defaultTimeout, clear : false });
+        const cookie = { originalMaxAge : AuthTest.#defaultTimeout * 1000, expires : new Date(Date.now() + 60_000) };
+        const session = { cookie : cookie, authenticated : true };
+        const errorMessage = 'Session store failure';
+        const fail = () => { throw new Error(errorMessage); };
+
+        /** @type {{ [method: string]: (callback: Function) => void }} */
+        const methods = {
+            get : callback => store.get('sessionStoreErrorTest', callback),
+            set : callback => store.set('sessionStoreErrorTest', session, callback),
+            touch : callback => store.touch('sessionStoreErrorTest', session, callback),
+            destroy : callback => store.destroy('sessionStoreErrorTest', callback),
+            all : callback => store.all(callback),
+            length : callback => store.length(callback),
+            clear : callback => store.clear(callback),
+        };
+
+        // Shadow the database getter so every query fails, without touching the real auth.db.
+        AuthDB.db = () => ({ get : fail, all : fail, run : fail });
+        try {
+            for (const [method, invoke] of Object.entries(methods)) {
+                const calls = [];
+                invoke((...args) => { calls.push(args); });
+                TestHelpers.verify(calls.length === 1,
+                    `Expected session store ${method}() to call back once on a database error, found ${calls.length} calls.`);
+                TestHelpers.verify(calls[0][0]?.message === errorMessage,
+                    `Expected session store ${method}() to report the database error, found ${calls[0][0]}.`);
+            }
+        } finally {
+            delete AuthDB.db;
         }
     }
 

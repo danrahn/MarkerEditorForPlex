@@ -112,6 +112,7 @@ export default class Sqlite3Store extends Store {
                 `SELECT session, expire FROM sessions WHERE session_id=? AND strftime('%s', 'now') < expire`, [sessionId]);
         } catch (ex) {
             callback(ex);
+            return;
         }
 
         const data = session ? JSON.parse(session.session) : null;
@@ -205,6 +206,7 @@ export default class Sqlite3Store extends Store {
             );
         } catch (ex) {
             callback(ex);
+            return;
         }
 
         callback();
