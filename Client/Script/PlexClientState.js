@@ -407,8 +407,14 @@ class PlexClientStateManager {
         for (const item of itemList) {
             // If we have a regular expression, it takes precedence over our plain query string
             if (regexp) {
-                if (regexp.test(item.title) || regexp.test(item.sortTitle) || regexp.test(item.originalTitle)
-                    || (this.#activeSectionType === SectionType.Movie && item.year && regexp.test(String(item.year)))) {
+                // Global and sticky regexes are stateful, so always start from the beginning of the string.
+                const test = str => {
+                    regexp.lastIndex = 0;
+                    return regexp.test(str);
+                };
+
+                if (test(item.title) || test(item.sortTitle) || test(item.originalTitle)
+                    || (this.#activeSectionType === SectionType.Movie && item.year && test(String(item.year)))) {
                     result.add(item);
                 }
             } else if (item.normalizedTitle.indexOf(fuzzyQuery) !== -1

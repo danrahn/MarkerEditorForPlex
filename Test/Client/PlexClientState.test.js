@@ -64,6 +64,38 @@ describe('PlexClientState token search', () => {
     });
 });
 
+describe('PlexClientState regex search', () => {
+    // A successful test() with a global or sticky regex leaves lastIndex past the match,
+    // which shouldn't cause the next item to be tested from the middle of its title.
+    it('matches every item when the regex has the global flag', async () => {
+        await loadSection(SectionType.TV, [
+            new ShowData({ id : 1, title : 'The Lord of the Rings' }),
+            new ShowData({ id : 2, title : 'Lord Jim' }),
+        ]);
+
+        expect(search('/lord/gi').sort()).toEqual(['Lord Jim', 'The Lord of the Rings']);
+    });
+
+    it('matches every item when the regex has the sticky flag', async () => {
+        await loadSection(SectionType.TV, [
+            new ShowData({ id : 1, title : 'Lord Jim' }),
+            new ShowData({ id : 2, title : 'Lord of War' }),
+            new ShowData({ id : 3, title : 'The Lord of the Rings' }),
+        ]);
+
+        expect(search('/Lord/y').sort()).toEqual(['Lord Jim', 'Lord of War']);
+    });
+
+    it('matches every movie when a global regex matched the previous movie\'s year', async () => {
+        await loadSection(SectionType.Movie, [
+            new MovieData({ id : 1, title : 'Brazil', year : 1979 }),
+            new MovieData({ id : 2, title : 'Alien', year : 1986 }),
+        ]);
+
+        expect(search('/^A|1979/g').sort()).toEqual(['Alien', 'Brazil']);
+    });
+});
+
 describe('PlexClientState movie search', () => {
     beforeEach(async () => {
         await loadSection(SectionType.Movie, [
