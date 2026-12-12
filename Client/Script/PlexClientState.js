@@ -408,7 +408,7 @@ class PlexClientStateManager {
             // If we have a regular expression, it takes precedence over our plain query string
             if (regexp) {
                 if (regexp.test(item.title) || regexp.test(item.sortTitle) || regexp.test(item.originalTitle)
-                    || (this.#activeSectionType === SectionType.Movie && regexp.test(queryYear))) {
+                    || (this.#activeSectionType === SectionType.Movie && item.year && regexp.test(String(item.year)))) {
                     result.add(item);
                 }
             } else if (item.normalizedTitle.indexOf(fuzzyQuery) !== -1
@@ -436,8 +436,8 @@ class PlexClientStateManager {
 
             // Title prefix matches are first, then sort title, then original title.
             for (const key of ['normalizedTitle', 'normalizedSortTitle', 'normalizedOriginalTitle']) {
-                const prefixA = a[key] && a[key].startsWith(fuzzyQuery);
-                const prefixB = b[key] && b[key].startsWith(fuzzyQuery);
+                const prefixA = !!a[key] && a[key].startsWith(fuzzyQuery);
+                const prefixB = !!b[key] && b[key].startsWith(fuzzyQuery);
                 if (prefixA !== prefixB) {
                     return prefixA ? -1 : 1;
                 }
@@ -612,7 +612,10 @@ class PlexClientStateManager {
         }
 
         if (!this.#activeSeason) {
-            this.#activeShow.notifyBulkAction(showData);
+            if (!isShift) {
+                await this.#activeShow.notifyBulkAction(showData);
+            }
+
             return this.#updateBulkActionSearchRow(markers, bulkActionType);
         }
 
@@ -686,6 +689,7 @@ class PlexClientStateManager {
             case SortConditions.MarkerCount:
             case SortConditions.IntroMarkerCount:
             case SortConditions.CreditsMarkerCount:
+            case SortConditions.AdMarkerCount:
             {
                 const filterMethod = FilterSettings.sortBreakdownMethod();
                 let aMarkers = a.markerBreakdown()[filterMethod]();

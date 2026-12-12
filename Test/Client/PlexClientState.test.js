@@ -1,12 +1,16 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
+const settings = vi.hoisted(() => ({ extendedMarkerInfo : false }));
+
 vi.mock('../../Client/Script/ClientSettings.js', () => ({
     ClientSettings : {
-        showExtendedMarkerInfo : () => false,
+        showExtendedMarkerInfo : () => settings.extendedMarkerInfo,
     },
 }));
 
-import { SectionType, ShowData } from '../../Shared/PlexTypes.js';
+import { FilterSettings, SortConditions, SortOrder } from '../../Client/Script/FilterDialog.js';
+import { MovieData, SectionType, ShowData } from '../../Shared/PlexTypes.js';
+import { BulkActionType } from '../../Client/Script/BulkActionCommon.js';
 import { PlexClientStateManager } from '../../Client/Script/PlexClientState.js';
 import { ServerCommands } from '../../Client/Script/Commands.js';
 
@@ -25,7 +29,18 @@ const search = query => {
     return state.getUnfilteredSearchResults().map(show => show.title);
 };
 
+/**
+ * Replace the active state with a new one for the given library contents.
+ * @param {number} sectionType
+ * @param {(ShowData|MovieData)[]} items */
+const loadSection = async (sectionType, items) => {
+    vi.spyOn(ServerCommands, 'getSection').mockResolvedValue(items.map(item => ({ ...item })));
+    state = new PlexClientStateManager();
+    await state.setSection(1, sectionType);
+};
+
 beforeEach(async () => {
+    settings.extendedMarkerInfo = false;
     vi.spyOn(ServerCommands, 'getSection').mockResolvedValue(Shows.map(show => ({ ...new ShowData(show) })));
     state = new PlexClientStateManager();
     await state.setSection(1, SectionType.TV);
@@ -46,5 +61,97 @@ describe('PlexClientState token search', () => {
     ])('does not affect later searches when %s', (_description, failedQuery, query, expected) => {
         expect(search(failedQuery)).toEqual([]);
         expect(search(query)).toEqual([expected]);
+    });
+});
+
+describe('PlexClientState movie search', () => {
+    beforeEach(async () => {
+        await loadSection(SectionType.Movie, [
+            new MovieData({ id : 1, title : 'Alien', year : 1979 }),
+            new MovieData({ id : 2, title : 'Aliens', year : 1986 }),
+            new MovieData({ id : 3, title : 'Apocalypse Now', year : 1979 }),
+            new MovieData({ id : 4, title : 'Brazil', year : 1985 }),
+        ]);
+    });
+
+    it('matches a regex against each movie\'s year, not the year in the query', () => {
+        expect(search('/^Alien$|1979/').sort()).toEqual(['Alien', 'Apocalypse Now']);
+        expect(search('/198[56]/').sort()).toEqual(['Aliens', 'Brazil']);
+    });
+
+    it('matches a plain year against each movie\'s year', () => {
+        expect(search('1985')).toEqual(['Brazil']);
+    });
+});
+
+describe('PlexClientState search result order', () => {
+    it('puts prefix matches first and sorts the rest alphabetically when sort titles are empty', async () => {
+        // Every movie contains 'an', but only 'Anchor' starts with it. 'Zebra Plan' has a sort title
+        // that doesn't start with 'an', the others have no distinct sort title.
+        const movies = [
+            new MovieData({ id : 1, title : 'Banana' }),
+            new MovieData({ id : 2, title : 'Zebra Plan', title_sort : 'Plan Zebra' }),
+            new MovieData({ id : 3, title : 'Canal' }),
+            new MovieData({ id : 4, title : 'Anchor' }),
+            new MovieData({ id : 5, title : 'Fan' }),
+            new MovieData({ id : 6, title : 'Dance' }),
+        ];
+
+        const expected = ['Anchor', 'Banana', 'Canal', 'Dance', 'Fan', 'Zebra Plan'];
+        await loadSection(SectionType.Movie, movies);
+        expect(search('an')).toEqual(expected);
+        await loadSection(SectionType.Movie, movies.reverse());
+        expect(search('an')).toEqual(expected);
+    });
+
+    it('sorts by ad marker count', async () => {
+        settings.extendedMarkerInfo = true;
+        const adKey = ads => ads << 24; // See MarkerBreakdown's AdShift
+        await loadSection(SectionType.Movie, [
+            new MovieData({ id : 1, title : 'Alpha', markerBreakdown : { [adKey(1)] : 1 } }),
+            new MovieData({ id : 2, title : 'Bravo', markerBreakdown : { [adKey(3)] : 1 } }),
+            new MovieData({ id : 3, title : 'Charlie', markerBreakdown : { 0 : 1 } }),
+        ]);
+
+        FilterSettings.sortBy = SortConditions.AdMarkerCount;
+        FilterSettings.sortOrder = SortOrder.Descending;
+        try {
+            expect(search('')).toEqual(['Bravo', 'Alpha', 'Charlie']);
+        } finally {
+            FilterSettings.resetSort();
+        }
+    });
+});
+
+describe('PlexClientState bulk action updates without an active season', () => {
+    const changedMarkers = { 1 : { 10 : {} } };
+
+    /** Make the first show active, with the given show row notifyBulkAction implementation. */
+    const setActiveShow = notifyBulkAction => {
+        const show = state.getUnfilteredSearchResults()[0] ?? { metadataId : 1 };
+        expect(state.setActiveShow({ show : () => show, notifyBulkAction : notifyBulkAction })).toBe(true);
+    };
+
+    it('does not refresh the show after a shift', async () => {
+        const notifyBulkAction = vi.fn(async () => {});
+        setActiveShow(notifyBulkAction);
+        await state.notifyBulkActionChange(changedMarkers, BulkActionType.Shift);
+        expect(notifyBulkAction).not.toHaveBeenCalled();
+    });
+
+    it('waits for the show to refresh after adding markers', async () => {
+        let finishRefresh;
+        const notifyBulkAction = vi.fn(() => new Promise(resolve => { finishRefresh = resolve; }));
+        setActiveShow(notifyBulkAction);
+
+        let done = false;
+        const update = state.notifyBulkActionChange(changedMarkers, BulkActionType.Add).then(() => { done = true; });
+        await new Promise(resolve => { setTimeout(resolve, 0); });
+        expect(notifyBulkAction).toHaveBeenCalledTimes(1);
+        expect(done).toBe(false);
+
+        finishRefresh();
+        await update;
+        expect(done).toBe(true);
     });
 });
