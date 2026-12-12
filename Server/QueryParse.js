@@ -107,6 +107,14 @@ export class QueryParser {
             throw ex;
         }
 
+        return QueryParser.#parseIntArray(key, value);
+    }
+
+    /**
+     * Parses the given comma separated integer string, returning an array of those values.
+     * @param {string} key The parameter name, used for error messages.
+     * @param {string} value */
+    static #parseIntArray(key, value) {
         if (value.length === 0) {
             return [];
         }
@@ -148,6 +156,13 @@ export class QueryParser {
         }
 
         return value;
+    }
+
+    /**
+     * Parses the comma separated integer values in the given form data field, returning an array of those values.
+     * @param {string} key The form field to retrieve. */
+    fia(key) {
+        return QueryParser.#parseIntArray(key, this.fs(key));
     }
 
     /**

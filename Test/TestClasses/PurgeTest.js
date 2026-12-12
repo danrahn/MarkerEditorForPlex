@@ -23,6 +23,8 @@ class PurgeTest extends TestBase {
             this.ignorePurgedEpisodeMarkerTest,
             this.ignorePurgesWithInvalidReaddedIdTest,
             this.ignorePurgesWithBackupFailureTest,
+            this.ignorePurgesWithLargeIdListTest,
+            this.ignorePurgesWithInvalidPurgedIdTest,
             this.allPurgesMovieTest,
             this.restorePurgesWithMergeConflictTest,
             this.restorePurgesMergeMultipleIntoOneTest,
@@ -154,7 +156,7 @@ class PurgeTest extends TestBase {
         const episode = TestBase.DefaultMetadata.Show1.Season1.Episode1;
         const purgedMarker = await this.#createPurgedMarker(episode.Id, 60000, 68000);
 
-        const result = await this.send(PostCommands.IgnorePurges, {
+        const result = await this.sendBody(PostCommands.IgnorePurges, {
             purgedIds : [purgedMarker.id],
             readdedIds : [],
             sectionId : 1,
@@ -185,7 +187,7 @@ class PurgeTest extends TestBase {
 
         {
             using _expectFailure = new ExpectLog(ConsoleLog.Level.Error);
-            const response = await this.send(PostCommands.IgnorePurges, {
+            const response = await this.sendBody(PostCommands.IgnorePurges, {
                 purgedIds : [purgedMarker.id],
                 readdedIds : 'notANumber',
                 sectionId : 1,
@@ -197,11 +199,53 @@ class PurgeTest extends TestBase {
     }
 
     /**
+     * ignore_purge should handle thousands of ids at once, which would exceed Node's request-line limit
+     * if they were sent as URL parameters. */
+    async ignorePurgesWithLargeIdListTest() {
+        const episode = TestBase.DefaultMetadata.Show1.Season1.Episode1;
+        const purgedMarker = await this.#createPurgedMarker(episode.Id, 60000, 68000);
+        const purgedIds = [purgedMarker.id];
+        for (let i = 0; i < 3000; ++i) {
+            purgedIds.push(9000000 + i);
+        }
+
+        const result = await this.sendBody(PostCommands.IgnorePurges, {
+            purgedIds : purgedIds,
+            readdedIds : [],
+            sectionId : 1,
+        });
+        TestHelpers.verify(result?.success === true,
+            `Expected ignore_purge with ${purgedIds.length} ids to succeed, found ${JSON.stringify(result)}.`);
+        TestHelpers.verify(this.#restoredId(purgedMarker.id) === -1,
+            `Expected purged marker ${purgedMarker.id} to be ignored, found restored_id=${this.#restoredId(purgedMarker.id)}.`);
+        await this.#verifyNoPurges(1 /*sectionId*/, episode.Id);
+    }
+
+    /**
+     * A non-integer purged marker id should reject the whole ignore_purge request with a 400. */
+    async ignorePurgesWithInvalidPurgedIdTest() {
+        const episode = TestBase.DefaultMetadata.Show1.Season1.Episode1;
+        const purgedMarker = await this.#createPurgedMarker(episode.Id, 60000, 68000);
+
+        for (const purgedIds of [`${purgedMarker.id},abc`, `${purgedMarker.id},`, `abc,${purgedMarker.id}`]) {
+            using _expectFailure = new ExpectLog(ConsoleLog.Level.Error);
+            const response = await this.sendBody(PostCommands.IgnorePurges, {
+                purgedIds : purgedIds,
+                readdedIds : [],
+                sectionId : 1,
+            }, true /*raw*/);
+            await TestHelpers.verifyBadRequest(response, `ignore_purge with purgedIds='${purgedIds}'`);
+        }
+
+        await this.#verifyNotIgnored(purgedMarker.id, episode.Id);
+    }
+
+    /**
      * If ignoring re-added markers fails, the purged markers in the same request shouldn't be ignored either. */
     async ignorePurgesWithBackupFailureTest() {
         const episode = TestBase.DefaultMetadata.Show1.Season1.Episode1;
         const purgedMarker = await this.#createPurgedMarker(episode.Id, 60000, 68000);
-        const ignore = raw => this.send(PostCommands.IgnorePurges, {
+        const ignore = raw => this.sendBody(PostCommands.IgnorePurges, {
             purgedIds : [purgedMarker.id],
             readdedIds : [9999999],
             sectionId : 1,
@@ -665,7 +709,7 @@ class PurgeTest extends TestBase {
     /**
      * ignore_purge on an unknown marker id should not crash or corrupt state. */
     async ignorePurgesOfNonexistentMarkerNoOpTest() {
-        const result = await this.send(PostCommands.IgnorePurges, {
+        const result = await this.sendBody(PostCommands.IgnorePurges, {
             purgedIds : [9999999],
             readdedIds : [],
             sectionId : 1,
@@ -1183,7 +1227,7 @@ class PurgeTest extends TestBase {
                 toRestore.start, toRestore.end, 0, false, this.testDb);
             await verifyPurges(toIgnore);
 
-            const result = await this.send(PostCommands.IgnorePurges, {
+            const result = await this.sendBody(PostCommands.IgnorePurges, {
                 purgedIds : [toIgnore.id],
                 readdedIds : [],
                 sectionId : sectionId,

@@ -47,6 +47,23 @@ describe('Commands', () => {
         });
     });
 
+    it('sends ignorePurge ids in the request body instead of the URL', async () => {
+        const fetchSpy = vi.spyOn(globalThis, 'fetch').mockResolvedValue(mockJsonResponse({ success : true }));
+        const purgedIds = Array.from({ length : 3000 }, (_, i) => 1000000 + i);
+
+        await ServerCommands.ignorePurge(purgedIds, [], 4);
+
+        const [url, init] = fetchSpy.mock.calls[0];
+        expect(url.pathname).toBe('/ignore_purge');
+        expect(url.search).toBe('');
+        const entries = Object.fromEntries(init.body.entries());
+        expect(entries).toEqual({
+            purgedIds : purgedIds.join(','),
+            readdedIds : '',
+            sectionId : '4',
+        });
+    });
+
     it('serializes bulk-add dry-run defaults into the query string', async () => {
         const fetchSpy = vi.spyOn(globalThis, 'fetch').mockResolvedValue(mockJsonResponse({ applied : false }));
 

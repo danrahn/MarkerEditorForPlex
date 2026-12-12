@@ -249,7 +249,7 @@ export function registerPurgeCommands() {
         q.fc('restoreInfo', parseRestoreData),
         q.fi('sectionId'),
         q.fi('resolveType')));
-    registerCommand(PostCommands.IgnorePurges, q => ignorePurgedMarkers(q.ia('purgedIds'), q.ia('readdedIds'), q.i('sectionId')));
+    registerCommand(PostCommands.IgnorePurges, q => ignorePurgedMarkers(q.fia('purgedIds'), q.fia('readdedIds'), q.fi('sectionId')));
 
     registerCommand(PostCommands.Nuke, q => nukeSection(...q.is('sectionId', 'deleteType')));
 }

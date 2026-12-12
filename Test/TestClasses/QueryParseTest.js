@@ -38,6 +38,8 @@ export default class QueryParseTest extends TestBase {
             this.formStringReturnsValue,
             this.formMissingFieldThrows,
             this.formCustomTransformCalled,
+            this.formIntArrayParsesCommaSeparated,
+            this.formIntArrayRejectsNonInteger,
             this.formDataBeforeInitThrows,
             this.directConstructionWithoutGuardFails,
             this.formBodyAtLimitIsByteIdentical,
@@ -226,6 +228,34 @@ export default class QueryParseTest extends TestBase {
         const result = parser.fc('json', JSON.parse);
         TestHelpers.verify(result?.a === 1 && result?.b === 'two',
             `Expected fc to transform JSON, found ${JSON.stringify(result)}.`);
+    }
+
+    async formIntArrayParsesCommaSeparated() {
+        const ids = Array.from({ length : 3000 }, (_, i) => i + 1);
+        const multi = this.#multipart({ ids : ids.join(','), empty : '' });
+        const parser = await this.#parserFor('/cmd', multi);
+        const result = parser.fia('ids');
+        TestHelpers.verify(result.length === ids.length && result.every((v, i) => v === ids[i]),
+            `Expected fia('ids') to return ${ids.length} ints in order, found ${result.length}.`);
+        const empty = parser.fia('empty');
+        TestHelpers.verify(Array.isArray(empty) && empty.length === 0,
+            `Expected fia of an empty field to return [], found ${JSON.stringify(empty)}.`);
+    }
+
+    async formIntArrayRejectsNonInteger() {
+        for (const value of ['1,,abc', '1,abc', '1,', ',1', 'abc']) {
+            const parser = await this.#parserFor('/cmd', this.#multipart({ ids : value }));
+            let threw = false;
+            try { parser.fia('ids'); } catch (e) { threw = e.code === 400; }
+
+            TestHelpers.verify(threw, `Expected fia('ids') with '${value}' to throw a 400.`);
+        }
+
+        const parser = await this.#parserFor('/cmd', this.#multipart({ other : '1' }));
+        let threw = false;
+        try { parser.fia('ids'); } catch (e) { threw = e.code === 400; }
+
+        TestHelpers.verify(threw, `Expected fia(missing) to throw a 400.`);
     }
 
     async formDataBeforeInitThrows() {

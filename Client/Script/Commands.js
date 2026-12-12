@@ -299,7 +299,7 @@ export const ServerCommands = {
      * @param {number[]} readdedIds
      * @param {number} sectionId
      * @returns {Promise<void>} */
-    ignorePurge : (purgedIds, readdedIds, sectionId) => jsonRequest(PostCommands.IgnorePurges, { purgedIds, readdedIds, sectionId }),
+    ignorePurge : (purgedIds, readdedIds, sectionId) => jsonBodyRequest(PostCommands.IgnorePurges, { purgedIds : purgedIds.join(','), readdedIds : readdedIds.join(','), sectionId : sectionId }),
 
     /**
      * Irreversibly delete all markers of the given type from the given section.

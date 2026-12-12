@@ -503,7 +503,7 @@ class DeleteAllTest extends TestBase {
         });
 
         const newId = result.newMarkers[episodeId][0].id;
-        await this.send(PostCommands.IgnorePurges, { purgedIds : [ignored.id], readdedIds : [], sectionId : 1 });
+        await this.sendBody(PostCommands.IgnorePurges, { purgedIds : [ignored.id], readdedIds : [], sectionId : 1 });
         await this.editMarker(newId, 10000, 20000, MarkerType.Credits);
 
         // Just the new marker's restore and edit.
