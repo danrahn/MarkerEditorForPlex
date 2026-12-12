@@ -50,6 +50,10 @@ class MarkerBreakdownChart {
     static #currentBreakdown = null;
     /** @type {HTMLElement} */
     static #focusBack = null;
+    /**
+     * Identifies the latest breakdown request, so responses to cancelled or superseded requests can be ignored.
+     * @type {number} */
+    static #requestId = 0;
 
     /**
      * Retrieves marker breakdown data from the server, then displays it in an overlay chart.
@@ -57,6 +61,7 @@ class MarkerBreakdownChart {
      * letting the user know something's actually happening.
      * @param {HTMLElement} focusBack The element to focus after dismissing the breakdown chart. */
     static async GetBreakdown(focusBack) {
+        const requestId = ++MarkerBreakdownChart.#requestId;
         MarkerBreakdownChart.#currentBreakdown = null;
         MarkerBreakdownChart.#focusBack = focusBack;
         Overlay.show(
@@ -66,15 +71,34 @@ class MarkerBreakdownChart {
                 $div({}, 'Getting marker breakdown. This may take awhile...'),
                 $br(),
                 getSvgIcon(Icons.Loading, ThemeColors.Primary, { width : 30, height : 30 })),
-            'Cancel');
+            'Cancel',
+            Overlay.dismiss,
+            true /*dismissible*/,
+            () => {
+                // Cancelled. This also runs when the chart that replaced this overlay is dismissed,
+                // so don't invalidate a newer request.
+                if (requestId === MarkerBreakdownChart.#requestId) {
+                    ++MarkerBreakdownChart.#requestId;
+                }
+            });
 
         Overlay.setFocusBackElement(focusBack);
 
         try {
             const rawBreakdown = await ServerCommands.getMarkerStats(PlexClientState.activeSection());
+            if (requestId !== MarkerBreakdownChart.#requestId) {
+                Log.verbose('Breakdown request was cancelled or superseded, not showing stats');
+                return;
+            }
+
             MarkerBreakdownChart.#currentBreakdown = new MarkerBreakdown().initFromRawBreakdown(rawBreakdown);
             MarkerBreakdownChart.#showMarkerBreakdown(BreakdownType.Combined);
         } catch (err) {
+            if (requestId !== MarkerBreakdownChart.#requestId) {
+                Log.verbose(err, 'Breakdown request was cancelled or superseded, not showing error');
+                return;
+            }
+
             errorResponseOverlay('Failed to show breakdown', err);
         }
     }
@@ -113,7 +137,8 @@ class MarkerBreakdownChart {
             dataPoints.push({ value : value, label : plural(+bucket, DataLabels[breakdownType]) });
         }
 
-        const radius = Math.min(Math.min(400, window.innerWidth / 2 - 40), window.innerHeight / 2 - 200);
+        // Small windows can make the available space zero or negative, so enforce a minimum radius.
+        const radius = Math.max(100, Math.min(400, window.innerWidth / 2 - 40, window.innerHeight / 2 - 200));
         const options = new PieChartOptions(dataPoints, radius);
         const chartSelect = MarkerBreakdownChart.#buildOptions(breakdownType);
         options.colorMap = { // Set colors for 0 and 1, use defaults for everything else

@@ -57,9 +57,10 @@ export default class Overlay {
      * @param {Function} [buttonFunc=Overlay.dismiss] The function to invoke when the button is pressed.
      * Defaults to dismissing the overlay.
      * @param {boolean} [dismissible=true] Control whether the overlay can be dismissed. Defaults to `true`.
+     * @param {() => void} [onDismiss] Optional callback to invoke when this overlay is dismissed.
      * @returns {Promise<void>} */
-    static show(message, buttonText='OK', buttonFunc=Overlay.dismiss, dismissible=true) {
-        return Overlay.build({ dismissible : dismissible, centered : false, focusBack : null },
+    static show(message, buttonText='OK', buttonFunc=Overlay.dismiss, dismissible=true, onDismiss=undefined) {
+        return Overlay.build({ dismissible : dismissible, centered : false, focusBack : null, onDismiss : onDismiss },
             $div({ id : 'overlayMessage', class : 'overlayDiv' }, message),
             ButtonCreator.textButton(
                 buttonText,
