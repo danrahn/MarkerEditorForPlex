@@ -5,6 +5,7 @@ import { tmpdir } from 'os';
 
 import { BaseLog, ConsoleLog } from '../../Shared/ConsoleLog.js';
 import { PostCommands } from '../../Shared/PostCommands.js';
+import { ServerConfigState } from '../../Shared/ServerConfig.js';
 
 import TestBase, { ExpectLog } from '../TestBase.js';
 import TestHelpers from '../TestHelpers.js';
@@ -88,6 +89,7 @@ class SslConfigTest extends TestBase {
             this.certTypeDetectedWhenOmitted,
             this.explicitCertTypeIsNotOverridden,
             this.detectedCertTypeIsKeptWhenSaving,
+            this.passphraseChangeRequiresRestart,
         ];
     }
 
@@ -340,6 +342,41 @@ class SslConfigTest extends TestBase {
         TestHelpers.verify(result.success, `Expected config to be saved, found '${result.message}'.`);
         const { ssl } = JSON.parse(readFileSync(TestBase.testConfig).toString());
         TestHelpers.verify(ssl.certType === 'pem', `Expected saved ssl.certType='pem', found '${ssl.certType}'.`);
+    }
+
+    /**
+     * The running HTTPS server keeps using the passphrase it started with, so changing only the passphrase
+     * requires a restart. Entering the saved passphrase again, or leaving it empty, isn't a change. */
+    async passphraseChangeRequiresRestart() {
+        const saveWithHttps = async passphrase => {
+            // Pretend HTTPS is already running, so the passphrase is the only thing that can change.
+            Config.useSsl = () => true;
+            try {
+                const config = await this.#getSslConfig(true);
+                config.pfxPassphrase.value = passphrase;
+                return await Config.trySetConfig(config);
+            } finally {
+                delete Config.useSsl;
+            }
+        };
+
+        for (const passphrase of ['', TestPassphrase]) {
+            const result = await saveWithHttps(passphrase);
+            TestHelpers.verify(result.success, `Expected config to be saved, found '${result.message}'.`);
+            TestHelpers.verify(result.config.state === ServerConfigState.Valid,
+                `Expected passphrase '${passphrase}' to not require a restart, found state ${result.config.state}.`);
+        }
+
+        // Start with the wrong passphrase saved, which the user is now trying to fix.
+        this.createConfig({ ssl : { enabled : false, pfxPath : TestPfxPath, pfxPassphrase : 'not-the-passphrase' } });
+        await this.suspend();
+        await this.resume();
+
+        const result = await saveWithHttps(TestPassphrase);
+        TestHelpers.verify(result.success, `Expected the new passphrase to be saved, found '${result.message}'.`);
+        TestHelpers.verify(result.config.state === ServerConfigState.FullReloadNeeded,
+            `Expected a new passphrase to require a restart, found state ${result.config.state}.`);
+        this.#verifySavedSsl(true);
     }
 
     /**

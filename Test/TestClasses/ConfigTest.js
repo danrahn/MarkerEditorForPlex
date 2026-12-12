@@ -52,6 +52,8 @@ export default class ConfigTest extends TestBase {
             this.baseUrlPostRequestsIgnoreCaseTest,
             this.baseUrlEmptyStringNormalizesToRootTest,
             this.pathMappingsRejectsNonObjectRowsTest,
+            this.badDataPathAtStartupIsInvalidTest,
+            this.savedUsernameIsRemovedFromConfigTest,
             // Must run last - this enables auth which persists for remaining tests.
             this.setConfigRestartsForAuthenticationToggle,
         ];
@@ -934,5 +936,62 @@ export default class ConfigTest extends TestBase {
         }
 
         throw new Error('Unable to find an available port for SSL config testing.');
+    }
+
+    /**
+     * Plex-generated preview thumbnails need the data path, so a bad one should be flagged
+     * at startup instead of thumbnails quietly failing later. */
+    async badDataPathAtStartupIsInvalidTest() {
+        const original = readFileSync(TestBase.testConfig, { encoding : 'utf-8' });
+        const restart = async raw => {
+            fs.writeFileSync(TestBase.testConfig, JSON.stringify(raw));
+            await this.suspend();
+            await this.resume();
+        };
+
+        try {
+            for (const previewThumbnails of [true, false]) {
+                const raw = JSON.parse(original);
+                raw.dataPath = join(TestBase.root, 'missing-plex-data-path');
+                raw.features = { ...raw.features, previewThumbnails : previewThumbnails, preciseThumbnails : false };
+                await restart(raw);
+
+                const expectedState = previewThumbnails ? ServerConfigState.Invalid : ServerConfigState.Valid;
+                const config = await this.#getConfig();
+                TestHelpers.verify(config.state === expectedState,
+                    `Expected state=${expectedState} with previewThumbnails=${previewThumbnails}, found ${config.state}.`);
+                TestHelpers.verify(config.dataPath.isValid === !previewThumbnails,
+                    `Expected dataPath.isValid=${!previewThumbnails} with previewThumbnails=${previewThumbnails}, ` +
+                    `found ${JSON.stringify(config.dataPath)}.`);
+                if (previewThumbnails) {
+                    TestHelpers.verify(GetServerState() === ServerState.RunningWithoutConfig,
+                        `Expected server state=${ServerState.RunningWithoutConfig}, found ${GetServerState()}.`);
+                }
+            }
+        } finally {
+            await restart(JSON.parse(original));
+        }
+    }
+
+    /**
+     * The username lives in auth.db, so it shouldn't be in config.json, even if an older config file has it. */
+    async savedUsernameIsRemovedFromConfigTest() {
+        const raw = this.#readRawConfig();
+        raw.authentication = { ...raw.authentication, authUsername : 'StaleUser' };
+        fs.writeFileSync(TestBase.testConfig, JSON.stringify(raw));
+        await this.suspend();
+        await this.resume();
+
+        const config = await this.#getConfig();
+        config.autoOpen.value = !config.autoOpen.value;
+        const result = await this.#setConfig(config);
+        this.#verifySetConfigResponse(result, ServerConfigState.Valid, 'autoOpen with a saved username');
+
+        const saved = this.#readRawConfig();
+        TestHelpers.verify(saved.features?.autoOpen === config.autoOpen.value,
+            `Expected config file features.autoOpen=${config.autoOpen.value}, found ${saved.features?.autoOpen}.`);
+        TestHelpers.verify(!Object.prototype.hasOwnProperty.call(saved.authentication ?? {}, 'authUsername')
+            && !Object.prototype.hasOwnProperty.call(saved, 'authUsername'),
+        `Expected the username to be removed from the config file, found ${JSON.stringify(saved)}.`);
     }
 }

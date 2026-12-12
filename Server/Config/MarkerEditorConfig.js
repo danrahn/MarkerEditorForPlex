@@ -234,9 +234,10 @@ class MarkerEditorConfig extends ConfigBase {
         this.#getPathMappings();
 
         // We only need the data path if BIF-based preview thumbnails are enabled,
-        // so don't fail if we're not using them.
-        if (this.#features.previewThumbnails && !this.#features.preciseThumbnails) {
-            this.#validateDataPath(this.#dataPath);
+        // so don't fail if we're not using them. Like the database path, a bad data path marks the
+        // config as invalid instead of throwing, even in tests.
+        if (this.#features.previewThumbnails.value() && !this.#features.preciseThumbnails.value()) {
+            this.#validateDataPath(this.#dataPath, true /*allowInvalid*/);
         }
 
         const packagePath = join(AssetRoot(), 'package.json');
@@ -854,8 +855,9 @@ class MarkerEditorConfig extends ConfigBase {
                 setting.setValid(existsSync(setting.value()), `Pfx path does not exist`);
                 return setting.setUnchanged(setting.value() === this.#ssl.pfxPath.value());
             case ServerSettings.PfxPassphrase:
+                // An empty passphrase means "keep the saved one", which validateConfig handles without calling this.
                 setting.setValid(setting.value()?.length > 0);
-                return setting;
+                return setting.setUnchanged(setting.value() === this.#ssl.pfxPassphrase.value());
             case ServerSettings.PemCert:
                 setting.setValid(existsSync(setting.value()), `Pem path does not exist`);
                 return setting.setUnchanged(setting.value() === this.#ssl.pemCert.value());
@@ -954,14 +956,15 @@ class MarkerEditorConfig extends ConfigBase {
 
     /**
      * Ensure the given data path exists and looks like the Plex data directory.
-     * @param {Setting<string>} setting */
-    #validateDataPath(setting) {
+     * @param {Setting<string>} setting
+     * @param {boolean} [allowInvalid] Whether to mark the setting as invalid instead of throwing. */
+    #validateDataPath(setting, allowInvalid=this.#allowInvalid) {
         // In addition to the folder itself existing, make sure it also looks like
         // the data directory.
         setting.setUnchanged(setting.value() === this.metadataPath());
         const stats = statSync(setting.value(), { throwIfNoEntry : false });
         if (!stats || !stats.isDirectory()) {
-            if (this.#allowInvalid) {
+            if (allowInvalid) {
                 setting.setValid(false, `Given path is not a directory.`);
                 this.#configState = ServerConfigState.Invalid;
                 return setting;
@@ -972,7 +975,7 @@ class MarkerEditorConfig extends ConfigBase {
 
         if (!existsSync(join(setting.value(), 'Media', 'localhost'))
             && !existsSync(join(setting.value(), 'Plug-in Support', 'Databases'))) {
-            if (this.#allowInvalid) {
+            if (allowInvalid) {
                 setting.setValid(false, `Found a directory, but it doesn't look like the Plex data directory`);
                 // TODO: If an invalid value is entered, reverted, and then never committed, we'll be stuck in
                 // an invalid state even though it _is_ valid.
