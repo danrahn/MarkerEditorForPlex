@@ -775,11 +775,22 @@ class ThumbnailMarkerEdit extends MarkerEdit {
     /**
      * @param {KeyboardEvent} e */
     #thumbnailTimeInputShortcutHandler(e) {
+        if (e.shiftKey || ctrlOrMeta(e) || e.altKey) {
+            return;
+        }
+
         switch (e.key) {
-            case 't':
+            case 't': {
+                const isStart = e.target.classList.contains('timeInputStart');
+                if ((isStart ? this.startInput() : this.endInput()).inTextReference()) {
+                    // 't' is just a character when we're in the middle of an expression.
+                    return;
+                }
+
                 e.preventDefault();
                 this.#thumbnails.toggleThumbnails();
                 break;
+            }
             default:
                 break;
         }

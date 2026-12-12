@@ -517,4 +517,37 @@ describe('MarkerEdit repeated confirmation', () => {
         expect(hiddenThumbnails()).toEqual([...markerRow().querySelectorAll('.inputThumb')]);
         expect(hiddenThumbnails().length).toBe(2);
     });
+
+    /** Press 't' in the start time input of the current session. */
+    const pressT = (modifiers={}) => {
+        const event = new KeyboardEvent('keydown', { key : 't', bubbles : true, cancelable : true, ...modifiers });
+        timeInput(false /*end*/).dispatchEvent(event);
+        return event;
+    };
+
+    it('edit (thumbnails): "t" can be typed in a text reference', async () => {
+        createTable('thumbnails');
+        startSession('edit', 'thumbnails');
+        const input = timeInput(false /*end*/);
+        input.value = '=Ch(In';
+        input.setSelectionRange(input.value.length, input.value.length);
+        slideUp.mockClear();
+        expect(pressT().defaultPrevented).toBe(false);
+        await flush();
+        expect(hiddenThumbnails()).toEqual([]);
+    });
+
+    it.each(['metaKey', 'ctrlKey', 'altKey', 'shiftKey'])('edit (thumbnails): ignores "t" when %s is pressed', async modifier => {
+        createTable('thumbnails');
+        startSession('edit', 'thumbnails');
+        slideUp.mockClear();
+        pressT({ [modifier] : true });
+        await flush();
+        expect(hiddenThumbnails()).toEqual([]);
+
+        // But still works without modifiers.
+        pressT();
+        await flush();
+        expect(hiddenThumbnails().length).toBe(2);
+    });
 });
