@@ -64,7 +64,7 @@ class ConsoleLog {
         ['#00CC00', '#00AA00', '#AAA', '#888'],
         ['#c661e8', '#c661e8', 'inherit', 'inherit'],
         ['blue', '#88C', 'inherit', 'inherit'],
-        ['E50', '#C40', 'inherit', 'inherit'],
+        ['#E50', '#C40', 'inherit', 'inherit'],
         ['inherit', 'inherit', 'inherit', 'inherit'],
         ['inherit; font-size: 2em', 'inherit; font-size: 2em', '#800; font-size: 2em', '#C33; font-size: 2em'],
     ];
@@ -576,7 +576,7 @@ class ContextualLog extends ConsoleLog {
      * @param {...any} format The arguments for {@linkcode text} */
     formattedText(level, text, ...format) {
         if (this.#prefix) {
-            text = `${this.#prefix}${this.#formattedPrefix}: ${text}`;
+            text = `${this.#formattedPrefix} - ${text}`;
         }
 
         super.log('', text, false /*freeze*/, level, true /*textOnly*/, ...format);
