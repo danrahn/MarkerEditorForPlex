@@ -3,6 +3,7 @@ import TestHelpers from '../TestHelpers.js';
 
 import { ConsoleLog } from '../../Shared/ConsoleLog.js';
 
+import { BulkMarkerResolveType, MarkerConflictResolution } from '../../Shared/PlexTypes.js';
 import { GetServerState, ServerState } from '../../Server/ServerState.js';
 import { MarkerCache, MarkerCacheManager } from '../../Server/MarkerCacheManager.js';
 import { MarkerBackupManager } from '../../Server/MarkerBackupManager.js';
@@ -12,6 +13,8 @@ import { PostCommands } from '../../Shared/PostCommands.js';
 import { ServerConfigState } from '../../Shared/ServerConfig.js';
 
 import { readFileSync } from 'fs';
+
+/** @typedef {!import('../../Shared/PlexTypes').MarkerAction} MarkerAction */
 
 /**
  * Tests for MarkerCacheManager. The cache is built at server startup when extendedMarkerStats is enabled,
@@ -29,6 +32,10 @@ export default class MarkerCacheManagerTest extends TestBase {
             this.addMarkerUpdatesCache,
             this.deleteMarkerUpdatesCache,
             this.editMarkerLeavesCountsUnchanged,
+            this.editMarkerUpdatesCachedMarker,
+            this.shiftMarkersUpdatesCachedMarkers,
+            this.bulkAddMergeUpdatesCachedMarkers,
+            this.restoreMergeUpdatesCachedMarkers,
             this.getTopLevelStatsReturnsBreakdownForShow,
             this.getTopLevelStatsReturnsBreakdownForMovie,
             this.getTopLevelStatsReturnsFalseForUnknownId,
@@ -188,6 +195,104 @@ export default class MarkerCacheManagerTest extends TestBase {
             .totalMarkers();
         TestHelpers.verify(afterTotal === beforeTotal,
             `Expected Show1 marker count to remain ${beforeTotal} after edit, found ${afterTotal}.`);
+    }
+
+    /**
+     * Editing a marker's type and timings should be reflected in the cache, not just the database. */
+    async editMarkerUpdatesCachedMarker() {
+        const show = TestBase.DefaultMetadata.Show1;
+        const marker = show.Season1.Episode2.Marker1;
+        const before = new MarkerBreakdown().initFromRawBreakdown(MarkerCache.getTopLevelStats(show.Id));
+
+        await this.editMarker(marker.Id, marker.Start + 1000, marker.End + 1000, 'credits', false);
+
+        const after = new MarkerBreakdown().initFromRawBreakdown(MarkerCache.getTopLevelStats(show.Id));
+        TestHelpers.verify(after.totalIntros() === before.totalIntros() - 1 && after.totalCredits() === before.totalCredits() + 1,
+            `Expected an intro to become a credits marker in Show1's stats, ` +
+            `went from ${JSON.stringify(before.data())} to ${JSON.stringify(after.data())}.`);
+        this.#verifyCacheMatchesDatabase(show, 'editing a marker');
+    }
+
+    /**
+     * Shifting markers should update their cached timings. */
+    async shiftMarkersUpdatesCachedMarkers() {
+        const show = TestBase.DefaultMetadata.Show3;
+        await this.send(PostCommands.ShiftMarkers, {
+            id : show.Season1.Episode2.Id,
+            startShift : 1000,
+            endShift : 1000,
+            applyTo : MarkerEnum.All,
+            force : 1,
+        });
+
+        this.#verifyCacheMatchesDatabase(show, 'shifting markers');
+    }
+
+    /**
+     * Bulk adding markers that are merged into existing markers should update the existing markers' cached timings. */
+    async bulkAddMergeUpdatesCachedMarkers() {
+        const show = TestBase.DefaultMetadata.Show3;
+        await this.send(PostCommands.BulkAdd, {
+            id : show.Season1.Id,
+            start : 10000,
+            end : 20000,
+            type : 'intro',
+            resolveType : BulkMarkerResolveType.Merge,
+            ignored : '',
+        });
+
+        this.#verifyCacheMatchesDatabase(show, 'bulk adding with merge');
+    }
+
+    /**
+     * Restoring a purged credits marker that's merged into an existing intro marker turns the intro marker into a
+     * credits marker, which should be reflected in the cache. */
+    async restoreMergeUpdatesCachedMarkers() {
+        const show = TestBase.DefaultMetadata.Show1;
+        const episodeId = show.Season1.Episode1.Id;
+        const purged = await this.addMarker(episodeId, 10000, 30000, 'credits');
+        this.testDb.run(`DELETE FROM taggings WHERE id=?;`, [purged.id]);
+        await this.send(PostCommands.ServerReload);
+        const existing = await this.addMarker(episodeId, 25000, 50000, 'intro');
+
+        const result = await this.sendBody(PostCommands.RestorePurges, {
+            restoreInfo : JSON.stringify({ restoreIds : [purged.id], redeleteIds : [] }),
+            sectionId : 1,
+            resolveType : MarkerConflictResolution.Merge,
+        });
+
+        const modified = result.modifiedMarkers[episodeId]?.find(m => m.id === existing.id);
+        TestHelpers.verify(modified?.markerType === 'credits',
+            `Expected existing marker ${existing.id} to be merged into a credits marker, found ${JSON.stringify(result)}.`);
+        this.#verifyCacheMatchesDatabase(show, 'restoring a purged marker with merge');
+    }
+
+    /**
+     * Verify that the cached stats and marker timings for the given show match what we'd get by rebuilding
+     * the cache from the database.
+     * @param {object} show The show, from TestBase.DefaultMetadata
+     * @param {string} step */
+    #verifyCacheMatchesDatabase(show, step) {
+        /** @type {MarkerAction[]} */
+        const items = [];
+        for (const [seasonKey, season] of Object.entries(show)) {
+            if (!seasonKey.startsWith('Season')) continue;
+            for (const [episodeKey, episode] of Object.entries(season)) {
+                if (!episodeKey.startsWith('Episode')) continue;
+                items.push({ parent_id : episode.Id, season_id : season.Id, show_id : show.Id, section_id : 1 });
+            }
+        }
+
+        const snapshot = () => JSON.stringify({
+            stats : MarkerCache.getTreeStats(show.Id),
+            timings : MarkerCache.existingMarkerMapFromDeletes(items),
+        });
+
+        const cached = snapshot();
+        MarkerCache.reinitialize();
+        const rebuilt = snapshot();
+        TestHelpers.verify(cached === rebuilt,
+            `Expected the marker cache to match the database after ${step}.\nCached:  ${cached}\nRebuilt: ${rebuilt}`);
     }
 
     /**

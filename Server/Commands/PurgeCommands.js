@@ -77,11 +77,10 @@ function restoreMarkers(restoreInfo, sectionId, resolveType) {
         (newMarkerMap[restoredMarker.parent_id] ??= []).push(new MarkerData(restoredMarker));
     }
 
-    // TODO: If cache is ever broken down by intros/credits, we'll need
-    //       to integrate with MarkerCache for edited markers here.
     /** @type {MarkerDataMap} */
     const modMarkerMap = {};
     for (const modMarker of modifiedMarkers) {
+        MarkerCache?.updateMarkerInCache(modMarker.id, modMarker.markerType, modMarker.start, modMarker.end);
         (modMarkerMap[modMarker.parentId] ??= []).push(modMarker);
     }
 

@@ -341,6 +341,31 @@ class MarkerCacheManager {
     }
 
     /**
+     * Update the type and timings of a cached marker after it was edited in the database.
+     * @param {number} markerId
+     * @param {string} markerType
+     * @param {number} start
+     * @param {number} end */
+    updateMarkerInCache(markerId, markerType, start, end) {
+        const markerData = this.#allMarkers[markerId];
+        if (!markerData) {
+            // Can happen if someone else added the marker after the section was last synced. The next sync will add it.
+            Log.verbose(`Marker ${markerId} isn't in our cache, not updating it.`);
+            return;
+        }
+
+        if (markerData.marker_type !== markerType) {
+            const baseItem = this.#drillDown(markerData);
+            baseItem.remove(markerData);
+            markerData.marker_type = markerType;
+            baseItem.add(markerData);
+        }
+
+        markerData.start = start;
+        markerData.end = end;
+    }
+
+    /**
      * Retrieve {@link MarkerBreakdown} statistics for the given library section.
      * @param {number} sectionId The library section to iterate over.
      * @returns {MarkerBreakdown|false} */

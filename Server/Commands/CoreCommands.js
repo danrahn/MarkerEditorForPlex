@@ -117,6 +117,10 @@ function bulkAddPostProcess(addResult, previousMarkers) {
         });
     }
 
+    for (const edit of edits) {
+        MarkerCache?.updateMarkerInCache(edit.id, edit.markerType, edit.start, edit.end);
+    }
+
     for (const deleted of deletes) {
         MarkerCache?.removeMarkerFromCache(deleted.id);
         // TODO: Remove LegacyMarkerBreakdown. Forcing full marker enumeration makes things much easier,
@@ -261,6 +265,7 @@ function editMarker(markerType, markerId, startMs, endMs, final) {
 
     const newMarkerRaw = PlexQueries.getSingleMarker(markerId);
     const newMarker = new MarkerData(newMarkerRaw);
+    MarkerCache?.updateMarkerInCache(markerId, newMarkerRaw.marker_type, newMarkerRaw.start, newMarkerRaw.end);
     const oldStart = currentMarker.start;
     const oldEnd = currentMarker.end;
     BackupManager.recordEdits([newMarker], { [newMarker.id] : { start : oldStart, end : oldEnd } });
@@ -407,6 +412,7 @@ function shiftMarkers(metadataId, startShift, endShift, applyTo, applyType, igno
         }
 
         const nonRaw = new MarkerData(marker);
+        MarkerCache?.updateMarkerInCache(marker.id, marker.marker_type, marker.start, marker.end);
         markerData.push(nonRaw);
     }
 
