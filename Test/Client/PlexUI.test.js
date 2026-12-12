@@ -387,3 +387,64 @@ describe('PlexUI overlapping library changes', () => {
         expect(clientSettings.setLastSection).toHaveBeenCalledTimes(1);
     });
 });
+
+describe('PlexUI global shortcuts', () => {
+    beforeEach(async () => {
+        await loadPlexUIModule();
+        // jsdom has no layout, so pretend the search box is visible.
+        Object.defineProperty(searchBox(), 'offsetParent', { get : () => document.body });
+        new PlexUIManager();
+    });
+
+    /**
+     * Add the given element to the page, focus it, and press '/' in it.
+     * @param {HTMLElement} element */
+    function slashIn(element) {
+        document.body.appendChild(element);
+        element.focus();
+        element.dispatchEvent(new KeyboardEvent('keyup', { key : '/', bubbles : true }));
+        return element;
+    }
+
+    /** @param {string} type */
+    function input(type) {
+        const element = document.createElement('input');
+        element.type = type;
+        return element;
+    }
+
+    it('focuses the search box when pressing / outside of an input', () => {
+        const button = slashIn(document.createElement('button'));
+        expect(document.activeElement).not.toBe(button);
+        expect(document.activeElement).toBe(searchBox());
+    });
+
+    it('focuses the search box when pressing / on a checkbox', () => {
+        slashIn(input('checkbox'));
+        expect(document.activeElement).toBe(searchBox());
+    });
+
+    for (const type of ['text', 'password', 'number', 'search', 'url']) {
+        it(`does not steal focus from a ${type} input when typing /`, () => {
+            const element = slashIn(input(type));
+            expect(document.activeElement).toBe(element);
+        });
+    }
+
+    it('does not steal focus from a textarea or select when typing /', () => {
+        for (const tag of ['textarea', 'select']) {
+            const element = slashIn(document.createElement(tag));
+            expect(document.activeElement).toBe(element);
+        }
+    });
+
+    it('does not steal focus from a contentEditable element when typing /', () => {
+        const element = document.createElement('div');
+        element.contentEditable = 'true';
+        element.tabIndex = 0;
+        // jsdom doesn't implement isContentEditable.
+        Object.defineProperty(element, 'isContentEditable', { get : () => true });
+        slashIn(element);
+        expect(document.activeElement).toBe(element);
+    });
+});

@@ -31,6 +31,10 @@ const Modifiers = {
 };
 
 /**
+ * INPUT types that don't accept text, so global shortcuts can still apply when they're focused. */
+const NonTextInputTypes = new Set(['button', 'checkbox', 'color', 'file', 'image', 'radio', 'range', 'reset', 'submit']);
+
+/**
  * The singleton UI instance
  * @type {PlexUIManager}
  * @readonly */ // Externally readonly
@@ -133,7 +137,8 @@ class PlexUIManager {
      * @param {KeyboardEvent} e */
     #inInput(e) {
         const tag = e.target.tagName;
-        return tag === 'TEXTAREA' || tag === 'INPUT' && e.target.type === 'text';
+        return tag === 'TEXTAREA' || tag === 'SELECT' || !!e.target.isContentEditable
+            || (tag === 'INPUT' && !NonTextInputTypes.has(e.target.type));
     }
 
     /**
