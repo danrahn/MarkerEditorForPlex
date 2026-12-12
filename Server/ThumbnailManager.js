@@ -167,6 +167,10 @@ class BifThumbnailManager extends ThumbnailManager {
         // Episodes with multiple versions may have multiple BIF files. Grab the newest one.
         const newest = { path : '', mtime : 0, found : 0 };
         for (const row of rows) {
+            if (typeof row.hash !== 'string' || row.hash.length === 0) {
+                continue; // No hash (e.g. the part hasn't been analyzed yet), so no BIF file.
+            }
+
             const bifPath = joinPath(
                 this.#metadataPath,
                 'Media',
@@ -368,6 +372,10 @@ class FfmpegThumbnailManager extends ThumbnailManager {
 
         let bestFile = null;
         for (const entry of rows) {
+            if (typeof entry.file !== 'string' || entry.file.length === 0) {
+                continue; // No file to check.
+            }
+
             const paths = this.#getFilePaths(entry.file);
             for (const file of paths) {
                 if (this.#canReadFile(file)) {

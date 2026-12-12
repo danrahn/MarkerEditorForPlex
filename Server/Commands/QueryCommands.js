@@ -139,7 +139,7 @@ function getEpisodes(metadataId) {
     rows.forEach(rawEpisode => {
         const episode = new EpisodeData(rawEpisode);
         if (useThumbnails) {
-            episode.hasThumbnails = Thumbnails.hasThumbnails(episode.metadataId);
+            episode.hasThumbnails = hasThumbnailsSafe(episode.metadataId);
         }
 
         episodes.push(episode);
@@ -160,7 +160,20 @@ function getShowEpisodes(metadataId) {
  * Only applicable to episode and movie ids.
  * @param {number} metadataId */
 function checkForThumbs(metadataId) {
-    return { hasThumbnails : Thumbnails.hasThumbnails(metadataId) };
+    return { hasThumbnails : hasThumbnailsSafe(metadataId) };
+}
+
+/**
+ * Check whether the given item has thumbnails, treating any failure as "no thumbnails"
+ * so a problem with one item's thumbnails doesn't fail the entire request.
+ * @param {number} metadataId */
+function hasThumbnailsSafe(metadataId) {
+    try {
+        return Thumbnails.hasThumbnails(metadataId);
+    } catch (err) {
+        Log.warn(err.message, `Failed to check for thumbnails for ${metadataId}`);
+        return false;
+    }
 }
 
 /**

@@ -7,6 +7,7 @@ import TestBase from '../TestBase.js';
 import TestHelpers from '../TestHelpers.js';
 import { TestLog } from '../TestRunner.js';
 
+import { PostCommands } from '../../Shared/PostCommands.js';
 import { testFfmpeg } from '../../Server/RuntimeChecks.js';
 import { Thumbnails } from '../../Server/ThumbnailManager.js';
 
@@ -20,6 +21,9 @@ export default class ThumbnailTest extends TestBase {
     /** Temporary directory holding test media.
      * @type {string} */
     #dir;
+
+    /** Hash of the BIF file used by missingBifHashDoesNotBreakEpisodes. */
+    static #episodeHash = '13579bdf02468ace';
 
     /** The movie used for most tests. Its only media_item is 12. */
     static #movieId = TestBase.DefaultMetadata.Movie1.Id;
@@ -35,6 +39,8 @@ export default class ThumbnailTest extends TestBase {
             this.renamedFileFoundAgain,
             this.generationDoesNotBlockServer,
             this.regeneratedBifFoundAgain,
+            this.missingBifHashDoesNotBreakEpisodes,
+            this.missingFileDoesNotBreakThumbnailCheck,
         ];
     }
 
@@ -65,7 +71,8 @@ export default class ThumbnailTest extends TestBase {
 
     testMethodTeardown() {
         this.testDb.exec(`
-            DELETE FROM media_parts WHERE media_item_id IN (12, 13, 14);
+            DELETE FROM media_parts WHERE media_item_id IN (12, 13, 14) OR hash='${ThumbnailTest.#episodeHash}';
+            UPDATE media_parts SET hash=NULL;
             UPDATE media_items SET duration=600000 WHERE id IN (12, 13, 14);`);
 
         // Some tests use a different config. The server rereads it when resuming for the next test.
@@ -201,6 +208,50 @@ export default class ThumbnailTest extends TestBase {
         this.testDb.run('UPDATE media_parts SET hash=? WHERE media_item_id=?;', [newHash, ThumbnailTest.#mediaItemId]);
         thumb = await this.#getThumbnail(2000);
         TestHelpers.verify(thumb.toString() === 'NEW1', `Expected the thumbnail from the regenerated BIF file, found "${thumb}".`);
+    }
+
+    /**
+     * A media part without a hash (e.g. one Plex hasn't analyzed yet) shouldn't prevent us from checking the item's
+     * other parts, and shouldn't make the entire season's episode list fail to load. */
+    async missingBifHashDoesNotBreakEpisodes() {
+        const dataPath = join(this.#dir, 'PlexData');
+        mkdirSync(join(dataPath, 'Media', 'localhost'), { recursive : true });
+        await this.suspend();
+        this.createConfig({ dataPath : dataPath, features : { previewThumbnails : true, preciseThumbnails : false } });
+        await this.resume();
+
+        // Show1 S01E01 has media_items 1 and 2, and S01E02 has 3 and 4. Existing parts have NULL hashes.
+        const season = TestBase.DefaultMetadata.Show1.Season1;
+        this.#makeBif(dataPath, ThumbnailTest.#episodeHash, 'EP');
+        this.testDb.run('INSERT INTO media_parts (media_item_id, hash) VALUES (2, ?);', [ThumbnailTest.#episodeHash]);
+        this.testDb.run(`UPDATE media_parts SET hash='' WHERE media_item_id=3;`);
+
+        const episodes = await this.send(PostCommands.GetEpisodes, { id : season.Id });
+        TestHelpers.verify(episodes instanceof Array && episodes.length === 3,
+            `Expected get_episodes to return 3 episodes, found ${JSON.stringify(episodes)}.`);
+        const expected = { [season.Episode1.Id] : true, [season.Episode2.Id] : false, [season.Episode3.Id] : false };
+        for (const episode of episodes) {
+            TestHelpers.verify(episode.hasThumbnails === expected[episode.metadataId],
+                `Expected hasThumbnails=${expected[episode.metadataId]} for ${episode.metadataId}, found ${episode.hasThumbnails}.`);
+        }
+    }
+
+    /**
+     * A media part without a file path shouldn't prevent us from checking the item's other parts. */
+    async missingFileDoesNotBreakThumbnailCheck() {
+        if (this.#skip()) {
+            return;
+        }
+
+        await this.suspend();
+        this.createConfig({
+            features : { previewThumbnails : true, preciseThumbnails : true },
+            pathMappings : [{ from : '/notARealPath', to : join(this.#dir, 'notARealPath') }] });
+        await this.resume();
+
+        this.testDb.run('INSERT INTO media_parts (media_item_id, file, size) VALUES (?, NULL, 2000);', [ThumbnailTest.#mediaItemId]);
+        this.#setFile(join(this.#dir, 'red.mp4'), 4000);
+        await this.#verifyHasThumbs(true);
     }
 
     /**
