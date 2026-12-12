@@ -150,11 +150,21 @@ export class DatabaseImportExport {
         }
 
         const db = SqliteDatabase.OpenDatabase(backupFullPath, true /*allowCreate*/);
+        let exported = false;
         try {
             DatabaseImportExport.#writeExport(db, sectionId);
+            exported = true;
         } finally {
             // Make sure we don't hold on to the file, even if the export failed.
             db.close();
+            if (!exported) {
+                // Don't leave a partial export behind. Not a big deal if we can't though.
+                try {
+                    rmSync(backupFullPath, { force : true });
+                } catch (err) {
+                    Log.warn(err.message, `Unable to clean up partial marker export`);
+                }
+            }
         }
 
         const stats = statSync(backupFullPath);

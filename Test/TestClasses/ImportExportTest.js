@@ -67,6 +67,7 @@ class ImportExportTest extends TestBase {
             this.exportSectionNames,
             this.canceledExportClosesFile,
             this.failedExportClosesDatabase,
+            this.failedExportRemovesPartialFile,
         ];
     }
 
@@ -874,6 +875,40 @@ class ImportExportTest extends TestBase {
 
         TestHelpers.verify(actualError === expectedError, `Expected the export to fail with the original error, found ${actualError}.`);
         TestHelpers.verify(closed, `Expected a failed export to close the exported database.`);
+    }
+
+    /**
+     * Failing partway through an export shouldn't leave a partial export file on disk. */
+    failedExportRemovesPartialFile() {
+        const { OpenDatabase } = SqliteDatabase;
+        const { exec } = TransactionBuilder.prototype;
+        let exportPath;
+        SqliteDatabase.OpenDatabase = (path, ...args) => {
+            exportPath = path;
+            return OpenDatabase(path, ...args);
+        };
+
+        const expectedError = new Error('Simulated export failure');
+        TransactionBuilder.prototype.exec = () => { throw expectedError; };
+
+        let actualError;
+        try {
+            DatabaseImportExport.exportDatabase(null /*response*/, 2 /*sectionId*/);
+        } catch (err) {
+            actualError = err;
+        } finally {
+            SqliteDatabase.OpenDatabase = OpenDatabase;
+            TransactionBuilder.prototype.exec = exec;
+        }
+
+        const leftover = exportPath && existsSync(exportPath);
+        if (leftover) {
+            rmSync(exportPath, { force : true });
+        }
+
+        TestHelpers.verify(actualError === expectedError, `Expected the export to fail with the original error, found ${actualError}.`);
+        TestHelpers.verify(exportPath, `Expected the export to open an export database.`);
+        TestHelpers.verify(!leftover, `Expected a failed export to remove the partial export file, found ${exportPath}.`);
     }
 
     /**
