@@ -59,8 +59,10 @@ class DetachedModeManager {
     /** Tracks whether the user explicitly requested preview data in the current overlay session. */
     #previewRequested = false;
 
-    /** @type {boolean} */
-    #undoInProgress = false;
+    /**
+     * Whether a start, commit, discard, or undo request is in flight. Only one can run at a time.
+     * @type {boolean} */
+    #actionInProgress = false;
 
     /** Whether changes were undone in this page session. Marker tables don't reflect undos until the page is reloaded. */
     #hasUndoneChanges = false;
@@ -635,16 +637,9 @@ class DetachedModeManager {
      * @param {DetachedPendingChange} change
      * @param {HTMLElement} button */
     async #undoPendingChange(change, button) {
-        if (this.#undoInProgress) {
-            return;
-        }
-
-        this.#undoInProgress = true;
-        button.classList.add('disabled');
-        ButtonCreator.setText(button, 'Undoing...');
-        ButtonCreator.setIcon(button, Icons.Loading, ThemeColors.Primary);
-
-        try {
+        await this.#runAction(button, async () => {
+            ButtonCreator.setText(button, 'Undoing...');
+            ButtonCreator.setIcon(button, Icons.Loading, ThemeColors.Primary);
             try {
                 await ServerCommands.detachedUndoChange(change.markerId);
             } catch (err) {
@@ -661,8 +656,38 @@ class DetachedModeManager {
             // succeeded, so a failure here must not be reported (and potentially retried) as a failed undo.
             await this.#refreshOverlay(this.#previewRequested,
                 `The pending change for marker ${change.markerId} was undone, but the updated changes could not be retrieved.`);
+        });
+    }
+
+    /**
+     * Run the given start/commit/discard/undo action, unless another one is already in flight. Overlapping requests
+     * would at best fail after the first one succeeds, and replace its result with a misleading error.
+     * The overlay's actions are disabled while the request runs. They aren't re-enabled afterwards, since
+     * every outcome replaces the overlay (with a reload prompt, an error, or an updated overlay).
+     * @param {HTMLElement} button The button that triggered the action.
+     * @param {() => Promise<void>} action */
+    async #runAction(button, action) {
+        if (this.#actionInProgress) {
+            return;
+        }
+
+        this.#actionInProgress = true;
+        button.classList.add('disabled');
+        const overlayBody = button.closest('.detachedModeOverlayContainer');
+        for (const control of overlayBody?.querySelectorAll('.detachedModeAction, .detachedPendingUndoButton') ?? []) {
+            if (control.id !== 'backDetachedButton') {
+                control.classList.add('disabled');
+            }
+        }
+
+        for (const select of overlayBody?.querySelectorAll('select') ?? []) {
+            select.disabled = true;
+        }
+
+        try {
+            await action();
         } finally {
-            this.#undoInProgress = false;
+            this.#actionInProgress = false;
         }
     }
 
@@ -730,16 +755,18 @@ class DetachedModeManager {
      * @param {Event} _e
      * @param {HTMLDivElement} btn */
     async #startDetached(_e, btn) {
-        try {
-            ButtonCreator.setIcon(btn, Icons.Loading, ThemeColors.Primary);
-            await ServerCommands.detachedStart();
-            this.#successfulAction(btn, Icons.Settings, ThemeColors.Primary,
-                'Detached mode started.',
-                'Reload to continue editing with staged changes enabled.');
-        } catch (err) {
-            this.#failedAction(btn, Icons.Settings, ThemeColors.Primary, err,
-                'Failed to start detached mode.');
-        }
+        await this.#runAction(btn, async () => {
+            try {
+                ButtonCreator.setIcon(btn, Icons.Loading, ThemeColors.Primary);
+                await ServerCommands.detachedStart();
+                this.#successfulAction(btn, Icons.Settings, ThemeColors.Primary,
+                    'Detached mode started.',
+                    'Reload to continue editing with staged changes enabled.');
+            } catch (err) {
+                this.#failedAction(btn, Icons.Settings, ThemeColors.Primary, err,
+                    'Failed to start detached mode.');
+            }
+        });
     }
 
     /**
@@ -749,16 +776,18 @@ class DetachedModeManager {
     async #startCommit(_e, btn) {
         const hasChanges = (this.#preview || this.#nonInvasivePreview) ? this.#pendingChangeCount() > 0 : true;
         const commitColor = hasChanges ? ThemeColors.Green : ThemeColors.Primary;
-        try {
-            ButtonCreator.setIcon(btn, Icons.Loading, commitColor);
-            await ServerCommands.detachedCommit(this.#resolution);
-            this.#successfulAction(btn, Icons.Confirm, ThemeColors.Green,
-                'Detached changes were committed.',
-                'Reload to continue editing against live data.');
-        } catch (err) {
-            this.#failedAction(btn, Icons.Confirm, commitColor, err,
-                'Failed to commit detached changes.');
-        }
+        await this.#runAction(btn, async () => {
+            try {
+                ButtonCreator.setIcon(btn, Icons.Loading, commitColor);
+                await ServerCommands.detachedCommit(this.#resolution);
+                this.#successfulAction(btn, Icons.Confirm, ThemeColors.Green,
+                    'Detached changes were committed.',
+                    'Reload to continue editing against live data.');
+            } catch (err) {
+                this.#failedAction(btn, Icons.Confirm, commitColor, err,
+                    'Failed to commit detached changes.');
+            }
+        });
     }
 
     /**
@@ -766,6 +795,10 @@ class DetachedModeManager {
      * @param {Event} _e
      * @param {HTMLDivElement} btn */
     async #startDiscard(_e, btn) {
+        if (this.#actionInProgress) {
+            return;
+        }
+
         // Discarding can throw away a lot of work, and can't be undone. Unless
         // we know there's nothing to lose, make the user confirm with a second click.
         const hasKnownPending = !!(this.#preview || this.#nonInvasivePreview);
@@ -778,16 +811,18 @@ class DetachedModeManager {
         }
 
         this.#discardArmed = false;
-        try {
-            ButtonCreator.setIcon(btn, Icons.Loading, ThemeColors.Red);
-            await ServerCommands.detachedDiscard();
-            this.#successfulAction(btn, Icons.Delete, ThemeColors.Red,
-                'Detached changes were discarded.',
-                'Reload to continue editing against live data.');
-        } catch (err) {
-            this.#failedAction(btn, Icons.Delete, ThemeColors.Red, err,
-                'Failed to discard detached changes.');
-        }
+        await this.#runAction(btn, async () => {
+            try {
+                ButtonCreator.setIcon(btn, Icons.Loading, ThemeColors.Red);
+                await ServerCommands.detachedDiscard();
+                this.#successfulAction(btn, Icons.Delete, ThemeColors.Red,
+                    'Detached changes were discarded.',
+                    'Reload to continue editing against live data.');
+            } catch (err) {
+                this.#failedAction(btn, Icons.Delete, ThemeColors.Red, err,
+                    'Failed to discard detached changes.');
+            }
+        });
     }
 
     /**

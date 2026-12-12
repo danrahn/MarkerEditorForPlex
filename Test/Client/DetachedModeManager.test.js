@@ -16,6 +16,7 @@ const detachedCommitPreview = vi.fn();
 const detachedUndoChange = vi.fn();
 const detachedCommit = vi.fn();
 const detachedDiscard = vi.fn();
+const detachedStart = vi.fn();
 let overlayBuild;
 let overlayReplace;
 
@@ -26,6 +27,7 @@ async function loadModule() {
     detachedUndoChange.mockReset();
     detachedCommit.mockReset();
     detachedDiscard.mockReset();
+    detachedStart.mockReset();
     overlayBuild = vi.fn().mockResolvedValue(undefined);
     overlayReplace = vi.fn();
     detachedStatus.mockResolvedValue({ active : false, mode : 'live', forkDatabasePath : null });
@@ -35,12 +37,12 @@ async function loadModule() {
 
     vi.doMock('../../Client/Script/Commands.js', () => ({
         ServerCommands : {
-            detachedStatus : detachedStatus,
-            detachedCommitPreview : detachedCommitPreview,
-            detachedStart : vi.fn(),
-            detachedDiscard : detachedDiscard,
-            detachedCommit : detachedCommit,
-            detachedUndoChange : detachedUndoChange,
+            detachedStatus,
+            detachedCommitPreview,
+            detachedStart,
+            detachedDiscard,
+            detachedCommit,
+            detachedUndoChange,
         },
     }));
 
@@ -209,6 +211,26 @@ describe('DetachedModeManager (singleton lifecycle)', () => {
         const previewCalls = detachedCommitPreview.mock.calls;
         expect(previewCalls.length).toBeGreaterThan(0);
         expect(previewCalls[0][0]).toBe(false);
+    });
+
+    it('only sends one start request when Enter Detached Mode is clicked twice', async () => {
+        let resolveStart;
+        detachedStart.mockReturnValue(new Promise(resolve => { resolveStart = resolve; }));
+
+        DetachedModeManager.CreateInstance();
+        await new Promise(resolve => { setTimeout(resolve, 0); });
+        const { DetachedMode : liveBinding } = await import('../../Client/Script/DetachedModeManager.js');
+        await liveBinding.showOverlay();
+
+        const content = overlayBuild.mock.calls.at(-1)[1];
+        const enter = content.querySelector('#enterDetachedButton');
+        enter.click();
+        expect(enter.classList.contains('disabled')).toBe(true);
+        expect(content.querySelector('#refreshDetachedButton').classList.contains('disabled')).toBe(true);
+        enter.click();
+        await new Promise(resolve => { setTimeout(resolve, 0); });
+        expect(detachedStart).toHaveBeenCalledTimes(1);
+        resolveStart({ active : true });
     });
 
     it('showOverlay does not fetch preview when detached is inactive', async () => {
@@ -413,6 +435,108 @@ describe('DetachedModeManager (overlay)', () => {
         refreshed.querySelector('#discardDetachedButton').click();
         await new Promise(resolve => { setTimeout(resolve, 0); });
         expect(detachedDiscard).not.toHaveBeenCalled();
+    });
+
+    /**
+     * Returns a promise that stays pending until the returned resolve/reject functions are called.
+     * @returns {{ promise: Promise<any>, resolve: (value?: any) => void, reject: (err: any) => void }} */
+    function deferred() {
+        let resolve;
+        let reject;
+        const promise = new Promise((res, rej) => { resolve = res; reject = rej; });
+        return { promise, resolve, reject };
+    }
+
+    it('ignores other actions while a commit is in flight', async () => {
+        detachedCommitPreview.mockResolvedValue(previewWith([pendingAdd]));
+        const commit = deferred();
+        detachedCommit.mockReturnValue(commit.promise);
+        detachedDiscard.mockResolvedValue({ success : true });
+        detachedUndoChange.mockResolvedValue({ markerId : 50, operation : 'add', parentIds : [3] });
+
+        const content = await openOverlay(false /*includePreview*/);
+        const commitButton = content.querySelector('#commitDetachedButton');
+        commitButton.click();
+        expect(detachedCommit).toHaveBeenCalledTimes(1);
+
+        // Everything but Back should look (and act) disabled while the commit runs.
+        expect(commitButton.classList.contains('disabled')).toBe(true);
+        expect(content.querySelector('#discardDetachedButton').classList.contains('disabled')).toBe(true);
+        expect(content.querySelector('#previewDetachedButton').classList.contains('disabled')).toBe(true);
+        expect(content.querySelector('.detachedPendingUndoButton').classList.contains('disabled')).toBe(true);
+        expect(content.querySelector('#backDetachedButton').classList.contains('disabled')).toBe(false);
+
+        // Even if clicks get through (e.g. a double-click), they must not send overlapping requests.
+        commitButton.click();
+        const discard = content.querySelector('#discardDetachedButton');
+        discard.click();
+        discard.click();
+        content.querySelector('.detachedPendingUndoButton').click();
+        await new Promise(resolve => { setTimeout(resolve, 0); });
+
+        expect(detachedCommit).toHaveBeenCalledTimes(1);
+        expect(detachedDiscard).not.toHaveBeenCalled();
+        expect(detachedUndoChange).not.toHaveBeenCalled();
+        expect(discard.textContent).toBe('Discard');
+
+        // Once the commit completes, its success is the only outcome.
+        commit.resolve({ success : true });
+        const { flashBackground } = await import('../../Client/Script/AnimationHelpers.js');
+        await vi.waitFor(() => expect(flashBackground).toHaveBeenCalledTimes(1));
+        const { errorResponseOverlay } = await import('../../Client/Script/ErrorHandling.js');
+        expect(errorResponseOverlay).not.toHaveBeenCalled();
+    });
+
+    it('ignores a commit while a discard is in flight', async () => {
+        detachedCommitPreview.mockResolvedValue(previewWith([]));
+        const discard = deferred();
+        detachedDiscard.mockReturnValue(discard.promise);
+
+        const content = await openOverlay(false /*includePreview*/);
+        content.querySelector('#discardDetachedButton').click();
+        expect(detachedDiscard).toHaveBeenCalledTimes(1);
+
+        content.querySelector('#commitDetachedButton').click();
+        await new Promise(resolve => { setTimeout(resolve, 0); });
+        expect(detachedCommit).not.toHaveBeenCalled();
+        discard.resolve({ success : true });
+    });
+
+    it('ignores a commit while an undo is in flight', async () => {
+        detachedCommitPreview.mockResolvedValue(previewWith([pendingAdd]));
+        const undo = deferred();
+        detachedUndoChange.mockReturnValue(undo.promise);
+
+        const content = await openOverlay(false /*includePreview*/);
+        content.querySelector('.detachedPendingUndoButton').click();
+        expect(detachedUndoChange).toHaveBeenCalledTimes(1);
+        expect(content.querySelector('#commitDetachedButton').classList.contains('disabled')).toBe(true);
+
+        content.querySelector('#commitDetachedButton').click();
+        await new Promise(resolve => { setTimeout(resolve, 0); });
+        expect(detachedCommit).not.toHaveBeenCalled();
+
+        undo.resolve({ markerId : 50, operation : 'add', parentIds : [3] });
+        await vi.waitFor(() => expect(overlayReplace).toHaveBeenCalled());
+    });
+
+    it('allows another commit after a failed one', async () => {
+        detachedCommitPreview.mockResolvedValue(previewWith([pendingAdd]));
+        detachedCommit.mockRejectedValueOnce(new Error('Plex database is busy'));
+
+        const content = await openOverlay(false /*includePreview*/);
+        content.querySelector('#commitDetachedButton').click();
+        const { flashBackground } = await import('../../Client/Script/AnimationHelpers.js');
+        await vi.waitFor(() => expect(flashBackground).toHaveBeenCalledTimes(1));
+
+        // Dismissing the error reopens the overlay, with usable buttons.
+        detachedCommit.mockResolvedValue({ success : true });
+        const { DetachedMode : liveBinding } = await import('../../Client/Script/DetachedModeManager.js');
+        await liveBinding.showOverlay();
+        const reopened = overlayBuild.mock.calls.at(-1)[1];
+        expect(reopened.querySelector('#commitDetachedButton').classList.contains('disabled')).toBe(false);
+        reopened.querySelector('#commitDetachedButton').click();
+        expect(detachedCommit).toHaveBeenCalledTimes(2);
     });
 
     const conflict = {
