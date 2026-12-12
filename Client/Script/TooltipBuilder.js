@@ -26,6 +26,7 @@ export default class TooltipBuilder {
      * Adds each item to the tooltip, without inserting breaks between elements.
      * @param  {...(string|Element)} items */
     addRaw(...items) {
+        this.#invalidateCache();
         for (const item of items) {
             this.#elements.push(item instanceof Element ? item : $text(item));
         }
@@ -45,12 +46,26 @@ export default class TooltipBuilder {
      * @param  {...(string|HTMLElement)} items */
     setRaw(...items) {
         this.#elements.length = 0;
-        this.set(...items);
+        this.#cached = null;
+        this.addRaw(...items);
     }
 
     /**
      * @param {(string|Element)[]} lines */
     addLines(...lines) {
+        this.#invalidateCache();
+        for (const line of lines) {
+            if (this.#elements.length > 0) {
+                this.#elements.push($br());
+            }
+
+            this.#elements.push(line instanceof Element ? line : $text(line));
+        }
+    }
+
+    /**
+     * Clear out the cached tooltip, if any, so the next get() includes new content. */
+    #invalidateCache() {
         if (this.#cached) {
             // We already have a cached value. Subsequent get()'s will steal elements from the
             // previous get() unless we clone the existing elements.
@@ -60,14 +75,6 @@ export default class TooltipBuilder {
             }
 
             this.#cached = null;
-        }
-
-        for (const line of lines) {
-            if (this.#elements.length > 0) {
-                this.#elements.push($br());
-            }
-
-            this.#elements.push(line instanceof Element ? line : $text(line));
         }
     }
 
