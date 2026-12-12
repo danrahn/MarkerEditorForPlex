@@ -13,6 +13,7 @@ import BulkAddTest from './TestClasses/BulkAddTest.js';
 import BulkDeleteTest from './TestClasses/BulkDeleteTest.js';
 import ChapterTest from './TestClasses/ChapterTest.js';
 import ClientTests from './TestClasses/ClientTests.js';
+import CLIHandlerTest from './TestClasses/CLIHandlerTest.js';
 import ConfigBootstrapTest from './TestClasses/ConfigBootstrapTest.js';
 import ConfigTest from './TestClasses/ConfigTest.js';
 import DeleteAllTest from './TestClasses/DeleteAllTest.js';
@@ -93,6 +94,7 @@ class TestRunner {
         AuthTest,
         DeleteAllTest,
         ClientTests,
+        CLIHandlerTest,
         DetachedModeTest,
         ExtraDataTest,
         FileHelpersTest,

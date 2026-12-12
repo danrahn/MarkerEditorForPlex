@@ -102,7 +102,7 @@ export function checkArgs() {
 
     const coi = argsLower.indexOf('--config-override');
     if (coi !== -1) {
-        if (process.argv.length <= coi - 1) {
+        if (process.argv.length <= coi + 1 || process.argv[coi + 1].startsWith('--')) {
             Log.critical('Invalid config override file detected, aborting...');
             // We're very early into boot. Just get out of here.
             process.exit(1);
