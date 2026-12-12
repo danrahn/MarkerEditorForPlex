@@ -39,6 +39,11 @@ class AgnosticPurgeCache {
 
         this.data[key] = value;
     }
+
+    /**
+     * Removes the entry for the given key, if any.
+     * @param {number} key */
+    remove(key) { delete this.data[key]; }
 }
 
 /**

@@ -215,18 +215,18 @@ class PurgeOptions {
             Object.entries(restoreData.modifiedMarkers).forEach(
                 d => modifiedMarkers[d[0]] = d[1].map(m => new MarkerData().setFromJson(m)));
 
-            this.#resetConfirmImg('restoreButton');
+            this.#resetButtonImg('restoreButton', this.#restoreInfo.icon);
             this.#restoreInfo.successFn(newMarkers, deletedMarkers, modifiedMarkers, restoreData.ignoredMarkers);
         } catch (err) {
             errorMessage(err); // For logging
-            this.#resetConfirmImg('restoreButton');
+            this.#resetButtonImg('restoreButton', this.#restoreInfo.icon);
             this.#restoreInfo.failureFn();
         }
     }
 
-    /** Resets the 'confirm' image icon after getting a response from a restore/ignore request. */
-    #resetConfirmImg(className) {
-        ButtonCreator.setIcon($$(`.${className}`, this.#parent), Icons.Confirm, ThemeColors.Green);
+    /** Resets a button's original icon after getting a response from a restore/ignore request. */
+    #resetButtonImg(className, icon) {
+        ButtonCreator.setIcon($$(`.${className}`, this.#parent), icon, ThemeColors.Green);
     }
 
     /** Shows the confirmation buttons after 'Ignore' is clicked. */
@@ -253,17 +253,21 @@ class PurgeOptions {
 
         try {
             await ServerCommands.ignorePurge(purged, readded, PlexClientState.activeSection());
-            this.#resetConfirmImg('ignoreConfirm');
+            this.#resetButtonImg('ignoreConfirm', Icons.Confirm);
             this.#ignoreConfirmInfo.successFn();
         } catch (err) {
             errorMessage(err); // For logging
-            this.#resetConfirmImg('ignoreConfirm');
+            this.#resetButtonImg('ignoreConfirm', Icons.Confirm);
             this.#ignoreConfirmInfo.failureFn();
         }
     }
 
     /** Resets the operation view after the user cancels the ignore operation. */
     #onIgnoreCancel() {
+        // Too late to cancel once the ignore request has been sent. resetViewState
+        // clears the operation flag first, so it still goes through.
+        if (this.#inOperation) { return; }
+
         $$('.restoreButton', this.#parent).classList.remove('hidden');
         $$('.ignoreButton', this.#parent).classList.remove('hidden');
         $$('.ignoreConfirm', this.#parent).classList.add('hidden');
@@ -1144,8 +1148,10 @@ class PurgedMarkerManager {
             return;
         }
 
+        // Capture the section type before the request, since the user can switch libraries while it's in flight.
+        const isMovieSection = PlexClientState.activeSectionType() === SectionType.Movie;
         try {
-            this.#onMarkersFound(await ServerCommands.allPurges(section), dryRun);
+            this.#onMarkersFound(await ServerCommands.allPurges(section), section, isMovieSection, dryRun);
         } catch (err) {
             errorResponseOverlay(`Something went wrong retrieving purged markers. Please try again later.`, err);
         }
@@ -1275,10 +1281,10 @@ class PurgedMarkerManager {
             if (baseItem) {
                 /* eslint-disable padding-line-between-statements */
                 baseItem.removeIfPresent(marker.marker_id);
-                if (baseItem.count <= 0) { delete this.#purgeCache[marker.parent_id]; }
+                if (baseItem.count <= 0) { this.#purgeCache.remove(marker.parent_id); }
                 if (baseItem instanceof PurgedEpisode) {
-                    if (this.#purgeCache.get(marker.season_id).count <= 0) { delete this.#purgeCache[marker.season_id]; }
-                    if (this.#purgeCache.get(marker.show_id).count <= 0) { delete this.#purgeCache[marker.show_id]; }
+                    if (this.#purgeCache.get(marker.season_id)?.count <= 0) { this.#purgeCache.remove(marker.season_id); }
+                    if (this.#purgeCache.get(marker.show_id)?.count <= 0) { this.#purgeCache.remove(marker.show_id); }
                 }
                 /* eslint-enable */
             }
@@ -1395,10 +1401,11 @@ class PurgedMarkerManager {
 
     /**
      * Callback invoked when we successfully queried for purged markers (regardless of whether we found any).
-     * @param {PurgeSection} purgeSection Tree of purged markers in the current library section.
+     * @param {PurgeSection} purgeSection Tree of purged markers in the queried library section.
+     * @param {number} sectionId The library section that was queried, which may no longer be the active section.
+     * @param {boolean} isMovieSection Whether the queried section is a movie library.
      * @param {boolean} dryRun Whether we just want to populate our cache data, not show the purges. */
-    #onMarkersFound(purgeSection, dryRun) {
-        const isMovieSection = PlexClientState.activeSectionType() === SectionType.Movie;
+    #onMarkersFound(purgeSection, sectionId, isMovieSection, dryRun) {
         if (isMovieSection) {
             for (const [movieId, movie] of Object.entries(purgeSection)) {
                 const movieCache = this.#purgeCache.get(movieId);
@@ -1443,13 +1450,14 @@ class PurgedMarkerManager {
             }
         }
 
-        const activeSection = PlexClientState.activeSection();
-        this.#serverPurgeInfo.getOrAdd(activeSection, isMovieSection).status = PurgeCacheStatus.Complete;
-        if (dryRun) {
+        this.#serverPurgeInfo.getOrAdd(sectionId, isMovieSection).status = PurgeCacheStatus.Complete;
+
+        // Don't show purges for a section the user has since navigated away from.
+        if (dryRun || sectionId !== PlexClientState.activeSection()) {
             return;
         }
 
-        new PurgeOverlay(this.#serverPurgeInfo.get(activeSection), activeSection).show();
+        new PurgeOverlay(this.#serverPurgeInfo.get(sectionId), sectionId).show();
     }
 }
 

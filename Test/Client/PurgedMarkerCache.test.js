@@ -149,6 +149,17 @@ describe('AgnosticPurgeCache', () => {
         cache.lazySet(1, b);
         expect(cache.get(1)).toBe(a);
     });
+
+    it('remove clears the key so lazySet can store a new value', () => {
+        const cache = new AgnosticPurgeCache();
+        const a = new PurgedShow(1);
+        const b = new PurgedShow(1);
+        cache.lazySet(1, a);
+        cache.remove(1);
+        expect(cache.get(1)).toBeUndefined();
+        cache.lazySet(1, b);
+        expect(cache.get(1)).toBe(b);
+    });
 });
 
 describe('PurgeCacheStatus', () => {
