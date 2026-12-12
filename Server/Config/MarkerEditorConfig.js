@@ -160,9 +160,6 @@ class MarkerEditorConfig extends ConfigBase {
      * @type {boolean} */
     #extendedStatsUnavailable = false;
 
-    /** @type {boolean} */
-    #allowInvalid = true;
-
     /** @type {string} */
     #configPath;
 
@@ -191,10 +188,6 @@ class MarkerEditorConfig extends ConfigBase {
 
         super(config, baseClass);
         this.#Base = baseClass;
-
-        if (testData.isTest) {
-            this.#allowInvalid = false;
-        }
 
         this.#configPath = configPath;
         this.#configState = configExists ? ServerConfigState.Valid : ServerConfigState.DoesNotExist;
@@ -236,8 +229,12 @@ class MarkerEditorConfig extends ConfigBase {
         // We only need the data path if BIF-based preview thumbnails are enabled,
         // so don't fail if we're not using them. Like the database path, a bad data path marks the
         // config as invalid instead of throwing, even in tests.
-        if (this.#features.previewThumbnails.value() && !this.#features.preciseThumbnails.value()) {
-            this.#validateDataPath(this.#dataPath, true /*allowInvalid*/);
+        if (this.#features.previewThumbnails.value() && !this.#features.preciseThumbnails.value()
+            && !this.#validateDataPath(this.#dataPath, true /*setInvalid*/).valid()) {
+            Log.warn(`Plex data path "${this.#dataPath.value()}" is invalid: ${this.#dataPath.message()} ` + (this.#dbPath.isDefault() ?
+                `It's needed to find the Plex database, and for Plex-generated preview thumbnails.` :
+                `It's only needed for Plex-generated preview thumbnails. Fix the path, or turn off preview thumbnails ` +
+                `or switch to FFmpeg-based thumbnails.`));
         }
 
         const packagePath = join(AssetRoot(), 'package.json');
@@ -957,33 +954,23 @@ class MarkerEditorConfig extends ConfigBase {
     /**
      * Ensure the given data path exists and looks like the Plex data directory.
      * @param {Setting<string>} setting
-     * @param {boolean} [allowInvalid] Whether to mark the setting as invalid instead of throwing. */
-    #validateDataPath(setting, allowInvalid=this.#allowInvalid) {
+     * @param {boolean} [setInvalid=false] Whether an invalid path should mark the current config as invalid. Only
+     *                                     true at startup, since validating a value the user hasn't saved (and might
+     *                                     never save, or might not need) shouldn't affect the current config. */
+    #validateDataPath(setting, setInvalid=false) {
         // In addition to the folder itself existing, make sure it also looks like
         // the data directory.
         setting.setUnchanged(setting.value() === this.metadataPath());
         const stats = statSync(setting.value(), { throwIfNoEntry : false });
         if (!stats || !stats.isDirectory()) {
-            if (allowInvalid) {
-                setting.setValid(false, `Given path is not a directory.`);
-                this.#configState = ServerConfigState.Invalid;
-                return setting;
-            }
-
-            throw new ServerError(`Given data path does not exist`, 400);
+            setting.setValid(false, `Given path is not a directory.`);
+        } else if (!existsSync(join(setting.value(), 'Media', 'localhost'))
+            && !existsSync(join(setting.value(), 'Plug-in Support', 'Databases'))) {
+            setting.setValid(false, `Found a directory, but it doesn't look like the Plex data directory.`);
         }
 
-        if (!existsSync(join(setting.value(), 'Media', 'localhost'))
-            && !existsSync(join(setting.value(), 'Plug-in Support', 'Databases'))) {
-            if (allowInvalid) {
-                setting.setValid(false, `Found a directory, but it doesn't look like the Plex data directory`);
-                // TODO: If an invalid value is entered, reverted, and then never committed, we'll be stuck in
-                // an invalid state even though it _is_ valid.
-                this.#configState = ServerConfigState.Invalid;
-                return setting;
-            }
-
-            throw new ServerError(`Found a directory, but it doesn't look like the Plex data directory`, 400);
+        if (setInvalid && !setting.valid()) {
+            this.#configState = ServerConfigState.Invalid;
         }
 
         return setting;

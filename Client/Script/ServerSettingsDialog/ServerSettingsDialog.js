@@ -80,11 +80,17 @@ class ServerSettingsDialog {
     #inValidate = false;
     /** @type {PathMappingsTable} */
     #pathMappings;
+    /**
+     * The last known validity of the data path. Kept separately from the input's state, since whether an
+     * invalid data path blocks saving depends on other settings.
+     * @type {{ isValid: boolean, invalidMessage?: string }} */
+    #dataPathValidity;
 
     /**
      * @param {SerializedConfig} config */
     constructor(config) {
         this.#initialValues = config;
+        this.#dataPathValidity = { isValid : config.dataPath.isValid, invalidMessage : config.dataPath.invalidMessage };
     }
 
     /**
@@ -124,7 +130,8 @@ class ServerSettingsDialog {
                 $divHolder({ class : 'serverSettingsSettings' },
                     this.#buildStringSetting(
                         ServerSettings.DataPath, config.dataPath, this.#validateDataPath.bind(this), dockerAttrib(ServerSettings.DataPath)),
-                    this.#buildStringSetting(ServerSettings.Database, config.database, null, dockerAttrib(ServerSettings.Database)),
+                    this.#buildStringSetting(
+                        ServerSettings.Database, config.database, this.#validateDatabase.bind(this), dockerAttrib(ServerSettings.Database)),
                     this.#buildStringSetting(ServerSettings.Host, config.host, this.#validateHostPort.bind(this), hostPortClass),
                     this.#buildNumberSetting(
                         ServerSettings.Port, config.port, this.#validatePort.bind(this, false), 1, 65535, hostPortClass),
@@ -137,7 +144,9 @@ class ServerSettingsDialog {
                     this.#buildBooleanSetting(ServerSettings.PreviewThumbnails,
                         config.previewThumbnails,
                         this.#onPreviewThumbnailsChanged.bind(this)),
-                    this.#buildBooleanSetting(ServerSettings.FFmpegThumbnails, config.preciseThumbnails),
+                    this.#buildBooleanSetting(ServerSettings.FFmpegThumbnails,
+                        config.preciseThumbnails,
+                        this.#updateDataPathState.bind(this)),
                     this.#buildBooleanSetting(ServerSettings.WriteExtraData, config.writeExtraData),
                     ...this.#buildAutoSuspendSettings(),
                     this.#buildPathMappings(),
@@ -155,7 +164,11 @@ class ServerSettingsDialog {
             closeButton :  this.#initialValues.state === ServerConfigState.Valid,
             noborder : true,
             centered : true,
-            setup : { fn : () => $$('#serverSettingsContainer input[type="text"]').focus() },
+            setup : { fn : () => {
+                // Do this before setting focus, as the data path is the first input, and its tooltip is shown on focus.
+                this.#updateDataPathState();
+                $$('#serverSettingsContainer input[type="text"]').focus();
+            } },
         }, container);
     }
 
@@ -1157,39 +1170,28 @@ class ServerSettingsDialog {
             const input = settingInput(setting);
             /** @type {TypedSetting<any>} */
             const configSetting = config[setting];
-            if (configSetting.isValid) {
+            if (setting === ServerSettings.DataPath) {
+                this.#dataPathValidity = { isValid : configSetting.isValid, invalidMessage : configSetting.invalidMessage };
+                if (!this.#updateDataPathState() && allValid) {
+                    allValid = false;
+                    flashBackground(applyBtn, Theme.getHex(ThemeColors.Red, 8), 2000);
+                }
+            } else if (configSetting.isValid) {
                 input.classList.remove('invalid');
                 Tooltip.removeTooltip(input);
             } else {
-                // We can ignore an invalid data path if our database path is explicitly set
-                // and we're not using Plex-generated thumbnails
                 const wasValid = allValid;
-                let invalidClass = 'invalid';
-                let tt = configSetting.invalidMessage || 'Invalid value';
-                if (setting === ServerSettings.DataPath) {
-                    input.classList.remove('invalidSubtle');
-                    const pvt = this.#val(config.previewThumbnails);
-                    const ffmpegThumbs = pvt && this.#val(config.preciseThumbnails);
-                    if (config.database.value && (!pvt || ffmpegThumbs)) {
-                        invalidClass = 'invalidSubtle';
-                        tt += ' (but can be ignored due to other settings)';
-                    } else {
-                        allValid = false;
-                    }
-                } else {
-                    allValid = false;
-                }
-
-                input?.classList.add(invalidClass);
+                allValid = false;
+                input?.classList.add('invalid');
                 if (setting === ServerSettings.PathMappings) {
                     // The message is a JSON list of per-path errors. Don't show that as-is, highlight the bad paths instead.
                     Tooltip.setTooltip(input, 'One or more paths are invalid.');
                     this.#pathMappings.showValidationErrors(configSetting.invalidMessage);
                 } else {
-                    Tooltip.setTooltip(input, tt);
+                    Tooltip.setTooltip(input, configSetting.invalidMessage || 'Invalid value');
                 }
 
-                if (wasValid && !allValid) {
+                if (wasValid) {
                     flashBackground(applyBtn, Theme.getHex(ThemeColors.Red, 8), 2000);
                 }
             }
@@ -1417,14 +1419,24 @@ class ServerSettingsDialog {
 
             /** @type {TypedSetting<any>} */
             const validSetting = await ServerCommands.validateConfigValue(setting, JSON.stringify(newSetting));
-            toggleClass(e.target, 'invalid', !validSetting.isValid);
-            if (successBackground) toggleClass(e.target, 'valid', validSetting.isValid);
+            if (setting === ServerSettings.DataPath) {
+                // Whether an invalid data path is a problem depends on other settings.
+                this.#dataPathValidity = { isValid : validSetting.isValid, invalidMessage : validSetting.invalidMessage };
+                this.#updateDataPathState();
+            } else {
+                toggleClass(e.target, 'invalid', !validSetting.isValid);
+                if (successBackground) toggleClass(e.target, 'valid', validSetting.isValid);
+                if (validSetting.isValid) {
+                    Tooltip.removeTooltip(e.target);
+                } else {
+                    Tooltip.setTooltip(e.target, validSetting.invalidMessage || `Invalid value`, { maxWidth : 450 });
+                }
+            }
+
             if (validSetting.isValid) {
-                Tooltip.removeTooltip(e.target);
                 return true;
             }
 
-            Tooltip.setTooltip(e.target, validSetting.invalidMessage || `Invalid value`, { maxWidth : 450 });
             if (document.activeElement === e.target) {
                 e.target.blur();
                 e.target.focus();
@@ -1497,6 +1509,46 @@ class ServerSettingsDialog {
 
         dataPathInput.dispatchEvent(new Event('change'));
         databaseInput.dispatchEvent(new Event('change'));
+    }
+
+    /**
+     * Validates the database path. Whether the data path is required depends on whether the database path is set,
+     * so also re-evaluate the data path.
+     * @param {Event} e */
+    async #validateDatabase(e) {
+        await this.#validateSingle(ServerSettings.Database, false /*successBackground*/, e);
+        this.#updateDataPathState();
+    }
+
+    /**
+     * Mark the data path as invalid if needed, and explain why. An invalid data path can be ignored if the database
+     * path is set explicitly, and we aren't using Plex-generated preview thumbnails, so this depends on the current
+     * values of those settings as well.
+     * @returns {boolean} Whether the data path is valid, or can be ignored. */
+    #updateDataPathState() {
+        const input = settingInput(ServerSettings.DataPath);
+        input.classList.remove('invalid', 'invalidSubtle');
+        if (this.#dataPathValidity.isValid) {
+            Tooltip.removeTooltip(input);
+            return true;
+        }
+
+        const explicitDatabase = !!this.#getCurrentConfigValue(ServerSettings.Database).value;
+        const pvt = this.#val(this.#getCurrentBooleanSetting(ServerSettings.PreviewThumbnails));
+        const ffmpegThumbs = pvt && this.#val(this.#getCurrentBooleanSetting(ServerSettings.FFmpegThumbnails));
+        const canIgnore = explicitDatabase && (!pvt || ffmpegThumbs);
+        let tt = this.#dataPathValidity.invalidMessage || 'Invalid value';
+        if (canIgnore) {
+            tt += ' (but can be ignored due to other settings)';
+        } else if (explicitDatabase) {
+            // Without an explicit database path, the data path is also needed to find the database.
+            tt += ` The data path is only needed for Plex-generated preview thumbnails. Fix the path, or turn off ` +
+                `"${SettingTitles[ServerSettings.PreviewThumbnails]}", or turn on "${SettingTitles[ServerSettings.FFmpegThumbnails]}".`;
+        }
+
+        input.classList.add(canIgnore ? 'invalidSubtle' : 'invalid');
+        Tooltip.setTooltip(input, tt, { maxWidth : 450 });
+        return canIgnore;
     }
 
     /**
@@ -1585,6 +1637,8 @@ class ServerSettingsDialog {
         } else {
             ffmpegSetting.removeAttribute('disabled');
         }
+
+        this.#updateDataPathState();
     }
 }
 

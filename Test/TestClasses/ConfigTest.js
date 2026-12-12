@@ -2,7 +2,7 @@ import TestBase, { ExpectLog } from '../TestBase.js';
 import TestHelpers from '../TestHelpers.js';
 import { TestLog } from '../TestRunner.js';
 
-import { ConsoleLog } from '../../Shared/ConsoleLog.js';
+import { BaseLog, ConsoleLog } from '../../Shared/ConsoleLog.js';
 
 import { GetServerState, ServerState } from '../../Server/ServerState.js';
 import { ServerConfigState, ServerSettings, SslState } from '../../Shared/ServerConfig.js';
@@ -53,6 +53,8 @@ export default class ConfigTest extends TestBase {
             this.baseUrlEmptyStringNormalizesToRootTest,
             this.pathMappingsRejectsNonObjectRowsTest,
             this.badDataPathAtStartupIsInvalidTest,
+            this.badDataPathAtStartupCanBeIgnoredTest,
+            this.validatingBadDataPathKeepsConfigValidTest,
             this.savedUsernameIsRemovedFromConfigTest,
             // Must run last - this enables auth which persists for remaining tests.
             this.setConfigRestartsForAuthenticationToggle,
@@ -971,6 +973,76 @@ export default class ConfigTest extends TestBase {
         } finally {
             await restart(JSON.parse(original));
         }
+    }
+
+    /**
+     * With an explicit database path, a bad data path only matters for Plex-generated preview thumbnails,
+     * so turning them off from the setup dialog should be enough to get past it, without fixing the path. */
+    async badDataPathAtStartupCanBeIgnoredTest() {
+        const original = readFileSync(TestBase.testConfig, { encoding : 'utf-8' });
+        const badDataPath = join(TestBase.root, 'missing-plex-data-path');
+        const restart = async raw => {
+            fs.writeFileSync(TestBase.testConfig, JSON.stringify(raw));
+            const warnsBefore = BaseLog.getHitCount(ConsoleLog.Level.Warn);
+            await this.suspend();
+            await this.resume();
+            return BaseLog.getHitCount(ConsoleLog.Level.Warn) - warnsBefore;
+        };
+
+        try {
+            const raw = JSON.parse(original);
+            raw.dataPath = badDataPath;
+            raw.features = { ...raw.features, previewThumbnails : false, preciseThumbnails : false };
+            const baselineWarnings = await restart(raw);
+
+            raw.features.previewThumbnails = true;
+            const warnings = await restart(raw);
+            TestHelpers.verify(warnings > baselineWarnings,
+                `Expected a warning about the bad data path at startup, found ${warnings} (vs. ${baselineWarnings} without thumbnails).`);
+
+            const config = await this.#getConfig();
+            TestHelpers.verify(config.state === ServerConfigState.Invalid,
+                `Expected state=${ServerConfigState.Invalid} with a bad data path, found ${config.state}.`);
+
+            // Validating the setup values shouldn't throw, it should report the data path as invalid.
+            const validated = await this.sendBody(PostCommands.ValidateConfig, { config : JSON.stringify(config) });
+            TestHelpers.verify(validated?.dataPath?.isValid === false && !!validated.dataPath.invalidMessage,
+                `Expected validate_config to flag the data path as invalid, found ${JSON.stringify(validated?.dataPath)}.`);
+
+            // Plex-generated thumbnails still need the data path, so this shouldn't be saved.
+            const rejected = await this.#setConfig(config);
+            TestHelpers.verify(rejected?.success === false && rejected.message.indexOf(ServerSettings.DataPath) !== -1,
+                `Expected set_config to reject the bad data path, found ${JSON.stringify(rejected)}.`);
+            TestHelpers.verify(JSON.stringify(this.#readRawConfig()) === JSON.stringify(raw),
+                'Expected the rejected config to leave the config file unchanged.');
+
+            config.previewThumbnails.value = false;
+            const result = await this.#setConfig(config);
+            this.#verifySetConfigResponse(result, ServerConfigState.ReloadNeeded, 'disabling thumbnails with a bad data path');
+            await this.#waitForRunningState();
+
+            const updated = await this.#getConfig();
+            TestHelpers.verify(updated.state === ServerConfigState.Valid,
+                `Expected state=${ServerConfigState.Valid} after disabling thumbnails, found ${updated.state}.`);
+            const saved = this.#readRawConfig();
+            TestHelpers.verify(saved.features?.previewThumbnails === false && saved.dataPath === badDataPath,
+                `Expected the config file to keep the data path and disable thumbnails, found ${JSON.stringify(saved)}.`);
+        } finally {
+            await restart(JSON.parse(original));
+        }
+    }
+
+    /**
+     * Validating a bad data path while the current config is fine shouldn't mark the config as invalid. */
+    async validatingBadDataPathKeepsConfigValidTest() {
+        const result = await this.#configValueTestResult(
+            ServerSettings.DataPath, this.#testValue(join(TestBase.root, 'missing-plex-data-path'), getDefaultPlexDataPath()));
+        TestHelpers.verify(result?.isValid === false && !!result.invalidMessage,
+            `Expected a missing data path to be invalid, found ${JSON.stringify(result)}.`);
+
+        const config = await this.#getConfig();
+        TestHelpers.verify(config.state === ServerConfigState.Valid,
+            `Expected state=${ServerConfigState.Valid} after validating a bad data path, found ${config.state}.`);
     }
 
     /**
