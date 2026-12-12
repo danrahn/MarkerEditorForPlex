@@ -8,9 +8,15 @@ vi.mock('../../Client/Script/ClientSettings.js', () => ({
     },
 }));
 
+vi.mock('../../Client/Script/ErrorHandling.js', async importOriginal => ({
+    ...(await importOriginal()),
+    errorResponseOverlay : vi.fn(),
+}));
+
 import { FilterSettings, SortConditions, SortOrder } from '../../Client/Script/FilterDialog.js';
 import { MovieData, SectionType, ShowData } from '../../Shared/PlexTypes.js';
 import { BulkActionType } from '../../Client/Script/BulkActionCommon.js';
+import { errorResponseOverlay } from '../../Client/Script/ErrorHandling.js';
 import { PlexClientStateManager } from '../../Client/Script/PlexClientState.js';
 import { ServerCommands } from '../../Client/Script/Commands.js';
 
@@ -269,5 +275,36 @@ describe('PlexClientState overlapping section changes', () => {
         await state.setSection(2, SectionType.Movie);
         expect(ServerCommands.getSection).toHaveBeenCalledTimes(1);
         expect(search('')).toEqual(['Alien', 'Brazil']);
+    });
+
+    it('returns no results instead of throwing when no library is loaded', async () => {
+        await state.setSection(-1, -1);
+        expect(() => state.search('lord')).not.toThrow();
+        expect(state.getUnfilteredSearchResults()).toEqual([]);
+    });
+
+    it('returns no results instead of throwing when the library failed to load', async () => {
+        vi.mocked(errorResponseOverlay).mockClear();
+        vi.spyOn(ServerCommands, 'getSection').mockRejectedValue(new Error('load failed'));
+        state = new PlexClientStateManager();
+        await state.setSection(1, SectionType.TV);
+        expect(errorResponseOverlay).toHaveBeenCalledTimes(1);
+        expect(search('lord')).toEqual([]);
+    });
+
+    it('does not show an error for a library that failed to load after another was selected', async () => {
+        vi.mocked(errorResponseOverlay).mockClear();
+        const movieLoad = Promise.withResolvers();
+        const shows = Shows.map(show => ({ ...new ShowData(show) }));
+        vi.spyOn(ServerCommands, 'getSection').mockImplementation(
+            sectionId => (sectionId === 2 ? movieLoad.promise : Promise.resolve(shows)));
+        state = new PlexClientStateManager();
+
+        const slowLoad = state.setSection(2, SectionType.Movie);
+        await state.setSection(3, SectionType.TV);
+        movieLoad.reject(new Error('load failed'));
+        await slowLoad;
+        expect(errorResponseOverlay).not.toHaveBeenCalled();
+        expect(search('').sort()).toEqual(allShows);
     });
 });

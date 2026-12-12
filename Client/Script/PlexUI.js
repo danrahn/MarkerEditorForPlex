@@ -252,10 +252,13 @@ class PlexUIManager {
         }
 
         UISections.clearAllSections();
-        if (!isNaN(section) && section !== -1) {
-            ClientSettings.setLastSection(section);
-            this.#searchContainer.classList.remove('hidden');
+        if (isNaN(section) || section === -1) {
+            // "Select a library" - there's nothing to search or show.
+            return;
         }
+
+        ClientSettings.setLastSection(section);
+        this.#searchContainer.classList.remove('hidden');
 
         if (ClientSettings.showExtendedMarkerInfo()) {
             // In this case, we should have pre-built our purge cache, so grab everything now so that

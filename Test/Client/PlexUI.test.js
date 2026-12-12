@@ -374,4 +374,16 @@ describe('PlexUI overlapping library changes', () => {
         expect(clearAllSectionsSpy).toHaveBeenCalledTimes(clearCount);
         expect(clientState.search).not.toHaveBeenCalled();
     });
+
+    it('does not search when the placeholder is selected with text in the search box', async () => {
+        selectLibrary(2);
+        await vi.advanceTimersByTimeAsync(0);
+        expect(clientState.search).toHaveBeenCalledTimes(1);
+
+        selectLibrary(-1);
+        await vi.advanceTimersByTimeAsync(0);
+        expect(clientState.search).toHaveBeenCalledTimes(1);
+        expect(container().classList.contains('hidden')).toBe(true);
+        expect(clientSettings.setLastSection).toHaveBeenCalledTimes(1);
+    });
 });

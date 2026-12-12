@@ -413,6 +413,13 @@ class PlexClientStateManager {
         const fuzzyQuery = query.toLowerCase().replace(/[\s,'"_\-!?]/g, '');
 
         const section = this.#sections[this.#activeSection];
+        if (!section) {
+            // No library selected, or it failed to load.
+            Log.warn(`Search: section ${this.#activeSection} isn't loaded, nothing to search`);
+            this.#activeSearchUnfiltered = [];
+            return;
+        }
+
         /** @type {TopLevelData[]} */
         const itemList = Object.values(section.items);
 
@@ -784,6 +791,12 @@ class PlexClientStateManager {
             // Only cache the section once it's fully populated.
             this.#sections[sectionId] = section;
         } catch (err) {
+            if (sectionId !== this.#activeSection) {
+                // The user moved to a different library while we were waiting, don't interrupt them.
+                Log.warn(err, `Failed to load library ${sectionId}, which is no longer active`);
+                return;
+            }
+
             errorResponseOverlay('Something went wrong retrieving shows from the selected library, please try again later.', err);
         }
     }
