@@ -107,11 +107,16 @@ export class QueryParser {
             throw ex;
         }
 
-        try {
-            return value.length === 0 ? [] : value.split(',').map(numStr => parseInt(numStr));
-        } catch (e) {
+        if (value.length === 0) {
+            return [];
+        }
+
+        const ints = value.split(',').map(numStr => parseInt(numStr));
+        if (ints.some(isNaN)) {
             throw new QueryParameterException(`Invalid value provided for ${key}`);
         }
+
+        return ints;
     }
 
     /**

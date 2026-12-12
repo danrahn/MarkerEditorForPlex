@@ -29,6 +29,7 @@ export default class QueryParseTest extends TestBase {
             this.intsHelperReturnsScalarForSingleKey,
             this.intArrayParsesCommaSeparated,
             this.intArrayEmptyStringReturnsEmpty,
+            this.intArrayRejectsNonInteger,
             this.intArrayMissingWithAllowEmptyReturnsEmpty,
             this.intArrayMissingWithoutAllowEmptyThrows,
             this.responseAccessorReturnsResponse,
@@ -152,6 +153,16 @@ export default class QueryParseTest extends TestBase {
         const result = parser.ia('ids');
         TestHelpers.verify(Array.isArray(result) && result.length === 0,
             `Expected ia of empty string to return [], found ${JSON.stringify(result)}.`);
+    }
+
+    async intArrayRejectsNonInteger() {
+        for (const value of ['1,,abc', '1,abc', '1,', ',1', 'abc']) {
+            const parser = await this.#parserFor(`/cmd?ids=${value}`);
+            let threw = false;
+            try { parser.ia('ids'); } catch (e) { threw = e.code === 400; }
+
+            TestHelpers.verify(threw, `Expected ia('ids') with '${value}' to throw a 400.`);
+        }
     }
 
     async intArrayMissingWithAllowEmptyReturnsEmpty() {
