@@ -101,7 +101,7 @@ describe('Element content', () => {
 
     it('displays SVG icons', async () => {
         const text = () => Promise.resolve('<svg viewBox="0 0 24 24"><path class="iconPath"/></svg>');
-        vi.spyOn(globalThis, 'fetch').mockResolvedValue({ text });
+        vi.spyOn(globalThis, 'fetch').mockResolvedValue({ ok : true, text : text });
 
         const icon = $span(getSvgIcon(Icons.Confirm, ThemeColors.Green));
         await vi.waitFor(() => expect(icon.querySelector('svg .iconPath')).not.toBeNull());

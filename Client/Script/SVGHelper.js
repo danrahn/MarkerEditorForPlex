@@ -50,10 +50,16 @@ const svgFetchMap = new Map();
 
 /**
  * Sets the cached SVG element for the given icon, given the raw XML for the icon.
+ * Throws if the data isn't an SVG element.
  * @param {string} iconName
  * @param {string} svgString */
 function setCache(iconName, svgString) {
-    svgCache.set(iconName, $div(0, svgString, 0, { rawHtml : true }).firstChild);
+    const svg = $div(0, svgString, 0, { rawHtml : true }).firstChild;
+    if (!(svg instanceof SVGElement)) {
+        throw new Error(`Response for "${iconName}" was not an SVG`);
+    }
+
+    svgCache.set(iconName, svg);
 }
 
 /**
@@ -108,26 +114,29 @@ async function getSvgAsync(iconName, color, attributes, placeholder) {
     if (svgFetchMap.get(iconName)) {
         Log.tmi(`Already requesting data for "${iconName}", waiting...`);
     } else {
-        svgFetchMap.set(iconName, new Promise(resolve => {
-            fetch(`i/${iconName}.svg`, { headers : { accept : 'image/svg+xml' } }).then(r => r.text().then(data => {
-                Log.verbose(`Got SVG data for "${iconName}", caching it.`);
-                setCache(iconName, data);
-                resolve();
-            }));
-        }));
+        // Remove the entry whether or not the request succeeds, so a failed request can be retried later.
+        svgFetchMap.set(iconName, fetch(`i/${iconName}.svg`, { headers : { accept : 'image/svg+xml' } }).then(async r => {
+            if (!r.ok) {
+                throw new Error(`Server returned ${r.status}`);
+            }
+
+            const data = await r.text();
+            Log.verbose(`Got SVG data for "${iconName}", caching it.`);
+            setCache(iconName, data);
+        }).finally(() => svgFetchMap.delete(iconName)));
     }
 
     try {
         await svgFetchMap.get(iconName);
-        svgFetchMap.delete(iconName);
     } catch (ex) {
-        Log.error(`Failed to get SVG icon for ${iconName}. Keeping placeholder`);
+        Log.error(ex.message, `Failed to get SVG icon for ${iconName}. Keeping placeholder`);
         return;
+    } finally {
+        observer.disconnect();
     }
 
     const svg = svgCache.get(iconName).cloneNode(true /*deep*/);
     setSvgAttributes(svg, color, attributes, placeholder);
-    observer.disconnect();
 
     placeholder?.replaceWith(svg);
 }
