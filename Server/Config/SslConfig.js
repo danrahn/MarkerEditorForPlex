@@ -62,7 +62,7 @@ export default class SslConfig extends ConfigBase {
         super(json, baseClass);
         this.#Base = baseClass;
         if (!json) {
-            Log.warn('Authentication not found in config, setting defaults');
+            Log.warn('SSL settings not found in config, setting defaults');
         }
 
         this.enabled = this.#getOrDefault('enabled', false);
