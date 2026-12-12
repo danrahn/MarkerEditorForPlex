@@ -21,6 +21,8 @@ class PurgeTest extends TestBase {
             this.allPurgesTvTest,
             this.restorePurgedEpisodeMarkerTest,
             this.ignorePurgedEpisodeMarkerTest,
+            this.ignorePurgesWithInvalidReaddedIdTest,
+            this.ignorePurgesWithBackupFailureTest,
             this.allPurgesMovieTest,
             this.restorePurgesWithMergeConflictTest,
             this.restorePurgesMergeMultipleIntoOneTest,
@@ -173,6 +175,80 @@ class PurgeTest extends TestBase {
         const allPurges = await this.send(PostCommands.AllPurges, { sectionId : 1 });
         TestHelpers.verify(Object.keys(allPurges).length === 0,
             `Expected ignore_purge to clear the TV section purge cache, found ${JSON.stringify(allPurges)}.`);
+    }
+
+    /**
+     * An invalid re-added marker id should reject the whole ignore_purge request without ignoring any purged markers. */
+    async ignorePurgesWithInvalidReaddedIdTest() {
+        const episode = TestBase.DefaultMetadata.Show1.Season1.Episode1;
+        const purgedMarker = await this.#createPurgedMarker(episode.Id, 60000, 68000);
+
+        {
+            using _expectFailure = new ExpectLog(ConsoleLog.Level.Error);
+            const response = await this.send(PostCommands.IgnorePurges, {
+                purgedIds : [purgedMarker.id],
+                readdedIds : 'notANumber',
+                sectionId : 1,
+            }, true /*raw*/);
+            await TestHelpers.verifyBadRequest(response, 'ignore_purge with an invalid re-added marker id');
+        }
+
+        await this.#verifyNotIgnored(purgedMarker.id, episode.Id);
+    }
+
+    /**
+     * If ignoring re-added markers fails, the purged markers in the same request shouldn't be ignored either. */
+    async ignorePurgesWithBackupFailureTest() {
+        const episode = TestBase.DefaultMetadata.Show1.Season1.Episode1;
+        const purgedMarker = await this.#createPurgedMarker(episode.Id, 60000, 68000);
+        const ignore = raw => this.send(PostCommands.IgnorePurges, {
+            purgedIds : [purgedMarker.id],
+            readdedIds : [9999999],
+            sectionId : 1,
+        }, raw);
+
+        const { exec } = TransactionBuilder.prototype;
+        TransactionBuilder.prototype.exec = function() {
+            if (this.toString().includes('restored_id=-2')) {
+                throw new Error('SQLITE_BUSY: database is locked');
+            }
+
+            return exec.call(this);
+        };
+
+        try {
+            using _expectFailure = new ExpectLog(ConsoleLog.Level.Error);
+            await TestHelpers.verifyError(await ignore(true /*raw*/), 500, 'ignore_purge with a backup database failure');
+        } finally {
+            TransactionBuilder.prototype.exec = exec; // eslint-disable-line require-atomic-updates
+        }
+
+        await this.#verifyNotIgnored(purgedMarker.id, episode.Id);
+
+        const result = await ignore(false /*raw*/);
+        TestHelpers.verify(result?.success === true, `Expected ignore_purge retry to succeed, found ${JSON.stringify(result)}.`);
+        TestHelpers.verify(this.#restoredId(purgedMarker.id) === -1,
+            `Expected purged marker ${purgedMarker.id} to be ignored, found restored_id=${this.#restoredId(purgedMarker.id)}.`);
+        await this.#verifyNoPurges(1 /*sectionId*/, episode.Id);
+    }
+
+    /**
+     * Verify that the given purged marker hasn't been ignored, and is still reported as purged.
+     * @param {number} markerId
+     * @param {number} episodeId */
+    async #verifyNotIgnored(markerId, episodeId) {
+        TestHelpers.verify(this.#restoredId(markerId) === null,
+            `Expected purged marker ${markerId} to not be ignored, found restored_id=${this.#restoredId(markerId)}.`);
+
+        const purgeCheck = await this.send(PostCommands.PurgeCheck, { id : episodeId });
+        TestHelpers.verify(purgeCheck.length === 1 && purgeCheck[0].marker_id === markerId,
+            `Expected marker ${markerId} to still be reported by purge_check, found ${JSON.stringify(purgeCheck)}.`);
+
+        const allPurges = await this.send(PostCommands.AllPurges, { sectionId : 1 });
+        const ids = Object.values(allPurges).flatMap(show => Object.values(show)).flatMap(season => Object.values(season))
+            .flatMap(ep => Object.values(ep)).map(action => action.marker_id);
+        TestHelpers.verify(ids.length === 1 && ids[0] === markerId,
+            `Expected marker ${markerId} to still be in all_purges, found ${JSON.stringify(allPurges)}.`);
     }
 
     /**

@@ -1810,12 +1810,10 @@ ORDER BY id DESC;`;
         };
 
         ignoreMarkers(purgedIds, -1);
-        transaction.exec();
-
-        transaction.reset();
         Log.verbose(`Attempting to ignore ${readdedIds.length} readded marker(s).`);
 
-        // Only difference from "regular" purged markers is the restored_id.
+        // Only difference from "regular" purged markers is the restored_id. Commit both together
+        // so an invalid readded id or a failure doesn't leave only the purged markers ignored.
         ignoreMarkers(readdedIds, -2);
         transaction.exec();
 
