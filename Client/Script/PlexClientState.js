@@ -376,15 +376,29 @@ class PlexClientStateManager {
     }
 
     /**
+      * Returns the regular expression described by a /regex/modifiers query, or undefined if the
+      * query isn't a valid regular expression, in which case it's treated as a plain query.
+      * @param {string} query */
+    #parseRegexQuery(query) {
+        // Not a perfect test, but close enough. Modifiers can be given in any order, but each only once.
+        const match = /^\/(?<regex>.+)\/(?<modifiers>[dgiy]*)$/.exec(query);
+        if (!match || new Set(match.groups.modifiers).size !== match.groups.modifiers.length) {
+            return undefined;
+        }
+
+        try {
+            return new RegExp(match.groups.regex, match.groups.modifiers);
+        } catch (err) {
+            Log.verbose(err, `Invalid regular expression "${query}", falling back to plain search`);
+            return undefined;
+        }
+    }
+
+    /**
       * Search for top-level items (movies/shows) that match the given query.
       * @param {string} query The show to search for. */
     search(query) {
-        let regexp = undefined;
-        // Not a perfect test, but close enough
-        const match = /^\/(?<regex>.+)\/(?<modifiers>g?i?d?y?)$/.exec(query);
-        if (match) {
-            regexp = new RegExp(match.groups.regex, match.groups.modifiers);
-        }
+        const regexp = this.#parseRegexQuery(query);
 
         // For movies, also try matching any year that's present.
         const queryYear = /\b(?<year>1[8-9]\d{2}|20\d{2})\b/.exec(query);

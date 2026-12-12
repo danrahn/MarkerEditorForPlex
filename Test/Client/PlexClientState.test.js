@@ -94,6 +94,27 @@ describe('PlexClientState regex search', () => {
 
         expect(search('/^A|1979/g').sort()).toEqual(['Alien', 'Brazil']);
     });
+
+    it('accepts modifiers in any order', async () => {
+        await loadSection(SectionType.TV, [
+            new ShowData({ id : 1, title : 'The Lord of the Rings' }),
+            new ShowData({ id : 2, title : 'Lord Jim' }),
+            new ShowData({ id : 3, title : 'Brazil' }),
+        ]);
+
+        expect(search('/LORD/ig').sort()).toEqual(['Lord Jim', 'The Lord of the Rings']);
+        expect(search('/LORD/yi').sort()).toEqual(['Lord Jim']);
+    });
+
+    it('treats repeated modifiers or an invalid regex as a plain search', async () => {
+        await loadSection(SectionType.TV, [
+            new ShowData({ id : 1, title : 'Lord Jim' }),
+        ]);
+
+        expect(search('/lord/ii')).toEqual([]);
+        expect(() => search('/lord(/')).not.toThrow();
+        expect(search('/lord(/')).toEqual([]);
+    });
 });
 
 describe('PlexClientState movie search', () => {
