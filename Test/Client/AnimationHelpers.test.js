@@ -189,6 +189,23 @@ describe('AnimationHelpers', () => {
         expect(target.hasAttribute(Attributes.PropReset('overflow'))).toBe(false);
     });
 
+    it('slideUp restores an image\'s original height when noReset is not set', async () => {
+        const target = document.createElement('img');
+        target.height = 120;
+        document.body.appendChild(target);
+
+        const promise = slideUp(target, 120);
+        expect(animationRecords[0].keyframes[0].height).toBe('120px');
+
+        await finishAnimation();
+        await promise;
+
+        expect(target.height).toBe(120);
+        expect(target.style.height).toBe('');
+        expect(target.hasAttribute(Attributes.PropReset('height'))).toBe(false);
+        target.remove();
+    });
+
     it('animate forwards keyframes and resolves after its callback completes', async () => {
         const target = document.createElement('div');
         document.body.appendChild(target);

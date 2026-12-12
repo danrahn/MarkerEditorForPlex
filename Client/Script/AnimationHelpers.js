@@ -162,7 +162,7 @@ export function slideUp(ele, options, callback) {
         options,
         async () => {
             if (ele instanceof HTMLImageElement) {
-                ele.height = options.noReset ? 0 : heightSav;
+                ele.height = options.noReset ? 0 : parseInt(heightSav);
                 ele.style.removeProperty('height');
             } else {
                 ele.style.height = options.noReset ? '0px' : heightSav;
