@@ -139,9 +139,17 @@ export function validatePathMappings(setting, existing) {
     let i = 0;
     let anyChangedMappings = existing.length !== values.length;
     for (const mapping of values) {
+        const invalidInfo = { row : i++ };
+        if (!mapping || typeof mapping !== 'object' || mapping instanceof Array) {
+            anyChangedMappings = true;
+            const found = mapping === null ? 'null' : mapping instanceof Array ? 'array' : typeof mapping;
+            invalidInfo.fromError = invalidInfo.toError = `Expected path mapping to be an object, found '${found}'`;
+            invalidRows.push(invalidInfo);
+            continue;
+        }
+
         anyChangedMappings ||= !mappingExists(mapping);
         let rowInvalid = false;
-        const invalidInfo = { row : i++ };
         if (typeof mapping.to === 'string') {
             rowInvalid = !existsSync(mapping.to);
             if (rowInvalid) {

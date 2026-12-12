@@ -51,6 +51,7 @@ export default class ConfigTest extends TestBase {
             this.baseUrlNormalizesMissingLeadingSlashTest,
             this.baseUrlPostRequestsIgnoreCaseTest,
             this.baseUrlEmptyStringNormalizesToRootTest,
+            this.pathMappingsRejectsNonObjectRowsTest,
             // Must run last - this enables auth which persists for remaining tests.
             this.setConfigRestartsForAuthenticationToggle,
         ];
@@ -899,6 +900,24 @@ export default class ConfigTest extends TestBase {
         const updated = await this.#getConfig();
         TestHelpers.verify(updated.baseUrl.value === '/' || updated.baseUrl.value === null,
             `Expected empty baseUrl to normalize to '/' (or null for default), found '${updated.baseUrl.value}'.`);
+    }
+
+    /**
+     * Path mapping rows that aren't objects should be reported as invalid rows, not crash validation. */
+    async pathMappingsRejectsNonObjectRowsTest() {
+        const mappings = [null, 5, [], 'str', { from : {}, to : 7 }, { from : '/plex/media', to : TestBase.root }];
+        const result = await this.#configValueTestResult(ServerSettings.PathMappings, this.#testValue(mappings, []));
+        TestHelpers.verify(result?.isValid === false,
+            `Expected non-object pathMappings rows to fail validation, found ${JSON.stringify(result)}.`);
+
+        const invalidRows = JSON.parse(result.invalidMessage);
+        TestHelpers.verify(invalidRows.length === 5,
+            `Expected five invalid pathMappings rows, found ${JSON.stringify(invalidRows)}.`);
+        for (let i = 0; i < 5; ++i) {
+            const row = invalidRows[i];
+            TestHelpers.verify(row.row === i && !!row.fromError && !!row.toError,
+                `Expected invalid pathMappings row ${i} to include fromError and toError, found ${JSON.stringify(row)}.`);
+        }
     }
 
     /**
