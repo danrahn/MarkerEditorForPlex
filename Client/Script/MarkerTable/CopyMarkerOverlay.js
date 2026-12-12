@@ -4,6 +4,7 @@ import { BulkMarkerResolveType, EpisodeAndMarkerData } from '/Shared/PlexTypes.j
 import { msToHms, pad0, plural } from '../Common.js';
 import { CopyMarkerStickySettings } from '../StickySettings/CopyMarkerStickySettings.js';
 import { customCheckbox } from '../CommonUI.js';
+import { errorResponseOverlay } from '../ErrorHandling.js';
 import { getSvgIcon } from '../SVGHelper.js';
 import Icons from '../Icons.js';
 import Overlay from '../Overlay.js';
@@ -83,7 +84,18 @@ export class CopyMarkerOverlay {
 
         Overlay.build(overlayOpts, loading);
 
-        const rawData = await ServerCommands.getAllEpisodes(this.#episode.metadataId);
+        let rawData;
+        try {
+            rawData = await ServerCommands.getAllEpisodes(this.#episode.metadataId);
+        } catch (err) {
+            // Only surface the error if the user is still waiting on this overlay.
+            if (loading.isConnected && Overlay.showing()) {
+                errorResponseOverlay('Unable to retrieve episode data, please try again later.', err);
+            }
+
+            return;
+        }
+
         if (!loading.isConnected || !Overlay.showing()) {
             // User canceled (and possibly opened a different overlay) before data request completed.
             return;
@@ -196,7 +208,7 @@ export class CopyMarkerOverlay {
 
         const seasonSelect = $select('markerCopySeasonSelect', this.#onSeasonFilterChange.bind(this));
         seasonSelect.appendChild($option('All Seasons', '-1'));
-        for (const season of Array.from(availableSeasons).sort()) {
+        for (const season of Array.from(availableSeasons).sort((a, b) => a - b)) {
             const opts = season === this.#episode.seasonIndex ? { selected : true } : {};
             seasonSelect.appendChild($option(`Season ${season}`, season, opts));
         }
@@ -277,7 +289,7 @@ class MarkerCopySourceRow extends BulkActionRow {
     /** @returns {HTMLTableRowElement} */
     build() {
         this.buildRow(
-            this.createCheckbox(true, this.#marker.id),
+            this.createCheckbox(true, `m_${this.#marker.id}`),
             this.#marker.markerType,
             TableElements.timeData(this.#marker.start),
             TableElements.timeData(this.#marker.end)
@@ -319,7 +331,7 @@ class MarkerCopyTargetRow extends BulkActionRow {
     /** @returns {HTMLTableRowElement} */
     build() {
         this.buildRow(
-            this.createCheckbox(true, this.#episode.metadataId),
+            this.createCheckbox(true, `e_${this.#episode.metadataId}`),
             `S${pad0(this.#episode.seasonIndex, 2)}E${pad0(this.#episode.index, 2)}`,
             this.#episode.title,
             TableElements.customClassColumn('', 'markerCopyStatusCell'),
@@ -403,7 +415,7 @@ class MarkerCopyTargetRow extends BulkActionRow {
                 continue;
             }
 
-            if (markerToCopy.start < marker.end) {
+            if (markerToCopy.start <= marker.end) {
                 // Overlap, but might also be past the end of the episode.
                 currentStatus = Math.max(currentStatus, MarkerApplyState.Overlap);
                 overlap(marker);

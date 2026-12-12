@@ -65,8 +65,22 @@ function targetEpisode(metadataId, seasonIndex, index, duration, markers=[]) {
 
 function deferred() {
     let resolve;
-    const promise = new Promise(r => { resolve = r; });
-    return { promise, resolve };
+    let reject;
+    const promise = new Promise((res, rej) => { resolve = res; reject = rej; });
+    return { promise, resolve, reject };
+}
+
+function statusFor(sourceMarker, existingMarker) {
+    getAllEpisodes.mockResolvedValue([
+        targetEpisode(1, 1, 1, 1_500_000),
+        targetEpisode(2, 1, 2, 1_500_000, [existingMarker]),
+    ]);
+
+    return new CopyMarkerOverlay(sourceEpisode([sourceMarker]), null).show().then(() => targetRows()[0].cells[3].textContent);
+}
+
+function $$checkbox(selector) {
+    return document.querySelector(`${selector} input[type=checkbox]`);
 }
 
 function targetRows() {
@@ -129,5 +143,97 @@ describe('CopyMarkerOverlay', () => {
         expect(other.isConnected).toBe(true);
         expect(document.querySelector('#markerCopyOverlay')).toBeNull();
         expect(addDismissEvent).not.toHaveBeenCalled();
+    });
+
+    it('shows an error instead of staying on the loading screen if the episode request fails', async () => {
+        const request = deferred();
+        getAllEpisodes.mockReturnValue(request.promise);
+
+        const showPromise = new CopyMarkerOverlay(sourceEpisode([marker(10, 0, 30_000)]), null).show();
+        await vi.waitFor(() => expect(Overlay.showing()).toBe(true));
+
+        request.reject(new Error('Server unavailable'));
+        await expect(showPromise).resolves.toBeUndefined();
+
+        await vi.waitFor(() => expect(document.querySelector('#overlayMessage')?.textContent).toContain('Server unavailable'));
+        expect(document.querySelector('#markerCopyOverlay')).toBeNull();
+    });
+
+    it('does not replace a different overlay if the episode request fails after the original was dismissed', async () => {
+        const request = deferred();
+        getAllEpisodes.mockReturnValue(request.promise);
+
+        const showPromise = new CopyMarkerOverlay(sourceEpisode([marker(10, 0, 30_000)]), null).show();
+        await vi.waitFor(() => expect(Overlay.showing()).toBe(true));
+
+        Overlay.dismiss();
+        const other = document.createElement('div');
+        other.id = 'otherOverlay';
+        other.appendChild(document.createElement('button'));
+        await Overlay.build({ dismissible : true }, other);
+
+        request.reject(new Error('Server unavailable'));
+        await expect(showPromise).resolves.toBeUndefined();
+        await new Promise(r => { setTimeout(r, 0); });
+
+        expect(other.isConnected).toBe(true);
+        expect(document.querySelector('#overlayMessage')).toBeNull();
+    });
+
+    it('sorts the season filter numerically', async () => {
+        getAllEpisodes.mockResolvedValue([
+            targetEpisode(1, 1, 1, 1_500_000),
+            targetEpisode(20, 10, 1, 1_500_000),
+            targetEpisode(30, 2, 1, 1_500_000),
+            targetEpisode(40, 11, 1, 1_500_000),
+        ]);
+
+        await new CopyMarkerOverlay(sourceEpisode([marker(10, 0, 30_000)]), null).show();
+
+        const options = [...document.querySelectorAll('#markerCopySeasonSelect option')].map(o => o.textContent);
+        expect(options).toEqual(['All Seasons', 'Season 1', 'Season 2', 'Season 10', 'Season 11']);
+    });
+
+    it('inserts episode titles as text, not HTML', async () => {
+        const episode = targetEpisode(2, 1, 2, 1_500_000);
+        episode.title = 'A <b>bold</b> & <img src=x> title';
+        getAllEpisodes.mockResolvedValue([targetEpisode(1, 1, 1, 1_500_000), episode]);
+
+        await new CopyMarkerOverlay(sourceEpisode([marker(10, 0, 30_000)]), null).show();
+
+        const titleCell = targetRows()[0].cells[2];
+        expect(titleCell.textContent).toBe(episode.title);
+        expect(titleCell.querySelector('b, img')).toBeNull();
+    });
+
+    it('does not reuse checkbox ids between source markers and target episodes with the same id', async () => {
+        getAllEpisodes.mockResolvedValue([
+            targetEpisode(1, 1, 1, 1_500_000),
+            targetEpisode(10, 1, 2, 1_500_000),
+        ]);
+
+        await new CopyMarkerOverlay(sourceEpisode([marker(10, 0, 30_000)]), null).show();
+
+        const ids = [...document.querySelectorAll('#markerCopyOverlay input[type=checkbox]')].map(c => c.id).filter(id => id);
+        expect(new Set(ids).size).toBe(ids.length);
+
+        // Clicking the target episode's checkbox toggles that episode, not the source marker.
+        const episodeCheckbox = $$checkbox('#episodeSelectionTable tbody');
+        const markerCheckbox = $$checkbox('#markerSelectionTable tbody');
+        document.querySelector(`label[for="${episodeCheckbox.id}"]`).click();
+        expect(episodeCheckbox.checked).toBe(false);
+        expect(markerCheckbox.checked).toBe(true);
+    });
+
+    it('treats a copied marker that ends where an existing marker starts as overlapping', async () => {
+        expect(await statusFor(marker(10, 30_000, 60_000), marker(20, 60_000, 90_000))).toBe('Overlap');
+    });
+
+    it('treats a copied marker that starts where an existing marker ends as overlapping', async () => {
+        expect(await statusFor(marker(10, 90_000, 120_000), marker(20, 60_000, 90_000))).toBe('Overlap');
+    });
+
+    it('does not flag markers that are separated from existing markers', async () => {
+        expect(await statusFor(marker(10, 90_001, 120_000), marker(20, 60_000, 90_000))).toBe('No issues');
     });
 });
