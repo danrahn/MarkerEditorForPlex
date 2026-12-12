@@ -236,7 +236,8 @@ export default class Overlay {
     static async build(options, ...children) {
         // If we have an existing overlay, fade it out, remove it, then fade in the new content.
         // If we're already waiting for it to fade out from a previous request, wait for that to finish first.
-        if (Overlay.#containerLock) await Overlay.#containerLock;
+        // Check again after waking up, since another request waiting on the same lock may have taken it first.
+        while (Overlay.#containerLock) await Overlay.#containerLock;
         Overlay.#lock();
 
         const delay = options.delay === 0 ? 0 : (options.delay || 250);

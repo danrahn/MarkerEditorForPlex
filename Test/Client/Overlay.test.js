@@ -325,6 +325,57 @@ describe('Overlay dismissal', () => {
         verifyShowing('third');
     });
 
+    it('displays the last of multiple overlays waiting for another to be built', async () => {
+        await showOverlay('old');
+        startBuild('second');
+        startBuild('third');
+        startBuild('fourth', { delay : 0 });
+        await settle();
+
+        // 'second' holds the lock while fading out the old content. Once it's done, 'third' should keep 'fourth'
+        // waiting until it's done replacing 'second', instead of both of them replacing it at the same time.
+        await finishAllAnimations();
+        verifyShowing('fourth');
+    });
+
+    it.each([
+        ['dismissed then built', false],
+        ['built then dismissed', true],
+    ])('can dismiss an overlay with Escape when another is %s in the same tick', async (_, buildFirst) => {
+        await showOverlay('old');
+        let onNewDismiss;
+        if (buildFirst) {
+            onNewDismiss = startBuild('new');
+            Overlay.dismiss();
+        } else {
+            Overlay.dismiss();
+            onNewDismiss = startBuild('new');
+        }
+
+        await settle();
+        await finishAllAnimations();
+        verifyShowing('new');
+
+        pressEscape();
+        expect(onNewDismiss).toHaveBeenCalledOnce();
+        await finishAllAnimations();
+        expect(Overlay.get()).toBeNull();
+    });
+
+    it('can dismiss an overlay with Escape when it is opened by a dismiss callback', async () => {
+        let onNewDismiss;
+        await showOverlay('old', { onDismiss : () => { onNewDismiss = startBuild('new'); } });
+        Overlay.dismiss();
+        await settle();
+        await finishAllAnimations();
+        verifyShowing('new');
+
+        pressEscape();
+        expect(onNewDismiss).toHaveBeenCalledOnce();
+        await finishAllAnimations();
+        expect(Overlay.get()).toBeNull();
+    });
+
     it('keeps an overlay opened by a dismiss callback', async () => {
         await showOverlay('old', { onDismiss : () => startBuild('new') });
         Overlay.dismiss();
