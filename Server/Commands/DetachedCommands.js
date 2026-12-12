@@ -30,9 +30,9 @@ import SqliteDatabase from '../SqliteDatabase.js';
  *  markerType: string,
  *  start: number,
  *  end: number,
- *  thumbUrl: string,
+ *  thumbUrl: string|null,
  *  createdAt: number,
- *  extraData: string,
+ *  extraData: string|null,
  * }} MarkerRow
  *
  * A single marker that differs between the session-start baseline and the fork.
@@ -124,7 +124,8 @@ function isBusyError(err) {
 }
 
 /**
- * Convert a raw database row (see markerColumns) to a MarkerRow.
+ * Convert a raw database row (see markerColumns) to a MarkerRow. Nullable columns are kept as-is, since
+ * they're written back to the database, and Plex leaves some of them NULL (e.g. extra_data for ads).
  * @param {any} row
  * @returns {MarkerRow} */
 function toMarkerRow(row) {
@@ -135,14 +136,14 @@ function toMarkerRow(row) {
         markerType : row.text,
         start : row.time_offset,
         end : row.end_time_offset,
-        thumbUrl : row.thumb_url || '',
+        thumbUrl : row.thumb_url,
         createdAt : row.created_at,
-        extraData : row.extra_data || '',
+        extraData : row.extra_data,
     };
 }
 
 /** @param {MarkerRow} marker */
-const isFinal = marker => marker.extraData.includes('final=1');
+const isFinal = marker => (marker.extraData ?? '').includes('final=1');
 
 /**
  * Whether two markers have the same user-visible content (ignoring id, index, and timestamps).
@@ -153,7 +154,7 @@ function sameContent(left, right) {
         && left.markerType === right.markerType
         && left.start === right.start
         && left.end === right.end
-        && left.extraData === right.extraData;
+        && (left.extraData ?? '') === (right.extraData ?? ''); // Same as MarkerDiffCondition, NULL and '' are equivalent.
 }
 
 /**
@@ -544,8 +545,10 @@ function planParentCommit(liveDb, forkDb, tagId, parentId, parentChanges, resolu
     // The same goes for any edited or deleted markers that haven't changed in live.
     const changesPending = liveRows.some(row => changedIds.has(row.id) && !sameInFork(row));
     if (plan.conflict && !changesPending && sameMarkerContent(liveRows, forkRows)) {
+        // Added and edited markers might have a different id in live (e.g. an edited marker that was deleted
+        // in live had to be added back with a new id), so make sure backup actions follow them.
         plan.alreadyApplied = true;
-        parentChanges.filter(change => change.operation === 'add').forEach(change => useLiveMarker(change.fork));
+        parentChanges.filter(change => change.fork).forEach(change => useLiveMarker(change.fork));
         return plan;
     }
 
@@ -577,7 +580,7 @@ function planParentCommit(liveDb, forkDb, tagId, parentId, parentChanges, resolu
             case 'edit':
                 if (liveById.has(change.markerId)) {
                     plan.updates.push(change.fork);
-                } else {
+                } else if (!useLiveMarker(change.fork)) {
                     // The marker we edited no longer exists in live, so add our version of it.
                     plan.inserts.push(change.fork);
                 }

@@ -103,6 +103,10 @@ class DetachedModeTest extends TestBase {
             this.detachedCommitRetryRemapsMarkerIdsTest,
             this.detachedCommitRetryDoesNotRemapTwiceTest,
             this.detachedCommitRetryDoesNotRemapTwiceAfterAdoptTest,
+            this.detachedCommitRetryRemapsReinsertedEditTest,
+            this.detachedCommitRetryMergesReinsertedEditTest,
+            this.detachedCommitKeepsNullMarkerColumnsTest,
+            this.detachedUndoKeepsNullMarkerColumnsTest,
             this.detachedCommitEditAfterBackupFailureTest,
             this.detachedCommitDiscardAfterBackupFailureTest,
             this.detachedCommitSessionFileWriteFailureTest,
@@ -1792,6 +1796,90 @@ INSERT INTO actions (
     }
 
     /**
+     * An edited marker that Plex deleted is added back to live, possibly with a new id. If the commit is interrupted
+     * before the backup database is updated, committing again should still move the edit to the marker's new id. */
+    detachedCommitRetryRemapsReinsertedEditTest() {
+        return this.#retryReinsertedEdit(false /*plexAddsCredits*/);
+    }
+
+    /**
+     * Same as above, but Plex makes other changes before we try again, so there's still a conflict to merge. */
+    detachedCommitRetryMergesReinsertedEditTest() {
+        return this.#retryReinsertedEdit(true /*plexAddsCredits*/);
+    }
+
+    /**
+     * @param {boolean} plexAddsCredits Whether Plex adds a marker to the item before committing again. */
+    async #retryReinsertedEdit(plexAddsCredits) {
+        const editedId = this.#insertLiveMarker(Episode1, 'intro', 1000, 5000);
+        const checkpoint = await this.#startSession();
+        await this.editMarker(editedId, 2000, 6000, 'intro');
+
+        // Simulate Plex deleting the marker and using its id for something else.
+        this.testDb.run('DELETE FROM taggings WHERE id=?;', [editedId]);
+        this.testDb.run(`INSERT INTO taggings (id, metadata_item_id, tag_id, \`index\`, text, created_at)
+            VALUES (?, ?, 2, 0, 'not a marker', (strftime('%s','now')));`, [editedId, Episode1]);
+        const { runInTransaction } = BackupManager;
+        await this.#failCommit(BackupManager, 'runInTransaction', operation => {
+            runInTransaction.call(BackupManager, () => {
+                operation();
+                throw new Error('Simulated interruption before saving to the backup database');
+            });
+        });
+
+        const [reinserted] = this.#liveMarkers(Episode1);
+        TestHelpers.verify(reinserted && reinserted.id !== editedId && reinserted.start === 2000,
+            `Expected the edited marker to be added back to live with a new id, found ${JSON.stringify(reinserted)}.`);
+        this.#verifySessionActions(checkpoint, [editedId]);
+
+        const expected = [reinserted];
+        if (plexAddsCredits) {
+            const creditsId = this.#insertLiveMarker(Episode1, 'credits', 500000, 590000);
+            expected.push({ id : creditsId, text : 'credits', start : 500000, end : 590000 });
+        }
+
+        await this.send(PostCommands.ServerRestart);
+        await this.#waitForDetachedStatus();
+        const result = await this.#previewAndCommit();
+        TestHelpers.verify(result.insertedMarkers === 0 && result.updatedMarkers === 0 && result.remappedMarkerIds === 1,
+            `Expected retry to only remap the edited marker, found ${JSON.stringify(result)}.`);
+        this.#verifyLiveMarkers(Episode1, expected);
+        this.#verifySessionActions(checkpoint, [reinserted.id]);
+        await this.#verifyPurgeAndRestore(Episode1, reinserted.id);
+    }
+
+    /**
+     * Plex leaves thumb_url and extra_data NULL for some markers (e.g. ads). Committing shouldn't turn them into empty strings. */
+    async detachedCommitKeepsNullMarkerColumnsTest() {
+        const editedId = this.#insertNullColumnMarker(Episode1, 1000, 5000);
+        await this.#startSession();
+        await this.editMarker(editedId, 2000, 6000, 'commercial');
+        await this.addMarker(Episode3, 1000, 5000, 'commercial');
+
+        await this.#previewAndCommit();
+        this.#verifyMarkerColumns(this.testDb, editedId, { start : 2000, thumb_url : null, extra_data : null });
+        const [added] = this.#liveMarkers(Episode3);
+        this.#verifyMarkerColumns(this.testDb, added?.id, { start : 1000, thumb_url : '', extra_data : null });
+    }
+
+    /**
+     * Same as above, but undoing the deletion of a marker in the fork. */
+    async detachedUndoKeepsNullMarkerColumnsTest() {
+        const markerId = this.#insertNullColumnMarker(Episode1, 1000, 5000);
+        await this.#startSession();
+        await this.send(PostCommands.DeleteMarker, { id : markerId });
+        await this.send(PostCommands.DetachedUndoChange, { markerId });
+
+        const fork = SqliteDatabase.OpenDatabase(
+            (await this.send(PostCommands.DetachedStatus)).forkDatabasePath, false /*allowCreate*/, { readonly : true });
+        try {
+            this.#verifyMarkerColumns(fork, markerId, { start : 1000, thumb_url : null, extra_data : null });
+        } finally {
+            fork.close();
+        }
+    }
+
+    /**
      * If we can't update the backup database, nothing should be written to live, so that
      * markers can still be changed before trying again. */
     async detachedCommitEditAfterBackupFailureTest() {
@@ -2418,6 +2506,29 @@ INSERT INTO actions (
             VALUES (?, 1, 99, ?, ?, ?, '', (strftime('%s','now')), ?);`,
         [parentId, markerType, start, end, ExtraData.get(markerType, final)]);
         return this.testDb.get('SELECT last_insert_rowid() AS id;').id;
+    }
+
+    /**
+     * Add an ad marker directly to the live database with a NULL thumb_url and extra_data, like Plex can.
+     * @param {number} parentId
+     * @param {number} start
+     * @param {number} end
+     * @returns {number} The new marker's id. */
+    #insertNullColumnMarker(parentId, start, end) {
+        this.testDb.run(`INSERT INTO taggings
+            (metadata_item_id, tag_id, \`index\`, text, time_offset, end_time_offset, thumb_url, created_at, extra_data)
+            VALUES (?, 1, 0, 'commercial', ?, ?, NULL, (strftime('%s','now')), NULL);`, [parentId, start, end]);
+        return this.testDb.get('SELECT last_insert_rowid() AS id;').id;
+    }
+
+    /**
+     * @param {SqliteDatabase} db
+     * @param {number} markerId
+     * @param {{ start: number, thumb_url: string|null, extra_data: string|null }} expected */
+    #verifyMarkerColumns(db, markerId, expected) {
+        const row = db.get('SELECT time_offset AS start, thumb_url, extra_data FROM taggings WHERE id=?;', [markerId]);
+        TestHelpers.verify(JSON.stringify(row) === JSON.stringify(expected),
+            `Expected marker ${markerId} to be ${JSON.stringify(expected)}, found ${JSON.stringify(row)}.`);
     }
 
     /**
