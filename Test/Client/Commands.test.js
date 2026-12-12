@@ -219,6 +219,22 @@ describe('Commands', () => {
             expect(err).toBeInstanceOf(FetchError);
         });
 
+        it('redirects to login.html relative to the base URL on 401', async () => {
+            vi.spyOn(globalThis, 'fetch').mockResolvedValue(mockJsonResponse({ Error : 'Unauthorized' }, false, 401));
+            const fakeWindow = { location : { href : 'http://localhost/markers/index.html' } };
+            vi.stubGlobal('window', fakeWindow);
+
+            try {
+                await ServerCommands.getSections();
+            } catch {
+                // Expected FetchError
+            } finally {
+                vi.unstubAllGlobals();
+            }
+
+            expect(String(fakeWindow.location)).toBe('http://localhost/markers/login.html?expired=1');
+        });
+
         it('throws FetchError when result is null', async () => {
             vi.spyOn(globalThis, 'fetch').mockResolvedValue(mockJsonResponse(null));
 

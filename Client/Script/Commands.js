@@ -47,7 +47,7 @@ async function jsonPostCore(url, body=null) {
                     // If we're not already at login.html, immediate redirect to it.
                     if (window.location.href.toLowerCase().indexOf('login.html') === -1) {
                         Log.warn('Authentication error, redirecting to login.');
-                        window.location = '/login.html?expired=1';
+                        window.location = new URL('login.html?expired=1', window.location.href);
                     }
                     break;
                 default:
