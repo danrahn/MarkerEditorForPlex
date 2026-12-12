@@ -68,6 +68,13 @@ async function setConfig(config, response) {
 
     const oldConfigState = Config.getValid();
     const newConfig = await Config.trySetConfig(config);
+    if (!newConfig.success) {
+        // Nothing was saved, so there's nothing to reload. Even if we didn't have a valid config before, reloading
+        // won't get us one, and without a config file at all it would try to run the command line setup.
+        sendJsonSuccess(response, newConfig);
+        return;
+    }
+
     switch (newConfig.config.state) {
         case ServerConfigState.FullReloadNeeded:
             await waitForServerEvent(ServerEvents.HardRestart, response, newConfig);

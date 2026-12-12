@@ -48,7 +48,9 @@ async function run() {
     DetachedSessionManager.CreateInstance(dataRoot);
     MarkerEditorConfig.SetRuntimeDatabasePath(DetachedSession.runtimeDatabasePath());
 
-    if (!argInfo.isTest) {
+    // Only check on first boot. A restart/resume/reload happens while the server (or the process, for a restart) is
+    // already running, and can't wait for setup on the command line.
+    if (!argInfo.isTest && GetServerState() === ServerState.FirstBoot) {
         await FirstRunConfig(dataRoot, argInfo.cliSetup);
     }
 

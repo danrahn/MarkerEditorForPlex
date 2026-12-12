@@ -1,4 +1,5 @@
 import { GetServerState, ServerState } from '../../Server/ServerState.js';
+import { Config } from '../../Server/Config/MarkerEditorConfig.js';
 import { PostCommands } from '../../Shared/PostCommands.js';
 import { ServerConfigState } from '../../Shared/ServerConfig.js';
 import { writeFileSync } from 'fs';
@@ -11,6 +12,7 @@ class ConfigBootstrapTest extends TestBase {
         super();
         this.testMethods = [
             this.invalidConfigStartsRunningWithoutConfig,
+            this.rejectedSetConfigDoesNotReload,
             this.setConfigRecoversFromRunningWithoutConfig,
         ];
     }
@@ -44,6 +46,34 @@ class ConfigBootstrapTest extends TestBase {
             `Expected invalid database setting, found ${JSON.stringify(config.database)}.`);
         TestHelpers.verify(config.database.invalidMessage === 'File does not exist',
             `Expected missing database message, found '${config.database.invalidMessage}'.`);
+    }
+
+    /**
+     * Ensure a set_config that fails validation while running without a valid config returns the failure without
+     * reloading the server. Nothing was saved, so there's nothing to reload, and outside of tests reloading without
+     * a config file used to fall into the blocking command line setup, which never answered the request. */
+    async rejectedSetConfigDoesNotReload() {
+        // Check both an invalid config file and a missing one (which can't happen in tests, so pretend it's missing).
+        for (const oldState of [ServerConfigState.Invalid, ServerConfigState.DoesNotExist]) {
+            const originalConfig = Config;
+            const getValid = originalConfig.getValid;
+            originalConfig.getValid = () => oldState;
+            try {
+                // The database still doesn't exist, so this can't be saved.
+                const config = await this.send(PostCommands.GetConfig);
+                const result = await this.sendBody(PostCommands.SetConfig, { config : JSON.stringify(config) });
+                TestHelpers.verify(result?.success === false,
+                    `Expected set_config to be rejected (oldState=${oldState}), found ${JSON.stringify(result)}.`);
+                TestHelpers.verify(result.config?.state === ServerConfigState.Invalid,
+                    `Expected rejected set_config state=${ServerConfigState.Invalid}, found ${result.config?.state}.`);
+                TestHelpers.verify(Config === originalConfig,
+                    `Expected a rejected set_config to not reload the server (oldState=${oldState}).`);
+                TestHelpers.verify(GetServerState() === ServerState.RunningWithoutConfig,
+                    `Expected server state=${ServerState.RunningWithoutConfig}, found ${GetServerState()}.`);
+            } finally {
+                originalConfig.getValid = getValid;
+            }
+        }
     }
 
     /**
