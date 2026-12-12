@@ -355,7 +355,7 @@ export class MarkerTable {
                 continue; // Ignore any rows that are not committed.
             }
 
-            if (row.markerId() !== markerId && row.endTime() > startTime && row.startTime() <= endTime) {
+            if (row.markerId() !== markerId && row.endTime() >= startTime && row.startTime() <= endTime) {
                 const message = markerId === -1 ?
                     `Consider expanding the range of the existing marker.` :
                     `Adjust this marker's timings or delete the other marker first to avoid overlap.`;

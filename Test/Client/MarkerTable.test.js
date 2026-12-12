@@ -181,5 +181,15 @@ describe('MarkerTable', () => {
             expect(table.checkValues(-1, 0, 4999)).toBe(true); // Strictly before
             expect(table.checkValues(-1, 10001, 12000)).toBe(true); // Strictly after
         });
+
+        it('rejects ranges that touch an existing marker, matching the server', () => {
+            const parentRow = createParentRow();
+            const table = MarkerTable.CreateMarkerTable([marker(5, 5000, 10000), marker(6, 20000, 30000)], parentRow, []);
+            expect(table.checkValues(-1, 10000, 12000)).toBe(false); // Add starting at an existing end
+            expect(table.checkValues(-1, 2000, 5000)).toBe(false); // Add ending at an existing start
+            expect(table.checkValues(6, 10000, 25000)).toBe(false); // Edit starting at another marker's end
+            expect(table.checkValues(5, 6000, 20000)).toBe(false); // Edit ending at another marker's start
+            expect(table.checkValues(5, 5000, 19999)).toBe(true); // Edit touching only its own bounds
+        });
     });
 });
