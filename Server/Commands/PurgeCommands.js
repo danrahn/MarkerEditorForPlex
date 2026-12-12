@@ -43,6 +43,13 @@ function restoreMarkers(restoreInfo, sectionId, resolveType) {
 
     // Handle re-added markers first - Plex-generated markers that were manually deleted, but were subsequently re-added to the database.
     const redeleted = BackupManager.redeleteMarkers(restoreInfo.redeleteIds, sectionId);
+
+    // These markers are already gone from Plex, so update the cache now in case reindexing or restoring fails below.
+    Log.tmi(`Removing ${redeleted.length} re-deleted marker(s) from marker cache.`);
+    for (const redeletedMarker of redeleted) {
+        MarkerCache?.removeMarkerFromCache(redeletedMarker.id);
+    }
+
     if (redeleted.length > 0) {
         reindexAfterRedelete(redeleted);
     }
@@ -63,9 +70,12 @@ function restoreMarkers(restoreInfo, sectionId, resolveType) {
 
     /** @type {MarkerDataMap} */
     const delMarkerMap = {};
-    Log.tmi(`Removing ${deletedMarkers} from marker cache.`);
-    for (const deletedMarker of deletedMarkers) {
+    Log.tmi(`Removing ${restoredMarkerData.deletedMarkers.length} overwritten marker(s) from marker cache.`);
+    for (const deletedMarker of restoredMarkerData.deletedMarkers) {
         MarkerCache?.removeMarkerFromCache(deletedMarker.id);
+    }
+
+    for (const deletedMarker of deletedMarkers) {
         (delMarkerMap[deletedMarker.parentId] ??= []).push(deletedMarker);
     }
 

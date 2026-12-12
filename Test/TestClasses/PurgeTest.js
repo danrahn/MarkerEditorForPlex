@@ -4,6 +4,7 @@ import TestHelpers from '../TestHelpers.js';
 import { ServerEvents, waitForServerEvent } from '../../Server/ServerEvents.js';
 import { Config } from '../../Server/Config/MarkerEditorConfig.js';
 import { ConsoleLog } from '../../Shared/ConsoleLog.js';
+import { MarkerCache } from '../../Server/MarkerCacheManager.js';
 import { MarkerConflictResolution } from '../../Shared/PlexTypes.js';
 import { PostCommands } from '../../Shared/PostCommands.js';
 
@@ -25,6 +26,7 @@ class PurgeTest extends TestBase {
             this.restorePurgesMergeSameTimingsTest,
             this.restorePurgesWithIgnoreConflictTest,
             this.restorePurgesWithRedeleteTest,
+            this.redeleteThenFailedRestoreUpdatesCacheTest,
             this.purgeOfEditedMarkerTest,
             this.purgeOfFinalCreditsMarkerPreservesFlagsTest,
             this.allPurgesEmptySectionReturnsEmptyTest,
@@ -419,6 +421,32 @@ class PurgeTest extends TestBase {
         const liveMarkers = markerMap[episode.Id] || [];
         TestHelpers.verify(!liveMarkers.some(m => m.id === regenerated.id),
             `Expected regenerated marker ${regenerated.id} to be removed from live DB after redelete.`);
+    }
+
+    /**
+     * If the restore half of a restore_purge request fails after re-deleting markers, the
+     * re-deleted markers are already gone from Plex, so they must also be gone from the marker cache. */
+    async redeleteThenFailedRestoreUpdatesCacheTest() {
+        const episode = TestBase.DefaultMetadata.Show1.Season1.Episode1;
+        const original = await this.addMarker(episode.Id, 8000, 24000, 'intro');
+        await this.send(PostCommands.DeleteMarker, { id : original.id });
+        const regenerated = await this.addMarker(episode.Id, 8000, 24000, 'intro');
+        TestHelpers.verify(MarkerCache.markerExists(regenerated.id),
+            `Expected regenerated marker ${regenerated.id} to be in the marker cache.`);
+
+        // The restore id doesn't exist in the backup database, so the restore throws after the re-delete.
+        {
+            using _expectFailure = new ExpectLog(ConsoleLog.Level.Error);
+            const response = await this.#restorePurges(
+                [999999], 1 /*sectionId*/, [{ oldId : original.id, newId : regenerated.id }], true /*raw*/);
+            await TestHelpers.verifyBadRequest(response, 'restore of a nonexistent marker');
+        }
+
+        const markerMap = await this.send(PostCommands.Query, { keys : episode.Id });
+        TestHelpers.verify(!(markerMap[episode.Id] || []).some(m => m.id === regenerated.id),
+            `Expected regenerated marker ${regenerated.id} to be removed from live DB after redelete.`);
+        TestHelpers.verify(!MarkerCache.markerExists(regenerated.id),
+            `Expected regenerated marker ${regenerated.id} to be removed from the marker cache after redelete.`);
     }
 
     /**
