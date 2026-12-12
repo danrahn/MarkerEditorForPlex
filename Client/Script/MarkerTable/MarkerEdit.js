@@ -52,6 +52,17 @@ class MarkerEdit {
     #committing = false;
 
     /**
+     * Incremented every time a new edit session starts, so a request can tell whether
+     * the session it was sent from has since been canceled and replaced.
+     * @type {number} */
+    #session = 0;
+
+    /**
+     * Whether this edit session is currently being torn down.
+     * @type {boolean} */
+    #resetting = false;
+
+    /**
      * Chapters associated with this marker's media item.
      * @type {ChapterData[]} */
     #chapters;
@@ -93,6 +104,7 @@ class MarkerEdit {
         startInChapterMode ||= (this.markerRow.forAdd() && this.#stickyAddSettings.chapterMode());
         this.editing = true;
         this.#committing = false;
+        ++this.#session;
         this.#buildMarkerType();
         this.#buildTimeEdit();
         this.#buildConfirmCancel();
@@ -387,13 +399,23 @@ class MarkerEdit {
         }
 
         this.#committing = true;
+        const session = this.#session;
         try {
             const rawMarkerData = await ServerCommands.edit(markerType, markerId, startTime, endTime, +final);
             const editedMarker = new MarkerData().setFromJson(rawMarkerData);
-            this.markerRow.baseItemRow().baseItem().markerTable().editMarker(editedMarker);
-            this.resetAfterEdit();
+
+            // The user may have canceled this session while the request was in flight. If the row has already
+            // been reset, it has to be reset again to show the new values. If a new session has started, leave it
+            // alone, since the row will show the new values once that session ends.
+            this.markerRow.baseItemRow().baseItem().markerTable().editMarker(editedMarker, !this.editing /*forceReset*/);
+            if (session === this.#session) {
+                this.resetAfterEdit();
+            }
         } catch (err) {
-            this.#onMarkerEditCancel();
+            if (session === this.#session) {
+                this.#onMarkerEditCancel();
+            }
+
             errorResponseOverlay('Sorry, something went wrong with that request.', err);
         }
     }
@@ -503,7 +525,7 @@ class MarkerEdit {
             return base + post;
         })('chapterSelectContainer');
 
-        const select = $select(null,
+        const select = $select(id,
             this.#onChapterInputChanged.bind(this),
             {
                 class : 'editByChapter',
@@ -592,8 +614,14 @@ class MarkerEdit {
 
     /**
      * Removes the editable input fields from a marker that was in edit mode, reverting back to static values.
+     * Does nothing if the row isn't being edited, or is already being reset.
      * @returns {Promise<void>} */
     async resetAfterEdit() {
+        if (!this.editing || this.#resetting) {
+            return;
+        }
+
+        this.#resetting = true;
         await this.onBeforeReset();
         const options = this.markerRow.row().children[4];
         const chapterToggle = $$('.chapterToggle', options);
@@ -605,6 +633,7 @@ class MarkerEdit {
 
         this.markerRow.reset();
         this.editing = false;
+        this.#resetting = false;
         Tooltip.dismiss();
         this.onAfterReset();
     }
@@ -717,23 +746,17 @@ class ThumbnailMarkerEdit extends MarkerEdit {
     }
 
     /**
-     * In addition to the parent's fade-out, contract our thumbnails if they're showing as part of the reset. */
+     * In addition to the parent's fade-out, restore the row's text alignment and contract
+     * our thumbnails if they're showing as part of the reset. */
     onBeforeReset() {
+        // We ensure the marker type stays at the top of the cell when thumbnails are present,
+        // but that can mess with normal text alignment once we're done editing.
+        this.#toggleRowTextAlignment();
         if (this.#thumbnails.visible()) {
             this.#thumbnails.toggleThumbnails(null, null, 150 /*duration*/);
         }
 
         return super.onBeforeReset();
-    }
-
-    /**
-     * Restore the original marker row state after completing an edit session. */
-    resetAfterEdit() {
-        // We ensure the marker type stays at the top of the cell when thumbnails are present,
-        // but that can mess with normal text alignment once we're done editing.
-        this.#toggleRowTextAlignment();
-        // this.#thumbnails.resetAfterEdit();
-        return super.resetAfterEdit();
     }
 
     /**

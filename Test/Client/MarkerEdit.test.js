@@ -41,6 +41,7 @@ import { animateOpacity, slideUp } from '../../Client/Script/AnimationHelpers.js
 import { errorResponseOverlay, errorToast } from '../../Client/Script/ErrorHandling.js';
 import { Attributes } from '../../Client/Script/DataAttributes.js';
 import { ClientSettings } from '../../Client/Script/ClientSettings.js';
+import { ExistingMarkerRow } from '../../Client/Script/MarkerTable/MarkerTableRow.js';
 import { MarkerAddStickySettings } from '../../Client/Script/StickySettings/index.js';
 import { MarkerEdit } from '../../Client/Script/MarkerTable/MarkerEdit.js';
 import { MarkerTable } from '../../Client/Script/MarkerTable/MarkerTable.js';
@@ -391,4 +392,106 @@ describe('MarkerEdit repeated confirmation', () => {
             await tryConfirmAll();
             expect(request[operation]).toHaveBeenCalledTimes(2);
         });
+
+    const markerRow = () => table.table().querySelector('.markerRow');
+
+    /** Whether each of the first three columns of the marker row is top-aligned. */
+    const alignment = () => [...markerRow().children].slice(0, 3).map(c => c.classList.contains('topAlignedPlainText'));
+
+    /** The start and end times shown in a marker row that isn't being edited. */
+    const displayedTimes = () => [1, 2].map(i => +markerRow().children[i].querySelector('span[title]').title);
+
+    const cancelEditOutcomes = cancelOutcomes.filter(([operation]) => operation === 'edit').map(([, ...rest]) => rest);
+
+    it.each(cancelEditOutcomes)('edit (%s): a pending request canceled with %s does not end a new session (%s)',
+        async (variant, cancel, outcome) => {
+            createTable(variant);
+            const staticAlignment = alignment();
+            startSession('edit', variant);
+            const editAlignment = alignment();
+            const canceled = deferRequest('edit');
+            confirmBy.click();
+            const canceledResponse = response('edit');
+            cancelBy[cancel]();
+            await flush();
+            expect(inSession()).toBe(false);
+
+            startSession('edit', variant);
+            outcomes[outcome](canceled, canceledResponse);
+            await flush();
+            expect(inSession()).toBe(true);
+            expect(alignment()).toEqual(editAlignment);
+            expect(errorResponseOverlay).toHaveBeenCalledTimes(outcome === 'failure' ? 1 : 0);
+
+            // The table reflects the result of the canceled request once the new session ends.
+            cancelBy.click();
+            await flush();
+            expect(inSession()).toBe(false);
+            expect(alignment()).toEqual(staticAlignment);
+            expect(displayedTimes()).toEqual(outcome === 'success' ? initialTimes.edit : [60000, 120000]);
+        });
+
+    it.each(cancelEditOutcomes)('edit (%s): a pending request canceled with %s only resets the row once (%s)',
+        async (variant, cancel, outcome) => {
+            createTable(variant);
+            const staticAlignment = alignment();
+            startSession('edit', variant);
+            const canceled = deferRequest('edit');
+            confirmBy.click();
+            const canceledResponse = response('edit');
+            cancelBy[cancel]();
+            await flush();
+            expect(inSession()).toBe(false);
+
+            outcomes[outcome](canceled, canceledResponse);
+            await flush();
+            expect(alignment()).toEqual(staticAlignment);
+            expect(displayedTimes()).toEqual(outcome === 'success' ? initialTimes.edit : [60000, 120000]);
+            expect(table.markers().map(m => [m.start, m.end])).toEqual([displayedTimes()]);
+
+            // The row can still be edited normally.
+            startSession('edit', variant);
+            const deferred = deferRequest('edit');
+            confirmBy.click();
+            deferred.resolve(response('edit'));
+            await flush();
+            expect(alignment()).toEqual(staticAlignment);
+            expect(displayedTimes()).toEqual(initialTimes.edit);
+        });
+
+    it.each(variants)('edit (%s): canceling repeatedly while fading out only resets the row once', async variant => {
+        createTable(variant);
+        const staticAlignment = alignment();
+        startSession('edit', variant);
+        const reset = vi.spyOn(ExistingMarkerRow.prototype, 'reset');
+        fade = Promise.withResolvers();
+        cancelBy.click();
+        cancelBy.click();
+        cancelBy.Escape();
+        fade.resolve();
+        await flush();
+        expect(inSession()).toBe(false);
+        expect(reset).toHaveBeenCalledOnce();
+        expect(alignment()).toEqual(staticAlignment);
+        reset.mockRestore();
+
+        // The next session isn't affected either.
+        startSession('edit', variant);
+        cancelBy.click();
+        await flush();
+        expect(inSession()).toBe(false);
+        expect(alignment()).toEqual(staticAlignment);
+    });
+
+    it('chapter dropdowns are labeled', () => {
+        createTable('chapters');
+        startSession('edit', 'chapters');
+        const holders = document.querySelectorAll('.chapterSelect');
+        expect(holders.length).toBe(2);
+        for (const holder of holders) {
+            const label = holder.querySelector('label');
+            expect(label.htmlFor).toBeTruthy();
+            expect(document.getElementById(label.htmlFor)).toBe(holder.querySelector('select'));
+        }
+    });
 });
