@@ -289,9 +289,23 @@ WHERE t.tag_id=$tagId`;
         const fullPath = join(backupDir, `Import-${randomUUID()}.db`);
         writeFileSync(fullPath, dbData);
 
+        /** Tracks whether we've started writing to the Plex database. */
+        const importState = { restoreStarted : false };
         let stats;
         try {
-            stats = DatabaseImportExport.#doImport(fullPath, sectionId, resolveType);
+            stats = DatabaseImportExport.#doImport(fullPath, sectionId, resolveType, importState);
+        } catch (err) {
+            // Earlier libraries (or part of the failed one) may have already been written to the Plex
+            // database, so make sure our caches reflect that instead of waiting for a restart.
+            if (importState.restoreStarted) {
+                try {
+                    await DatabaseImportExport.#rebuildCaches();
+                } catch (rebuildErr) {
+                    Log.error(rebuildErr.message, 'Unable to rebuild caches after a failed import');
+                }
+            }
+
+            throw err;
         } finally {
             // Try to delete the temporarily uploaded file, even if the import failed. Not a big deal if we can't though
             try {
@@ -301,21 +315,64 @@ WHERE t.tag_id=$tagId`;
             }
         }
 
-        // Success. Instead of trying to properly adjust everything, rebuild necessary caches from
-        // scratch, since this shouldn't be a common action, so efficiency isn't super important.
+        await DatabaseImportExport.#rebuildCaches();
+        return stats;
+    }
+
+    /**
+     * Instead of trying to properly adjust everything after an import, rebuild necessary caches from
+     * scratch, since this shouldn't be a common action, so efficiency isn't super important. */
+    static async #rebuildCaches() {
         await Promise.all([
             waitForServerEvent(
                 ServerEvents.ReloadMarkerStats, Config.extendedMarkerStats(), PlexQueries.database(), PlexQueries.markerTagId()),
             waitForServerEvent(ServerEvents.RebuildPurgedCache)]);
-        return stats;
+    }
+
+    /**
+     * Create the error to surface when importing markers into a library fails. If other markers have
+     * already been written to the Plex database, make it clear that the import wasn't a no-op.
+     * @param {Error} err The original error.
+     * @param {number} failedSection The library that failed to import.
+     * @param {number[]} importedSections The libraries that were successfully imported.
+     * @param {boolean} failedAfterRestore Whether the failed library's markers were written before the failure. */
+    static #importError(err, failedSection, importedSections, failedAfterRestore) {
+        if (importedSections.length === 0 && !failedAfterRestore) {
+            return err;
+        }
+
+        /** @type {{[sectionId: number]: string}} */
+        const names = {};
+        try {
+            for (const library of PlexQueries.getLibraries()) {
+                names[library.id] = `"${library.name}"`;
+            }
+        } catch (libraryErr) {
+            Log.warn(libraryErr.message, 'Unable to retrieve library names for import error');
+        }
+
+        const libraryName = id => names[id] ?? `library ${id}`;
+        let message = `Marker import was only partially applied. `;
+        if (importedSections.length > 0) {
+            message += `Markers were imported into ${importedSections.map(libraryName).join(', ')}, but `;
+        }
+
+        message += `importing markers into ${libraryName(failedSection)} failed`;
+        if (failedAfterRestore) {
+            message += ` after its markers were written to the Plex database`;
+        }
+
+        const serverError = ServerError.FromDbError(err);
+        return new ServerError(`${message}: ${err.message}`, serverError.code);
     }
 
     /**
      * Read the newly uploaded database file and attempt to import its markers into this section (or server)
      * @param {string} importedFile Full path to the uploaded database file.
      * @param {number} sectionId Section ID to apply markers to. -1 to apply server-wide
-     * @param {number} resolveType The MarkerConflictResolution type */
-    static #doImport(importedFile, sectionId, resolveType) {
+     * @param {number} resolveType The MarkerConflictResolution type
+     * @param {{ restoreStarted: boolean }} importState Set when we start writing to the Plex database. */
+    static #doImport(importedFile, sectionId, resolveType, importState) {
         let db;
         try {
             db = SqliteDatabase.OpenDatabase(importedFile, false /*allowCreate*/);
@@ -434,6 +491,8 @@ WHERE (base.metadata_type=1 OR base.metadata_type=4)`;
             ignored : 0
         };
 
+        /** @type {number[]} Libraries whose markers were successfully imported. */
+        const importedSections = [];
         for (const [sectionIdToUpdate, sectionInfo] of Object.entries(sectionsToUpdate)) {
             const itemsToUpdate = Object.keys(sectionInfo.items).length;
             if (itemsToUpdate === 0) {
@@ -442,40 +501,49 @@ WHERE (base.metadata_type=1 OR base.metadata_type=4)`;
             }
 
             Log.info(`Attempting to restore markers for ${itemsToUpdate} items in section ${sectionIdToUpdate}`);
-            const restoredMarkerData = PlexQueries.bulkRestore(
-                sectionInfo.items,
-                parseInt(sectionIdToUpdate),
-                sectionInfo.sectionType,
-                resolveType);
+            importState.restoreStarted = true;
+            let restored = false;
+            try {
+                const restoredMarkerData = PlexQueries.bulkRestore(
+                    sectionInfo.items,
+                    parseInt(sectionIdToUpdate),
+                    sectionInfo.sectionType,
+                    resolveType);
+                restored = true;
 
-            // Add changed markers to the backup database. While we'll clear out the BackupManager after this
-            // action, we still want the database to know about these changes so they can be restored if needed.
-            BackupManager.recordAdds(restoredMarkerData.newMarkers.map(x => new MarkerData(x)));
-            BackupManager.recordDeletes(restoredMarkerData.deletedMarkers.map(x => new MarkerData(x)));
-            /** @type {OldMarkerTimings} */
-            const oldMarkerTimings = {};
-            /** @type {MarkerData[]} */
-            const editedMarkers = [];
-            // Copied from MarkerBackupManager. Can this be shared?
-            for (const mod of restoredMarkerData.modifiedMarkers) {
-                const edited = mod.marker;
-                const newData = mod.newData;
-                oldMarkerTimings[edited.id] = { start : edited.start, end : edited.end };
-                edited.start = newData.newStart;
-                edited.end = newData.newEnd;
-                edited.modified_date = newData.newModified;
-                edited.marker_type = newData.newType;
-                edited.final = newData.newFinal;
-                editedMarkers.push(new MarkerData(edited));
+                // Add changed markers to the backup database. While we'll clear out the BackupManager after this
+                // action, we still want the database to know about these changes so they can be restored if needed.
+                BackupManager.recordAdds(restoredMarkerData.newMarkers.map(x => new MarkerData(x)));
+                BackupManager.recordDeletes(restoredMarkerData.deletedMarkers.map(x => new MarkerData(x)));
+                /** @type {OldMarkerTimings} */
+                const oldMarkerTimings = {};
+                /** @type {MarkerData[]} */
+                const editedMarkers = [];
+                // Copied from MarkerBackupManager. Can this be shared?
+                for (const mod of restoredMarkerData.modifiedMarkers) {
+                    const edited = mod.marker;
+                    const newData = mod.newData;
+                    oldMarkerTimings[edited.id] = { start : edited.start, end : edited.end };
+                    edited.start = newData.newStart;
+                    edited.end = newData.newEnd;
+                    edited.modified_date = newData.newModified;
+                    edited.marker_type = newData.newType;
+                    edited.final = newData.newFinal;
+                    editedMarkers.push(new MarkerData(edited));
+                }
+
+                BackupManager.recordEdits(editedMarkers, oldMarkerTimings);
+
+                stats.added += restoredMarkerData.newMarkers.length;
+                stats.identical += restoredMarkerData.identicalMarkers.length;
+                stats.deleted += restoredMarkerData.deletedMarkers.length;
+                stats.modified += restoredMarkerData.modifiedMarkers.length;
+                stats.ignored += restoredMarkerData.ignoredActions.length;
+            } catch (err) {
+                throw DatabaseImportExport.#importError(err, parseInt(sectionIdToUpdate), importedSections, restored);
             }
 
-            BackupManager.recordEdits(editedMarkers, oldMarkerTimings);
-
-            stats.added += restoredMarkerData.newMarkers.length;
-            stats.identical += restoredMarkerData.identicalMarkers.length;
-            stats.deleted += restoredMarkerData.deletedMarkers.length;
-            stats.modified += restoredMarkerData.modifiedMarkers.length;
-            stats.ignored += restoredMarkerData.ignoredActions.length;
+            importedSections.push(parseInt(sectionIdToUpdate));
         }
 
         const ll = (k, v) => `\n\t\t${k}: ${v}`;

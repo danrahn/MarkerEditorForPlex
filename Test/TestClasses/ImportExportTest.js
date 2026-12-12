@@ -14,6 +14,7 @@ import { syncBuiltinESMExports } from 'module';
 import { ExtraData, PlexQueries } from '../../Server/PlexQueryManager.js';
 import { Readable, Writable } from 'stream';
 import { DatabaseImportExport } from '../../Server/ImportExport.js';
+import { MarkerCache } from '../../Server/MarkerCacheManager.js';
 import { MarkerConflictResolution } from '../../Shared/PlexTypes.js';
 import { MarkerType } from '../../Shared/MarkerType.js';
 import { ProjectRoot } from '../../Server/Config/MarkerEditorConfig.js';
@@ -68,6 +69,7 @@ class ImportExportTest extends TestBase {
             this.canceledExportClosesFile,
             this.failedExportClosesDatabase,
             this.failedExportRemovesPartialFile,
+            this.partialServerImportRebuildsCaches,
         ];
     }
 
@@ -912,6 +914,49 @@ class ImportExportTest extends TestBase {
     }
 
     /**
+     * If a server-wide import fails partway through, the libraries that were already imported are committed
+     * to the Plex database, so the marker cache should be rebuilt to include them, and the error should say
+     * that the import was partially applied. */
+    async partialServerImportRebuildsCaches() {
+        const episodeId = TestBase.DefaultMetadata.Show1.Season2.Episode1.Id;
+        // DefaultMetadata.Show1.Season2.Episode1 (section 1) and DefaultMetadata.Movie1 (section 2)
+        this.#writeImportDb([
+            ['intro', 0, 10000, undefined, 1000, ExtraData.Intro, '6'],
+            ['intro', 0, 10000, undefined, 1000, ExtraData.Intro, '00'],
+        ]);
+
+        // Let the first library succeed, but fail the second.
+        const { bulkRestore } = PlexQueries;
+        const restoredSections = [];
+        PlexQueries.bulkRestore = (actions, sectionId, ...rest) => {
+            if (restoredSections.length > 0) {
+                throw new Error('Simulated SQLITE_BUSY');
+            }
+
+            restoredSections.push(sectionId);
+            return bulkRestore.call(PlexQueries, actions, sectionId, ...rest);
+        };
+
+        let payload;
+        try {
+            const response = await this.#submitImport(-1 /*sectionId*/, MarkerConflictResolution.Overwrite);
+            payload = await this.#verifyImportError(response, 500, 'partially failed server-wide import');
+        } finally {
+            PlexQueries.bulkRestore = bulkRestore; // eslint-disable-line require-atomic-updates
+        }
+
+        TestHelpers.verify(restoredSections.length === 1 && restoredSections[0] === 1,
+            `Expected only section 1 to be restored, found ${JSON.stringify(restoredSections)}.`);
+        const added = this.testDb.all('SELECT id FROM taggings WHERE metadata_item_id=? AND tag_id=?;',
+            [episodeId, PlexQueries.markerTagId()]);
+        TestHelpers.verify(added.length === 1, `Expected the section 1 marker to be committed, found ${added.length} markers.`);
+        TestHelpers.verify(MarkerCache.markerExists(added[0].id),
+            `Expected the marker cache to be rebuilt with the imported marker ${added[0].id}.`);
+        TestHelpers.verify(/partially applied/i.test(payload.Error),
+            `Expected the error to say the import was partially applied, found "${payload.Error}".`);
+    }
+
+    /**
      * Imported markers should also be written to the item's media parts if writeExtraData is enabled. */
     async importWritesExtraData() {
         const restoreLegacyExtraData = this.useModernExtraData();
@@ -1004,6 +1049,7 @@ class ImportExportTest extends TestBase {
         const payload = JSON.parse(data.toString());
         TestHelpers.verify(typeof payload.Error === 'string' && payload.Error.length > 0,
             `Expected ${testCase} response to include an Error string, found ${JSON.stringify(payload)}.`);
+        return payload;
     }
 
     /**
