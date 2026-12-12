@@ -8,7 +8,6 @@ import { GetServerState, ServerState } from '../../Server/ServerState.js';
 import { ServerConfigState, ServerSettings, SslState } from '../../Shared/ServerConfig.js';
 import AuthenticationConfig from '../../Server/Config/AuthenticationConfig.js';
 import { Config } from '../../Server/Config/MarkerEditorConfig.js';
-import { getDefaultPlexDataPath } from '../../Server/Config/ConfigHelpers.js';
 import { PostCommands } from '../../Shared/PostCommands.js';
 import { testHostPort } from '../../Server/ServerHelpers.js';
 
@@ -65,14 +64,20 @@ export default class ConfigTest extends TestBase {
     className() { return 'ConfigTest'; }
 
     /**
-     * Ensure that an empty configuration is considered valid */
+     * Ensure that an empty configuration is considered valid. The default data path comes from the request, so use
+     * a fake Plex data directory built from the test database, never the real Plex data directory on this machine. */
     async validateEmptyConfig() {
-        // NOTE: This class is expected to fail if Marker Editor is unable to find the Plex data path automatically
-        const dataPath = getDefaultPlexDataPath();
+        const dataPath = join(TestBase.root, 'FakePlexData');
+        const databaseDir = join(dataPath, 'Plug-in Support', 'Databases');
+        const databasePath = join(databaseDir, 'com.plexapp.plugins.library.db');
+        fs.rmSync(dataPath, { recursive : true, force : true });
+        fs.mkdirSync(databaseDir, { recursive : true });
+        fs.copyFileSync(TestBase.testDbPath, databasePath);
+
         /** @type {SerializedConfig} */
         const defaultConfig = {
             dataPath : this.#testValue(null, dataPath),
-            database : this.#testValue(null, join(dataPath, 'Plug-in Support', 'Databases', 'com.plexapp.plugins.library.db')),
+            database : this.#testValue(null, databasePath),
             host : this.#testValue(null, 'localhost'),
             port : this.#testValue(null, 3232),
             baseUrl : this.#testValue(null, '/'),
@@ -100,14 +105,16 @@ export default class ConfigTest extends TestBase {
             pathMappings : this.#testValue(null, [])
         };
 
-        const form = new FormData();
-        form.append('config', defaultConfig);
         try {
             /** @type {SerializedConfig} */
             const newConfig = await this.sendBody(PostCommands.ValidateConfig, { config : JSON.stringify(defaultConfig) });
-            TestHelpers.verify(newConfig.dataPath?.value === null && newConfig.dataPath?.defaultValue === dataPath);
-        }  catch {
-            TestHelpers.verify(false, 'ValidateConfig POST command failed');
+            TestHelpers.verify(newConfig.dataPath?.value === null && newConfig.dataPath?.defaultValue === dataPath,
+                `Expected the default data path to be kept, found ${JSON.stringify(newConfig.dataPath)}.`);
+            TestHelpers.verify(newConfig.dataPath.isValid && newConfig.database?.isValid,
+                `Expected the default data and database paths to be valid, found ` +
+                `${JSON.stringify(newConfig.dataPath)} and ${JSON.stringify(newConfig.database)}.`);
+        } finally {
+            fs.rmSync(dataPath, { recursive : true, force : true });
         }
     }
 
@@ -1037,7 +1044,7 @@ export default class ConfigTest extends TestBase {
      * Validating a bad data path while the current config is fine shouldn't mark the config as invalid. */
     async validatingBadDataPathKeepsConfigValidTest() {
         const result = await this.#configValueTestResult(
-            ServerSettings.DataPath, this.#testValue(join(TestBase.root, 'missing-plex-data-path'), getDefaultPlexDataPath()));
+            ServerSettings.DataPath, this.#testValue(join(TestBase.root, 'missing-plex-data-path'), join(TestBase.root, 'FakePlexData')));
         TestHelpers.verify(result?.isValid === false && !!result.invalidMessage,
             `Expected a missing data path to be invalid, found ${JSON.stringify(result)}.`);
 
