@@ -16,6 +16,9 @@ import FirstRunConfig from '../../Server/Config/FirstRunConfig.js';
 import Sqlite3Store from '../../Server/Authentication/SqliteSessionStore.js';
 import { User } from '../../Server/Authentication/Authentication.js';
 
+import { getPostCommand } from '../../Server/Commands/PostCommand.js';
+import ServerError from '../../Server/ServerError.js';
+
 import { ConsoleLog } from '../../Shared/ConsoleLog.js';
 import { PostCommands } from '../../Shared/PostCommands.js';
 import { ServerConfigState } from '../../Shared/ServerConfig.js';
@@ -42,6 +45,7 @@ class AuthTest extends TestBase {
             this.unauthenticatedGetRequestsFail,
             this.lifecycleCommandsRequireHarnessToken,
             this.loginLogoutCycle,
+            this.logoutSessionDestroyFailureRejects,
             this.changePasswordRequiresAuthentication,
             this.changePasswordValidation,
             this.changePasswordRotatesCredentials,
@@ -199,6 +203,47 @@ class AuthTest extends TestBase {
         }
 
         await TestHelpers.verifyError(response, 401, 'logout while already signed out');
+    }
+
+    /**
+     * If the session store fails to destroy the session, logout should reject with a 500 error
+     * instead of throwing an uncaught exception and never settling. */
+    async logoutSessionDestroyFailureRejects() {
+        await this.#setInitialPassword();
+
+        // Swap out the server's handler, which would exit the process.
+        const uncaught = [];
+        const listeners = process.listeners('uncaughtException');
+        process.removeAllListeners('uncaughtException');
+        process.on('uncaughtException', err => uncaught.push(err));
+
+        let cookieCleared = false;
+        const request = {
+            session : {
+                authenticated : true,
+                // Session stores report errors asynchronously.
+                destroy : callback => setImmediate(() => callback(new Error('Simulated session store failure'))),
+            },
+        };
+
+        const response = { clearCookie : () => { cookieCleared = true; } };
+        let result;
+        try {
+            const logout = getPostCommand(PostCommands.Logout).handler()({ r : () => request, response : () => response });
+            const timeout = new Promise(resolve => { setTimeout(() => resolve('timed out'), 1000); });
+            result = await Promise.race([logout.then(() => 'resolved', err => err), timeout]);
+        } finally {
+            process.removeAllListeners('uncaughtException');
+            listeners.forEach(listener => process.on('uncaughtException', listener));
+        }
+
+        TestHelpers.verify(uncaught.length === 0,
+            `Expected no uncaught exceptions during logout, found: ${uncaught.map(err => err.message).join(', ')}`);
+        TestHelpers.verify(result instanceof ServerError && result.code === 500,
+            `Expected logout to reject with a 500 ServerError, found ${result?.code ?? ''} ${result?.message ?? result}.`);
+        TestHelpers.verify(cookieCleared, 'Expected logout to clear the session cookie even when destroying the session fails.');
+
+        this.#verifySuccess(await this.send(PostCommands.Logout), 'logout after simulated failure');
     }
 
     /**

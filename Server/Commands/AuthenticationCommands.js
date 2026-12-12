@@ -34,11 +34,12 @@ function logout(request, response) {
         throw new ServerError('Unexpected call to /logout - user is not signed in.', 400);
     }
 
-    return new Promise(resolve => {
+    return new Promise((resolve, reject) => {
         request.session.destroy(err => {
             response.clearCookie('markereditor.sid');
             if (err) {
-                throw new ServerError(`Failed to logout: ${err.message}`, 500);
+                reject(new ServerError(`Failed to logout: ${err.message}`, 500));
+                return;
             }
 
             resolve();
