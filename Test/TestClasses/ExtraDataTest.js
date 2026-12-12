@@ -55,6 +55,7 @@ class ExtraDataTest extends TestBase {
             this.unrelatedDataIsPreserved,
             this.unusableExtraDataIsSkipped,
             this.malformedMarkerDataIsReplaced,
+            this.validationIsNotReusedAcrossDatabases,
         ];
     }
 
@@ -352,6 +353,31 @@ class ExtraDataTest extends TestBase {
                 `Expected the other part to be updated, found ${expected}`);
             this.#verifyValue(this.#partFromId(badPart), expected, `part with ${extraData}`);
             end += 5000;
+        }
+    }
+
+    /**
+     * Validating existing extra_data shouldn't be cached across database connections. Once the server reconnects
+     * (e.g. after a soft restart or switching databases), the new database's data must be validated before we write to it. */
+    async validationIsNotReusedAcrossDatabases() {
+        // Setup already validated the (empty) marker data of the current connection.
+        await this.#setWriteExtraData(false);
+        const movie = TestBase.DefaultMetadata.Movie1;
+        this.testDb.run('UPDATE media_parts SET extra_data=? WHERE id=?;',
+            ['{"pv:intros":"{bad","pv:version":"5","url":"pv%3Aintros=%7Bbad&pv%3Aversion=5"}', this.#partIds(movie.Id)[0]]);
+        await this.suspend();
+        await this.resume();
+
+        const errors = BaseLog.getHitCount(ConsoleLog.Level.Error);
+        const config = await this.send(PostCommands.GetConfig);
+        config.writeExtraData.value = true;
+        await this.sendBody(PostCommands.SetConfig, { config : JSON.stringify(config) });
+        this.#verifyValue(BaseLog.getHitCount(ConsoleLog.Level.Error) - errors, 1, 'error count when enabling writeExtraData');
+
+        const episodeId = TestBase.DefaultMetadata.Show1.Season1.Episode1.Id;
+        await this.addMarker(episodeId, 1000, 5000, 'intro');
+        for (const partId of this.#partIds(episodeId)) {
+            this.#verifyValue(this.#partFromId(partId), BaseExtraData, `part ${partId} of episode ${episodeId}`);
         }
     }
 

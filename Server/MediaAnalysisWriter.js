@@ -119,18 +119,25 @@ export class MediaAnalysisWriter {
     }
 
     /**
-     * Cached validation result. Must start as undefined (not false) so ??= below actually runs validation.
-     * @type {boolean|undefined} */
-    static #valid;
+     * Cached validation results, keyed by database connection, so a soft restart or switching
+     * databases validates the new connection instead of reusing the old connection's result.
+     * @type {WeakMap<SqliteDatabase, boolean>} */
+    static #valid = new WeakMap();
 
     /**
      * Checks if the database has the expected data for intros, credits, and commercials.
      * @param {SqliteDatabase} db */
     static hasExpectedData(db) {
-        // Only validate once per session.
-        return MediaAnalysisWriter.#valid ??= MediaAnalysisWriter.#validateMarkerType(db, 'intros', AttributeKeys.Intro, 'pv:intros":"{')
-            && MediaAnalysisWriter.#validateMarkerType(db, 'credits', AttributeKeys.Credits, 'pv:credits":"{')
-            && MediaAnalysisWriter.#validateMarkerType(db, 'commercials', AttributeKeys.Ads, 'pv:commercials":"{');
+        // Only validate once per database connection.
+        let valid = MediaAnalysisWriter.#valid.get(db);
+        if (valid === undefined) {
+            valid = MediaAnalysisWriter.#validateMarkerType(db, 'intros', AttributeKeys.Intro, 'pv:intros":"{')
+                && MediaAnalysisWriter.#validateMarkerType(db, 'credits', AttributeKeys.Credits, 'pv:credits":"{')
+                && MediaAnalysisWriter.#validateMarkerType(db, 'commercials', AttributeKeys.Ads, 'pv:commercials":"{');
+            MediaAnalysisWriter.#valid.set(db, valid);
+        }
+
+        return valid;
     }
 
     /**
