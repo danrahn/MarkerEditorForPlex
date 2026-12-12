@@ -264,18 +264,19 @@ class PlexUIManager {
      * @this {PlexUIManager}
      * @param {KeyboardEvent} e */
     #onSearchInput(e) {
-        clearTimeout(this.#searchTimer);
-        if (e.key === 'Enter') {
-            this.#lastSearch = null; // Guarantee we reload things.
-            return this.#search();
-        }
-
         // List of modifiers to ignore as input, take from
         // https://developer.mozilla.org/en-US/docs/Web/API/KeyboardEvent/key/Key_Values (and Tab).
+        // Check these before clearing the timer so releasing a modifier doesn't cancel a pending search.
         const modifiers = ['Alt', 'AltGraph', 'CapsLock', 'Control', 'Fn', 'FnLock', 'Hyper', 'Meta',
             'NumLock', 'ScrollLock', 'Shift', 'Super', 'Symbol', 'SymbolLock', 'Tab'];
         if (modifiers.indexOf(e.key) !== -1) {
             return;
+        }
+
+        clearTimeout(this.#searchTimer);
+        if (e.key === 'Enter') {
+            this.#lastSearch = null; // Guarantee we reload things.
+            return this.#search();
         }
 
         if (this.#searchBox.value.length === 0) {
@@ -283,9 +284,14 @@ class PlexUIManager {
             // on a blank query with no filter, otherwise clear the results.
             if (this.#lastSearch?.length !== 0 && !FilterSettings.hasFilter()) {
                 // Previous search was deleted, and we have no filter. Go to default state,
-                // not loading any results.
-                UISections.clearAllSections();
-                this.#noSearch();
+                // not loading any results. Reset the last search so the same query can be
+                // searched again, and don't rebuild the landing page if it's already showing.
+                this.#lastSearch = null;
+                if (!$$('.noSearchRow', UISections.getSection(UISection.MoviesOrShows))) {
+                    UISections.clearAllSections();
+                    this.#noSearch();
+                }
+
                 return;
             } else if (!FilterSettings.hasFilter()) {
                 // Last search _was_ empty, but 'enter' wasn't pressed, so don't do anything.
@@ -355,6 +361,7 @@ class PlexUIManager {
         const searchResults = PlexClientState.getUnfilteredSearchResults();
         if (searchResults.length === 0) {
             movieList.appendChild($div({ class : 'topLevelResult movieResult' }, 'No results found.'));
+            PlexClientState.setActiveSearchRows([]);
             return;
         }
 
@@ -394,7 +401,10 @@ class PlexUIManager {
                     }
                 }
 
-                $$('.tabbableRow', movieList[focusIndex]).focus();
+                const firstNewRow = movieList.children[focusIndex];
+                if (firstNewRow) {
+                    $$('.tabbableRow', firstNewRow)?.focus();
+                }
             };
 
             const text = $textSpan(`Results are limited to the top ${rowsLimit} items, ` +
@@ -426,6 +436,7 @@ class PlexUIManager {
         const searchResults = PlexClientState.getUnfilteredSearchResults();
         if (searchResults.length === 0) {
             showList.appendChild($div({ class : 'topLevelResult showResult' }, 'No results found.'));
+            PlexClientState.setActiveSearchRows([]);
             return;
         }
 
@@ -454,6 +465,10 @@ class PlexUIManager {
                 click : /**@this {PlexUIManager}*/ function() {
                     this.#search();
                     const firstItem = PlexClientState.getActiveSearchRows()[0];
+                    if (!firstItem) {
+                        return;
+                    }
+
                     if (firstItem instanceof MovieResultRow) {
                         firstItem.focus();
                     } else {
