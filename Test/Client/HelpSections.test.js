@@ -95,6 +95,18 @@ describe('HelpSections', () => {
         expect(document.activeElement).toBe(headerOf(Sub.Methods));
     });
 
+    it('expands all sections when ctrl+clicking directly on a header\'s expand icon', () => {
+        showTimeInputHelp();
+        expect(isCollapsed(Sub.Methods)).toBe(true);
+        expect(isCollapsed(Sub.Shortcuts)).toBe(true);
+
+        const icon = headerOf(Sub.Methods).querySelector('.expandIcon');
+        icon.dispatchEvent(new MouseEvent('click', { ctrlKey : true, bubbles : true }));
+        expect(isCollapsed(Sub.Methods)).toBe(false);
+        expect(isCollapsed(Sub.Expressions)).toBe(false);
+        expect(isCollapsed(Sub.Shortcuts)).toBe(false);
+    });
+
     it('navigates into nested sections that are visible', () => {
         showTimeInputHelp();
         headerOf(Sub.Methods).click();

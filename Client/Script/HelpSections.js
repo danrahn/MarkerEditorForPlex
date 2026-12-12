@@ -153,7 +153,7 @@ function expandContractKey(e) {
  * @param {MouseEvent} e */
 function expandContractClick(e)  {
     if (e.ctrlKey) {
-        const thisCollapsed = $$('.expandIcon', e.target).classList.contains('collapsed');
+        const thisCollapsed = $$('.expandIcon', e.currentTarget).classList.contains('collapsed');
         const targets = $('.expandIcon', Overlay.get());
         for (const target of targets) {
             expandContract(target, !thisCollapsed);
