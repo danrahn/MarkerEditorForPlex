@@ -1,11 +1,13 @@
 import TestBase, { ExpectLog } from '../TestBase.js';
 import TestHelpers from '../TestHelpers.js';
 
+import { BackupManager, MarkerOp } from '../../Server/MarkerBackupManager.js';
+import { MarkerConflictResolution, MarkerData } from '../../Shared/PlexTypes.js';
 import { ServerEvents, waitForServerEvent } from '../../Server/ServerEvents.js';
 import { Config } from '../../Server/Config/MarkerEditorConfig.js';
 import { ConsoleLog } from '../../Shared/ConsoleLog.js';
 import { MarkerCache } from '../../Server/MarkerCacheManager.js';
-import { MarkerConflictResolution } from '../../Shared/PlexTypes.js';
+import { PlexQueries } from '../../Server/PlexQueryManager.js';
 import { PostCommands } from '../../Shared/PostCommands.js';
 
 /** @typedef {!import('../../Server/MarkerBackupManager').MarkerAction} MarkerAction */
@@ -33,6 +35,7 @@ class PurgeTest extends TestBase {
             this.ignorePurgesOfNonexistentMarkerNoOpTest,
             this.restorePurgeMovieMarkerTest,
             this.newSectionBackupTest,
+            this.recordAddsSkipsUnknownSectionTest,
             this.concurrentPurgesFromTwoSectionsTest,
             this.readdedEpisodeSkipsOtherServerActionsTest,
             this.readdedEpisodeInNewSectionTest,
@@ -594,6 +597,30 @@ class PurgeTest extends TestBase {
                 this.testDb.run('UPDATE metadata_items SET library_section_id=2 WHERE id=?;', [movieId]);
             }
         }, 1 /*sectionType*/);
+    }
+
+    /**
+     * A marker in a library that doesn't exist shouldn't keep the rest of a batch of added markers from being backed up. */
+    async recordAddsSkipsUnknownSectionTest() {
+        const episodeId = TestBase.DefaultMetadata.Show1.Season1.Episode1.Id;
+        const known = await this.addMarker(episodeId, 5000, 15000);
+        const unknown = await this.addMarker(episodeId, 20000, 30000);
+        const rawMarkers = PlexQueries.getMarkersFromIds([known.id, unknown.id]);
+        const knownRaw = rawMarkers.find(m => m.id === known.id);
+        const unknownRaw = { ...rawMarkers.find(m => m.id === unknown.id), section_id : 99 };
+
+        {
+            using _expectFailure = new ExpectLog(ConsoleLog.Level.Error);
+            BackupManager.recordAdds([new MarkerData(unknownRaw), new MarkerData(knownRaw)]);
+        }
+
+        const addCount = markerId => this.backupDb.get(
+            'SELECT COUNT(*) AS count FROM actions WHERE marker_id=? AND op=?;', [markerId, MarkerOp.Add]).count;
+        TestHelpers.verify(addCount(known.id) === 2,
+            `Expected marker ${known.id} to be backed up again despite an unknown library earlier in the batch, ` +
+            `found ${addCount(known.id)} add action(s).`);
+        TestHelpers.verify(addCount(unknown.id) === 1,
+            `Expected marker ${unknown.id} in an unknown library to not be backed up again, found ${addCount(unknown.id)} add action(s).`);
     }
 
     /**
