@@ -208,3 +208,66 @@ describe('PlexClientState bulk action updates without an active season', () => {
         expect(done).toBe(true);
     });
 });
+
+describe('PlexClientState overlapping section changes', () => {
+    const Movies = [
+        new MovieData({ id : 10, title : 'Alien', year : 1979 }),
+        new MovieData({ id : 11, title : 'Brazil', year : 1985 }),
+    ];
+
+    /**
+     * Mock getSection so the first request for section 2 (movies) only returns once the returned
+     * callback is invoked. Later requests, and requests for section 3 (shows), return immediately. */
+    const delayMovieSection = () => {
+        let finishMovies;
+        const movies = () => Movies.map(movie => ({ ...movie }));
+        vi.spyOn(ServerCommands, 'getSection').mockClear().mockImplementation(sectionId => {
+            if (sectionId !== 2) {
+                return Promise.resolve(Shows.map(show => ({ ...new ShowData(show) })));
+            }
+
+            if (finishMovies) {
+                return Promise.resolve(movies());
+            }
+
+            return new Promise(resolve => { finishMovies = () => resolve(movies()); });
+        });
+
+        state = new PlexClientStateManager();
+        return () => finishMovies();
+    };
+
+    const allShows = ['Attack on Titan', 'Lord Jim', 'The Lord of the Rings'];
+
+    it('does not store a slow library\'s items under the newer library', async () => {
+        const finishMovies = delayMovieSection();
+        const slowLoad = state.setSection(2, SectionType.Movie);
+        await state.setSection(3, SectionType.TV);
+        expect(search('').sort()).toEqual(allShows);
+
+        finishMovies();
+        await slowLoad;
+        expect(state.activeSection()).toBe(3);
+        expect(search('').sort()).toEqual(allShows);
+
+        // The slow library's items should be cached under its own section.
+        await state.setSection(2, SectionType.Movie);
+        expect(ServerCommands.getSection).toHaveBeenCalledTimes(2);
+        expect(search('')).toEqual(['Alien', 'Brazil']);
+        expect(state.getUnfilteredSearchResults().every(item => item instanceof MovieData)).toBe(true);
+    });
+
+    it('does not store a slow library\'s items under the placeholder section', async () => {
+        const finishMovies = delayMovieSection();
+        const slowLoad = state.setSection(2, SectionType.Movie);
+        await state.setSection(-1, -1);
+
+        finishMovies();
+        await slowLoad;
+        expect(state.activeSection()).toBe(-1);
+
+        await state.setSection(2, SectionType.Movie);
+        expect(ServerCommands.getSection).toHaveBeenCalledTimes(1);
+        expect(search('')).toEqual(['Alien', 'Brazil']);
+    });
+});

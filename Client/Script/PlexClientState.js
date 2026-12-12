@@ -743,18 +743,20 @@ class PlexClientStateManager {
       * Kick off a request to get all items in the currently active session, if it's not already cached.
       * @returns {Promise<void>} */
     async populateTopLevel() {
-        if (this.#sections[this.#activeSection]) {
+        // Capture the section before awaiting, since the active section may change while we wait.
+        const sectionId = this.#activeSection;
+        const sectionType = this.#activeSectionType;
+        if (this.#sections[sectionId]) {
             return;
         }
 
         try {
-            const items = await ServerCommands.getSection(this.#activeSection);
+            const items = await ServerCommands.getSection(sectionId);
             const allItems = {};
-            this.#sections[this.#activeSection] = { items : allItems, searchTokens : new SearchTokenMaps() };
-            const section = this.#sections[this.#activeSection];
+            const section = { items : allItems, searchTokens : new SearchTokenMaps() };
             for (const movieOrShow of items) {
                 let itemData;
-                switch (this.#activeSectionType) {
+                switch (sectionType) {
                     case SectionType.Movie:
                         // TODO: investigate whether creating ClientMovieData
                         // directly causes any perf issues, or whether it's offset
@@ -765,7 +767,7 @@ class PlexClientStateManager {
                         itemData = new ShowData().setFromJson(movieOrShow);
                         break;
                     default:
-                        Log.error(this.#activeSectionType, `Encountered unknown section type when populating top-level data`);
+                        Log.error(sectionType, `Encountered unknown section type when populating top-level data`);
                         break;
                 }
 
@@ -778,6 +780,9 @@ class PlexClientStateManager {
                     (section.searchTokens.originalTitles[token] ??= new Set()).add(itemData);
                 }
             }
+
+            // Only cache the section once it's fully populated.
+            this.#sections[sectionId] = section;
         } catch (err) {
             errorResponseOverlay('Something went wrong retrieving shows from the selected library, please try again later.', err);
         }

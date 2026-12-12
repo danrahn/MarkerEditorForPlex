@@ -77,6 +77,12 @@ class PlexUIManager {
      * @type {SectionOptionsResultRow} */
     #sectionOptions;
 
+    /**
+     * Incremented every time the selected library changes, so a library
+     * that finishes loading after a newer selection can be ignored.
+     * @type {number} */
+    #libraryChangeId = 0;
+
     /** Creates the singleton PlexUI for this session. */
     static CreateInstance() {
         if (Instance) {
@@ -218,6 +224,7 @@ class PlexUIManager {
     }
 
     async #libraryChanged() {
+        const changeId = ++this.#libraryChangeId;
         this.#searchContainer.classList.add('hidden');
         this.#lastSearch = null;
         const section = parseInt(this.#dropdown.value);
@@ -239,6 +246,11 @@ class PlexUIManager {
         }
 
         await PlexClientState.setSection(section, libType);
+        if (changeId !== this.#libraryChangeId) {
+            // A different library was selected while we were waiting.
+            return;
+        }
+
         UISections.clearAllSections();
         if (!isNaN(section) && section !== -1) {
             ClientSettings.setLastSection(section);

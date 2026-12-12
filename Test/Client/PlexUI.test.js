@@ -301,3 +301,77 @@ describe('PlexUI', () => {
         expect(document.activeElement.dataset?.id).not.toBe('1');
     });
 });
+
+describe('PlexUI overlapping library changes', () => {
+    /** @type {{[section: number]: () => void}} */
+    let finishLoad;
+    let clientState;
+    let clientSettings;
+    const dropdown = () => document.getElementById('libraries');
+    const container = () => document.getElementById('container');
+
+    /** Select the given library, as if the user picked it from the dropdown. */
+    const selectLibrary = value => {
+        dropdown().value = String(value);
+        dropdown().dispatchEvent(new Event('change'));
+    };
+
+    /** Mock for PlexClientState.setSection where library 1 is slow, and everything else returns immediately. */
+    const setSection = section => {
+        if (section !== 1) {
+            return Promise.resolve();
+        }
+
+        return new Promise(resolve => { finishLoad[section] = resolve; });
+    };
+
+    beforeEach(async () => {
+        vi.useFakeTimers();
+        await loadPlexUIModule();
+        finishLoad = {};
+        clientState = await getClientState();
+        clientSettings = (await import('../../Client/Script/ClientSettings.js')).ClientSettings;
+        clientState.setSection.mockImplementation(setSection);
+
+        const ui = new PlexUIManager();
+        ui.init([
+            { id : 1, name : 'Slow', type : SectionType.Movie },
+            { id : 2, name : 'Fast', type : SectionType.Movie },
+        ]);
+
+        searchBox().value = 'abc';
+    });
+
+    afterEach(() => {
+        vi.useRealTimers();
+    });
+
+    it('ignores a slow library that finishes after another library was selected', async () => {
+        selectLibrary(1);
+        selectLibrary(2);
+        await vi.advanceTimersByTimeAsync(0);
+        expect(clientSettings.setLastSection).toHaveBeenCalledWith(2);
+        expect(clientState.search).toHaveBeenCalledTimes(1);
+
+        finishLoad[1]();
+        await vi.advanceTimersByTimeAsync(0);
+        expect(clientSettings.setLastSection).toHaveBeenCalledTimes(1);
+        expect(clientSettings.setLastSection).not.toHaveBeenCalledWith(1);
+        expect(clientState.search).toHaveBeenCalledTimes(1);
+    });
+
+    it('ignores a slow library that finishes after the placeholder was selected', async () => {
+        searchBox().value = '';
+        selectLibrary(1);
+        selectLibrary(-1);
+        await vi.advanceTimersByTimeAsync(0);
+        const clearCount = clearAllSectionsSpy.mock.calls.length;
+
+        finishLoad[1]();
+        await vi.advanceTimersByTimeAsync(0);
+        expect(clientSettings.setLastSection).not.toHaveBeenCalled();
+        expect(container().classList.contains('hidden')).toBe(true);
+        expect(clearAllSectionsSpy).toHaveBeenCalledTimes(clearCount);
+        expect(clientState.search).not.toHaveBeenCalled();
+    });
+});
