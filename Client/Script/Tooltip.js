@@ -120,6 +120,9 @@ export default class Tooltip {
     /** @type {HTMLElement} The element whose tooltip is currently visible. */
     static #ttTarget = null;
 
+    /** @type {HTMLElement} The element whose tooltip is waiting on #tooltipTimer to be shown. */
+    static #pendingTarget = null;
+
     /** Used to map elements to their tooltips. */
     static #nextId = 0;
 
@@ -264,6 +267,7 @@ export default class Tooltip {
             options.centered ??= existingOptions.centered;
             options.textSize ??= existingOptions.textSize;
             options.noBreak ??= existingOptions.noBreak;
+            options.sticky ??= existingOptions.sticky;
         }
 
         this.#tooltips[Tooltip.#ttId(element, true /*create*/)] = { targetRef : new WeakRef(element), tooltip : tooltip, ...options };
@@ -304,11 +308,12 @@ export default class Tooltip {
      * @param {HTMLElement} element */
     static removeTooltip(element) {
         delete Tooltip.#tooltips[Tooltip.#ttId(element)];
+        element.removeAttribute(TooltipId);
         element.removeEventListener('mousemove', Tooltip.#onMouseMove);
         element.removeEventListener('mouseleave', Tooltip.#onMouseLeave);
         element.removeEventListener('focusin', Tooltip.#onFocus);
         element.removeEventListener('focusout', Tooltip.dismiss);
-        if (Tooltip.#ttTarget === element) {
+        if (Tooltip.#ttTarget === element || Tooltip.#pendingTarget === element) {
             Tooltip.dismiss();
         }
     }
@@ -334,7 +339,20 @@ export default class Tooltip {
             clearTimeout(Tooltip.#tooltipTimer);
         }
 
+        Tooltip.#pendingTarget = Tooltip.#resolveTarget(e.target);
         Tooltip.#tooltipTimer = setTimeout(Tooltip.#showTooltipCore, delay, e, text);
+    }
+
+    /**
+     * Find the closest tooltip target, starting at the given element.
+     * @param {HTMLElement} element
+     * @returns {HTMLElement?} */
+    static #resolveTarget(element) {
+        while (element && !element.hasAttribute(TooltipId)) {
+            element = element.parentElement;
+        }
+
+        return element;
     }
 
     /**
@@ -369,9 +387,13 @@ export default class Tooltip {
         }
 
         const targetOld = Tooltip.#ttTarget;
-        Tooltip.#ttTarget = e.target;
-        while (Tooltip.#ttTarget && !Tooltip.#ttTarget.hasAttribute(TooltipId)) {
-            Tooltip.#ttTarget = Tooltip.#ttTarget.parentElement;
+        Tooltip.#ttTarget = Tooltip.#resolveTarget(e.target);
+        Tooltip.#pendingTarget = null;
+        const options = Tooltip.#tooltips[Tooltip.#ttId(Tooltip.#ttTarget)];
+        if (!Tooltip.#ttTarget || !options) {
+            // The tooltip was removed before we could show it.
+            Tooltip.dismiss();
+            return;
         }
 
         const sameTarget = showing && Tooltip.#ttTarget === targetOld;
@@ -379,7 +401,6 @@ export default class Tooltip {
         Tooltip.#showingTooltip = true;
         const tooltip = Tooltip.#tooltip;
 
-        const options = Tooltip.#tooltips[Tooltip.#ttId(Tooltip.#ttTarget)];
         const ttUpdated = options?.tooltip;
         const newText = ttUpdated || text;
         Tooltip.#setText(newText);
@@ -409,7 +430,7 @@ export default class Tooltip {
             const centered = options.centered;
             if (centered) {
                 const centerAdjust = parseInt(tooltip.clientWidth / 2);
-                tooltip.style.left = Math.min(e.clientX + window.scrollX, e.clientX + window.scrollX - centerAdjust) + 'px';
+                tooltip.style.left = Math.max(window.scrollX, Math.min(e.clientX + window.scrollX - centerAdjust, maxWidth)) + 'px';
             } else {
                 tooltip.style.left = (Math.min(e.clientX + window.scrollX, maxWidth) + avoidOverlay) + 'px';
             }
@@ -459,6 +480,7 @@ export default class Tooltip {
         }
 
         Tooltip.#tooltipTimer = null;
+        Tooltip.#pendingTarget = null;
         Tooltip.#showingTooltip = false;
         Tooltip.#ttTarget = null;
     }

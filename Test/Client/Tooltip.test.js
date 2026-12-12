@@ -202,6 +202,106 @@ describe('Tooltip', () => {
         expect(Tooltip.active()).toBe(false);
     });
 
+    it('setText without options keeps every option of the existing tooltip', () => {
+        const target = createTarget('setTextOptions');
+        Tooltip.setTooltip(target, 'Initial tooltip', {
+            delay : 0,
+            maxWidth : 320,
+            centered : true,
+            noBreak : true,
+            textSize : TooltipTextSize.Smaller,
+            sticky : true,
+        });
+
+        Tooltip.setText(target, 'Updated tooltip');
+
+        hover(target, 220, 140);
+        vi.runOnlyPendingTimers();
+
+        const tooltip = document.querySelector('#tooltip');
+        expect(Tooltip.active()).toBe(true);
+        expect(document.querySelector('#tooltipInner')?.innerText).toBe('Updated tooltip');
+        expect(tooltip.style.maxWidth).toContain('320px');
+        expect(tooltip.classList.contains('centered')).toBe(true);
+        expect(tooltip.classList.contains('noBreak')).toBe(true);
+        expect(tooltip.classList.contains('smallerText')).toBe(true);
+        expect(tooltip.classList.contains('tooltipSticky')).toBe(true);
+
+        // Sticky tooltips stay up when the mouse moves from the target into the tooltip.
+        mouseLeave(target, tooltip);
+        expect(Tooltip.active()).toBe(true);
+    });
+
+    it('keeps centered tooltips inside the window', () => {
+        const target = createTarget('centeredTarget');
+        Tooltip.setTooltip(target, 'Centered tooltip', { delay : 0, centered : true });
+        const tooltip = document.querySelector('#tooltip');
+
+        // body width (1200) - (tooltip width (180) + window margin (10) + border (2))
+        const maxLeft = 1200 - (180 + 10 + 2);
+
+        hover(target, 1190, 150);
+        vi.runOnlyPendingTimers();
+        expect(Tooltip.active()).toBe(true);
+        expect(parseInt(tooltip.style.left)).toBe(maxLeft);
+
+        Tooltip.dismiss();
+        hover(target, 20, 150);
+        vi.runOnlyPendingTimers();
+        expect(Tooltip.active()).toBe(true);
+        expect(parseInt(tooltip.style.left)).toBe(0);
+
+        // Away from the edges, the tooltip is still centered on the cursor.
+        Tooltip.dismiss();
+        hover(target, 500, 150);
+        vi.runOnlyPendingTimers();
+        expect(parseInt(tooltip.style.left)).toBe(500 - 90);
+    });
+
+    it('removeTooltip cancels a pending tooltip that has not been shown yet', () => {
+        const target = createTarget('pendingRemove');
+        Tooltip.setTooltip(target, 'Pending tooltip', { delay : 250 });
+
+        hover(target, 150, 150);
+        vi.advanceTimersByTime(100);
+        expect(Tooltip.active()).toBe(false);
+
+        Tooltip.removeTooltip(target);
+        expect(target.hasAttribute('data-tt-id')).toBe(false);
+        expect(() => vi.advanceTimersByTime(500)).not.toThrow();
+        expect(Tooltip.active()).toBe(false);
+        expect(document.querySelector('#tooltip').style.display).toBe('none');
+    });
+
+    it('removeTooltip cancels a pending focus tooltip', () => {
+        const target = createTarget('pendingFocusRemove');
+        Tooltip.setTooltip(target, 'Pending focus tooltip', { delay : 0 });
+
+        target.dispatchEvent(new FocusEvent('focusin', { bubbles : true }));
+        vi.advanceTimersByTime(100);
+        Tooltip.removeTooltip(target);
+
+        expect(() => vi.advanceTimersByTime(1000)).not.toThrow();
+        expect(Tooltip.active()).toBe(false);
+    });
+
+    it('removeTooltip on a nested target lets the parent tooltip show instead of throwing', () => {
+        const parent = createTarget('parentTarget');
+        const child = document.createElement('span');
+        parent.appendChild(child);
+        Tooltip.setTooltip(parent, 'Parent tooltip', { delay : 0 });
+        Tooltip.setTooltip(child, 'Child tooltip', { delay : 0 });
+        Tooltip.removeTooltip(child);
+
+        // The event bubbles to the parent's listener, but its target is still the child.
+        expect(() => {
+            hover(child, 150, 150);
+            vi.runOnlyPendingTimers();
+        }).not.toThrow();
+        expect(Tooltip.active()).toBe(true);
+        expect(document.querySelector('#tooltipInner')?.innerText).toBe('Parent tooltip');
+    });
+
     it('removeTooltip on a target without a tooltip is a clean no-op', () => {
         const target = createTarget('noTooltip');
         // Don't call setTooltip - just try to remove.
