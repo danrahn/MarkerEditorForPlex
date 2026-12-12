@@ -132,6 +132,17 @@ describe('MarkerTable', () => {
         expect(tableBody.querySelectorAll('.noMarkerRow')).toHaveLength(1);
     });
 
+    it('drops rows from the previous initialization when lazyInit runs again', () => {
+        const parentRow = createParentRow();
+        const table = MarkerTable.CreateMarkerTable([marker(5, 1000, 2000)], parentRow, []);
+
+        table.lazyInit([marker(6, 5000, 6000)], []);
+
+        // The old marker is gone, so a range that only overlapped it must be valid.
+        expect(table.checkValues(-1, 1000, 2000)).toBe(true);
+        expect(table.checkValues(-1, 5500, 7000)).toBe(false);
+    });
+
     describe('checkValues', () => {
         it('returns false when start equals end', () => {
             const parentRow = createParentRow();

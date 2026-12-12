@@ -145,6 +145,7 @@ export class MarkerTable {
      * @param {MarkerData[]} markers */
     #initCore(markers) {
         this.#markers = markers.sort((a, b) => a.start - b.start);
+        this.#rows = []; // Don't keep stale rows around if we're re-initializing.
         const container = $div({ class : 'tableHolder' });
         const table = $table({ class : 'markerTable' }, { keydown : this.#onTableKeydown.bind(this) });
         table.appendChild(
