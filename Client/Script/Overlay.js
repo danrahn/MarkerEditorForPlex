@@ -240,55 +240,57 @@ export default class Overlay {
         Overlay.#lock();
 
         const delay = options.delay === 0 ? 0 : (options.delay || 250);
-        const inTransition = await Overlay.#fadeOutExisting(options);
+        let inTransition, replaceInline, overlayNode, container;
+        try {
+            inTransition = await Overlay.#fadeOutExisting(options);
 
-        // The existing overlay might have been dismissed while it was fading out, so only check whether we're replacing
-        // it now. Nothing between here and #unlock can be async, otherwise we could be dismissed partway through.
-        const replaceInline = Overlay.showing();
-        const { overlayNode, container } = Overlay.#getOverlayContainers(options);
+            // The existing overlay might have been dismissed while it was fading out, so only check whether we're
+            // replacing it now. Nothing between here and #unlock can be async, otherwise we could be dismissed partway
+            // through.
+            replaceInline = Overlay.showing();
+            ({ overlayNode, container } = Overlay.#getOverlayContainers(options));
 
-        if (!options.noborder) {
-            container.classList.add('darkerOverlay');
+            if (!options.noborder) {
+                container.classList.add('darkerOverlay');
+            }
+
+            children.forEach(function(element) {
+                container.appendChild(element);
+            });
+
+            if (!replaceInline) {
+                overlayNode.appendChild(container);
+                document.body.appendChild(overlayNode);
+            }
+
+            Tooltip.dismiss();
+
+            if (options.forceFullscreen || container.clientHeight / window.innerHeight > 0.7) {
+                Overlay.#addFullscreenOverlayElements(container, options.dismissible || options.closeButton);
+            } else if (options.closeButton) {
+                Overlay.#addCloseButton();
+            }
+
+            Overlay.#setupTabInputs(overlayNode); // Potentially sets focus, so make sure this is before options.setup
+            if (options.setup) {
+                // TODO: This is currently just used to set a non-default focus. If there's no other
+                // use for this, should it be collapsed into an 'initial focus' field?
+                const args = options.setup.args || [];
+                options.setup.fn(...args);
+            }
+
+            if (options.focusBack !== null) {
+                Overlay.#focusBack = options.focusBack;
+            }
+
+            if (options.onDismiss) {
+                Overlay.#dismissCallbacks.push(options.onDismiss);
+            }
+        } finally {
+            // Always release the lock, otherwise every future overlay would wait on it forever.
+            Overlay.#unlock();
         }
 
-        children.forEach(function(element) {
-            container.appendChild(element);
-        });
-
-        if (!replaceInline) {
-            overlayNode.appendChild(container);
-            document.body.appendChild(overlayNode);
-        }
-
-        Tooltip.dismiss();
-
-        if (options.forceFullscreen || container.clientHeight / window.innerHeight > 0.7) {
-            Overlay.#addFullscreenOverlayElements(container, options.dismissible);
-        } else if (options.closeButton) {
-            Overlay.#addCloseButton();
-        }
-
-        if (!options.dismissible && options.closeButton) {
-            Overlay.#addCloseButton();
-        }
-
-        Overlay.#setupTabInputs(overlayNode); // Potentially sets focus, so make sure this is before options.setup
-        if (options.setup) {
-            // TODO: This is currently just used to set a non-default focus. If there's no other
-            // use for this, should it be collapsed into an 'initial focus' field?
-            const args = options.setup.args || [];
-            options.setup.fn(...args);
-        }
-
-        if (options.focusBack !== null) {
-            Overlay.#focusBack = options.focusBack;
-        }
-
-        if (options.onDismiss) {
-            Overlay.#dismissCallbacks.push(options.onDismiss);
-        }
-
-        Overlay.#unlock();
         if (replaceInline) {
             if (!inTransition) {
                 await animateOpacity(container, 0, 1, delay);
@@ -369,7 +371,7 @@ export default class Overlay {
      * @param {HTMLElement} overlayNode */
     static #setupTabInputs(overlayNode) {
         const focusable = $('button, [href], input, select, textarea, [tabindex]:not([tabindex="-1"])', overlayNode);
-        if (focusable) {
+        if (focusable.length > 0) {
             const first = focusable[0];
             const last = focusable[focusable.length - 1];
             first.addEventListener('keydown', (/**@type {KeyboardEvent}*/e) => {
@@ -393,13 +395,14 @@ export default class Overlay {
     /**
      * Sets different classes and adds a close button for overlays
      * that are set to 'fullscreen'.
-     * @param {HTMLElement} container The main overlay container. */
-    static #addFullscreenOverlayElements = function(container, dismissible) {
+     * @param {HTMLElement} container The main overlay container.
+     * @param {boolean} addCloseButton Whether to add a close button. */
+    static #addFullscreenOverlayElements = function(container, addCloseButton) {
         container.classList.remove('defaultOverlay');
         container.classList.remove('centeredOverlay');
         container.classList.add('fullOverlay');
         $$('html').style.overscrollBehavior = 'none';
-        if (dismissible) {
+        if (addCloseButton) {
             Overlay.#addCloseButton();
         }
     };

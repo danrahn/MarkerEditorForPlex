@@ -366,3 +366,71 @@ describe('Overlay dismissal', () => {
         verifyShowing('callback');
     });
 });
+
+describe('Overlay setup', () => {
+    /**
+     * Resolve with the given promise's result, or reject if it doesn't settle in time.
+     * @param {Promise<any>} promise */
+    const withTimeout = promise => Promise.race([
+        promise,
+        new Promise((_, reject) => { setTimeout(() => reject(new Error('Timed out')), 500); }),
+    ]);
+
+    /** @param {string} text */
+    function textContent(text) {
+        const div = document.createElement('div');
+        div.textContent = text;
+        return div;
+    }
+
+    beforeEach(() => {
+        animateOpacity.mockReset();
+        animateOpacity.mockImplementation(async (_ele, _start, _end, _options, callback) => { await callback?.(); });
+    });
+
+    afterEach(async () => {
+        if (Overlay.get()) {
+            await Overlay.dismiss();
+        }
+    });
+
+    it('builds an overlay without any focusable elements', async () => {
+        await expect(withTimeout(Overlay.build({ dismissible : false, delay : 0 }, textContent('Loading...'))))
+            .resolves.toBeUndefined();
+        expect(Overlay.showing()).toBe(true);
+
+        // The overlay lock must have been released, so another overlay can replace this one.
+        await withTimeout(Overlay.build({ dismissible : true, delay : 0 }, textContent('Second')));
+        expect(container().textContent).toBe('Second');
+    });
+
+    it('replaces overlay content with plain text and no close button', async () => {
+        await Overlay.build({ dismissible : false, delay : 0 }, textContent('Before'));
+        expect(() => Overlay.replace('After')).not.toThrow();
+        expect(container().textContent).toBe('After');
+    });
+
+    const closeButtonCases = [];
+    for (const forceFullscreen of [false, true]) {
+        for (const dismissible of [false, true]) {
+            for (const closeButton of [false, true]) {
+                const expected = (closeButton || (forceFullscreen && dismissible)) ? 1 : 0;
+                closeButtonCases.push({ forceFullscreen, dismissible, closeButton, expected });
+            }
+        }
+    }
+
+    it.each(closeButtonCases)(
+        'adds the expected number of close buttons (fullscreen=$forceFullscreen, dismissible=$dismissible, closeButton=$closeButton)',
+        async ({ forceFullscreen, dismissible, closeButton, expected }) => {
+            const options = {
+                dismissible : dismissible,
+                closeButton : closeButton,
+                forceFullscreen : forceFullscreen,
+                delay : 0,
+            };
+
+            await Overlay.build(options, content());
+            expect(closeButtonCount()).toBe(expected);
+        });
+});
