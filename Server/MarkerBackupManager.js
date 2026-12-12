@@ -1859,11 +1859,19 @@ ORDER BY id DESC;`;
             toRemoveFromPurgeCache.add(readded.oldId);
         }
 
-        transaction.exec();
-
-        // Now delete the new markers.
+        // Delete the new markers before marking them as handled, so a failure here doesn't leave
+        // re-added markers in Plex that the backup database thinks were dealt with.
         PlexQueries.bulkDelete(toDelete);
         const toRecord = toDelete.map(m => new MarkerData(m));
+
+        // The markers are gone from Plex now, so don't throw, which would keep the caller from
+        // updating the marker cache. At worst, the user is asked again if Plex re-adds them again.
+        try {
+            transaction.exec();
+        } catch (err) {
+            Log.error(err.message, 'Unable to mark re-deleted markers as handled');
+        }
+
         this.recordDeletes(toRecord);
 
         if (this.#purgeCache) {

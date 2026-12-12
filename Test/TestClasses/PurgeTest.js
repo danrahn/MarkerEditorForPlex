@@ -9,6 +9,7 @@ import { ConsoleLog } from '../../Shared/ConsoleLog.js';
 import { MarkerCache } from '../../Server/MarkerCacheManager.js';
 import { PlexQueries } from '../../Server/PlexQueryManager.js';
 import { PostCommands } from '../../Shared/PostCommands.js';
+import TransactionBuilder from '../../Server/TransactionBuilder.js';
 
 /** @typedef {!import('../../Server/MarkerBackupManager').MarkerAction} MarkerAction */
 
@@ -29,6 +30,8 @@ class PurgeTest extends TestBase {
             this.restorePurgesWithIgnoreConflictTest,
             this.restorePurgesWithRedeleteTest,
             this.redeleteThenFailedRestoreUpdatesCacheTest,
+            this.failedRedeleteKeepsReaddedMarkerTest,
+            this.redeleteWithBackupFailureUpdatesCacheTest,
             this.purgeOfEditedMarkerTest,
             this.purgeOfFinalCreditsMarkerPreservesFlagsTest,
             this.allPurgesEmptySectionReturnsEmptyTest,
@@ -450,6 +453,76 @@ class PurgeTest extends TestBase {
             `Expected regenerated marker ${regenerated.id} to be removed from live DB after redelete.`);
         TestHelpers.verify(!MarkerCache.markerExists(regenerated.id),
             `Expected regenerated marker ${regenerated.id} to be removed from the marker cache after redelete.`);
+    }
+
+    /**
+     * If re-deleting a re-added marker fails in the Plex database, the backup database shouldn't
+     * claim the re-added marker was dealt with, and trying again should still work. */
+    async failedRedeleteKeepsReaddedMarkerTest() {
+        const episode = TestBase.DefaultMetadata.Show1.Season1.Episode1;
+        const original = await this.addMarker(episode.Id, 8000, 24000, 'intro');
+        await this.send(PostCommands.DeleteMarker, { id : original.id });
+        const regenerated = await this.addMarker(episode.Id, 8000, 24000, 'intro');
+        const redeleteIds = [{ oldId : original.id, newId : regenerated.id }];
+
+        PlexQueries.bulkDelete = () => { throw new Error('SQLITE_BUSY: database is locked'); };
+
+        try {
+            using _expectFailure = new ExpectLog(ConsoleLog.Level.Error);
+            const response = await this.#restorePurges([], 1 /*sectionId*/, redeleteIds, true /*raw*/);
+            await TestHelpers.verifyError(response, 500, 'restore_purge with a Plex database failure');
+        } finally {
+            delete PlexQueries.bulkDelete;
+        }
+
+        TestHelpers.verify(this.#restoredId(original.id) === null,
+            `Expected marker ${original.id} to not be marked as re-deleted, found restored_id=${this.#restoredId(original.id)}.`);
+        const markerMap = await this.send(PostCommands.Query, { keys : episode.Id });
+        TestHelpers.verify((markerMap[episode.Id] || []).some(m => m.id === regenerated.id),
+            `Expected regenerated marker ${regenerated.id} to still exist after a failed redelete.`);
+        TestHelpers.verify(MarkerCache.markerExists(regenerated.id),
+            `Expected regenerated marker ${regenerated.id} to still be in the marker cache after a failed redelete.`);
+
+        const response = await this.#restorePurges([], 1 /*sectionId*/, redeleteIds);
+        TestHelpers.verify((response.deletedMarkers[episode.Id] || []).some(m => m.id === regenerated.id),
+            `Expected retrying the redelete to delete marker ${regenerated.id}, found ${JSON.stringify(response.deletedMarkers)}.`);
+        TestHelpers.verify(this.#restoredId(original.id) === -2,
+            `Expected marker ${original.id} to be marked as re-deleted, found restored_id=${this.#restoredId(original.id)}.`);
+    }
+
+    /**
+     * If re-deleted markers can't be marked as handled in the backup database, they're still gone
+     * from Plex, so they must also be gone from the marker cache. */
+    async redeleteWithBackupFailureUpdatesCacheTest() {
+        const episode = TestBase.DefaultMetadata.Show1.Season1.Episode1;
+        const original = await this.addMarker(episode.Id, 8000, 24000, 'intro');
+        await this.send(PostCommands.DeleteMarker, { id : original.id });
+        const regenerated = await this.addMarker(episode.Id, 8000, 24000, 'intro');
+
+        const { exec } = TransactionBuilder.prototype;
+        TransactionBuilder.prototype.exec = function() {
+            if (this.toString().includes('restored_id=-2')) {
+                throw new Error('SQLITE_BUSY: database is locked');
+            }
+
+            return exec.call(this);
+        };
+
+        try {
+            using _expectFailure = new ExpectLog(ConsoleLog.Level.Error);
+            const response = await this.#restorePurges([], 1 /*sectionId*/, [{ oldId : original.id, newId : regenerated.id }]);
+            TestHelpers.verify((response.deletedMarkers[episode.Id] || []).some(m => m.id === regenerated.id),
+                `Expected regenerated marker ${regenerated.id} to be in deletedMarkers, found ${JSON.stringify(response.deletedMarkers)}.`);
+        } finally {
+            TransactionBuilder.prototype.exec = exec; // eslint-disable-line require-atomic-updates
+        }
+
+        const markerMap = await this.send(PostCommands.Query, { keys : episode.Id });
+        TestHelpers.verify(!(markerMap[episode.Id] || []).some(m => m.id === regenerated.id),
+            `Expected regenerated marker ${regenerated.id} to be removed from live DB after redelete.`);
+        TestHelpers.verify(!MarkerCache.markerExists(regenerated.id),
+            `Expected regenerated marker ${regenerated.id} to be removed from the marker cache after redelete.`);
+        await this.#verifyNoPurges(1 /*sectionId*/, episode.Id);
     }
 
     /**
