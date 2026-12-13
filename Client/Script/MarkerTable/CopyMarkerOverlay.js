@@ -1,7 +1,7 @@
 import { $$, $append, $br, $clear, $div, $divHolder, $h, $hr, $label, $option, $select, $span, $text } from '../HtmlHelpers.js';
 import { BulkActionRow, BulkActionTable, ConflictResolutionSelection } from '../BulkActionCommon.js';
 import { BulkMarkerResolveType, EpisodeAndMarkerData } from '/Shared/PlexTypes.js';
-import { msToHms, pad0, plural } from '../Common.js';
+import { episodeDisplayTitle, msToHms, pad0, plural } from '../Common.js';
 import { CopyMarkerStickySettings } from '../StickySettings/CopyMarkerStickySettings.js';
 import { customCheckbox } from '../CommonUI.js';
 import { errorResponseOverlay } from '../ErrorHandling.js';
@@ -333,7 +333,7 @@ class MarkerCopyTargetRow extends BulkActionRow {
         this.buildRow(
             this.createCheckbox(true, `e_${this.#episode.metadataId}`),
             `S${pad0(this.#episode.seasonIndex, 2)}E${pad0(this.#episode.index, 2)}`,
-            this.#episode.title,
+            episodeDisplayTitle(this.#episode),
             TableElements.customClassColumn('', 'markerCopyStatusCell'),
         );
 

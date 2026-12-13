@@ -1,6 +1,6 @@
 import { $, $append, $br, $clear, $div, $divHolder, $h, $hr, $label, $mobileBreak, $option, $plainDivHolder,
     $select, $span, toggleClass } from './HtmlHelpers.js';
-import { msToHms, pad0, realMs, waitFor } from './Common.js';
+import { episodeDisplayTitle, msToHms, pad0, realMs, waitFor } from './Common.js';
 
 import { BulkActionCommon, BulkActionRow, BulkActionTable, BulkActionType, ConflictResolutionSelection } from './BulkActionCommon.js';
 import { BulkMarkerResolveType, MarkerData } from '/Shared/PlexTypes.js';
@@ -492,7 +492,7 @@ class BulkAddOverlay {
             }
 
             const episode = entry.episodeData;
-            const optionText = `S${pad0(episode.seasonIndex, 2)}E${pad0(episode.index, episodePad)} - ${episode.title}`;
+            const optionText = `S${pad0(episode.seasonIndex, 2)}E${pad0(episode.index, episodePad)} - ${episodeDisplayTitle(episode)}`;
             select.appendChild($option(optionText, episode.metadataId));
         }
 
@@ -943,7 +943,7 @@ class BulkAddRow extends BulkActionRow {
         this.buildRow(
             this.createCheckbox(true, this.#episodeInfo.metadataId),
             `S${pad0(this.#episodeInfo.seasonIndex, 2)}E${pad0(this.#episodeInfo.index, 2)}`,
-            this.#episodeInfo.title,
+            episodeDisplayTitle(this.#episodeInfo),
             isNaN(startTime) ? '-' : TableElements.timeData(startTime),
             isNaN(endTime) ? '-' : TableElements.timeData(endTime));
         this.#titleTd = this.row.children[2];

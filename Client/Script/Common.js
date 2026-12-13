@@ -16,6 +16,13 @@ export function pad0(val, pad) {
 }
 
 /**
+ * Return the display title for an episode, falling back to 'Episode N' if Plex doesn't have a title for it.
+ * @param {{ title: string, index: number }} episode */
+export function episodeDisplayTitle(episode) {
+    return episode.title || `Episode ${episode.index}`;
+}
+
+/**
  * Returns the minimal text for the given number of thousandths.
  * @param {number} ms */
 function minifiedThousandths(ms) {

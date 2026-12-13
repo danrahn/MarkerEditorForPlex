@@ -1,7 +1,7 @@
 import { $, $$, $append, $br, $clear, $div, $divHolder, $h, $hr, $label, $node, $option, $select, $span, $table, $tbody,
     $td, $text, $textSpan, $thead, toggleClass } from './HtmlHelpers.js';
+import { episodeDisplayTitle, pad0 } from './Common.js';
 import { ContextualLog } from '/Shared/ConsoleLog.js';
-import { pad0 } from './Common.js';
 
 import {
     AgnosticPurgeCache,
@@ -561,7 +561,7 @@ class TVPurgeRow extends PurgeRow {
         const ep = this.markerAction().episodeData;
         return [
             this.markerTypeColumn(),
-            $span(`S${pad0(ep.seasonIndex, 2)}E${pad0(ep.index, 2)}`, { title : ep.title }),
+            $span(`S${pad0(ep.seasonIndex, 2)}E${pad0(ep.index, 2)}`, { title : episodeDisplayTitle(ep) }),
         ];
     }
 

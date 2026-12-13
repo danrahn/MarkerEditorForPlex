@@ -2,7 +2,7 @@ import { BaseItemResultRow } from './BaseItemResultRow.js';
 import { purgeIcon } from './ResultRow.js';
 
 import { $$, $append, $div, $divHolder, $hr, $span } from '../HtmlHelpers.js';
-import { ctrlOrMeta, pad0, plural } from '../Common.js';
+import { ctrlOrMeta, episodeDisplayTitle, pad0, plural } from '../Common.js';
 import { Attributes } from '../DataAttributes.js';
 import { ClientSettings } from '../ClientSettings.js';
 import { isSmallScreen } from '../WindowResizeEventHandler.js';
@@ -90,7 +90,7 @@ export class EpisodeResultRow extends BaseItemResultRow {
     #displayTitle() {
         const ep = this.episode();
         const sXeY = `S${pad0(ep.seasonIndex, 2)}E${pad0(ep.index, 2)}`;
-        const base = `${sXeY} - ${ep.title || 'Episode ' + ep.index}`;
+        const base = `${sXeY} - ${episodeDisplayTitle(ep)}`;
         if (isSmallScreen()) {
             return base;
         }

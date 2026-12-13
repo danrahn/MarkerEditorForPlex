@@ -1,5 +1,5 @@
 import { $, $append, $br, $div, $divHolder, $h, $hr, $span } from './HtmlHelpers.js';
-import { pad0, toggleVisibility } from './Common.js';
+import { episodeDisplayTitle, pad0, toggleVisibility } from './Common.js';
 
 import { BulkActionCommon, BulkActionRow, BulkActionTable, BulkActionType } from './BulkActionCommon.js';
 import { BulkDeleteStickySettings } from 'StickySettings';
@@ -205,7 +205,7 @@ class BulkDeleteRow extends BulkActionRow {
             this.createCheckbox(true /*checked*/, this.#marker.id),
             `S${pad0(this.#episode.seasonIndex, 2)}E${pad0(this.#episode.index, 2)}`,
             this.#marker.markerType[0].toUpperCase() + this.#marker.markerType.substring(1),
-            TableElements.customClassColumn(this.#episode.title, 'bulkActionEpisodeColumn'),
+            TableElements.customClassColumn(episodeDisplayTitle(this.#episode), 'bulkActionEpisodeColumn'),
             TableElements.timeData(this.#marker.start),
             TableElements.timeData(this.#marker.end),
         );
