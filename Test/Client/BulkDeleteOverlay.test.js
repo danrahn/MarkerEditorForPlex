@@ -34,6 +34,7 @@ import { ServerCommands } from '../../Client/Script/Commands.js';
 describe('BulkDeleteOverlay', () => {
     beforeEach(() => {
         Overlay.build.mockClear();
+        Overlay.dismiss.mockClear();
         Overlay.show.mockClear();
         ServerCommands.bulkDelete.mockReset();
         ServerCommands.checkBulkDelete.mockReset();
@@ -83,5 +84,20 @@ describe('BulkDeleteOverlay', () => {
 
         expect(Overlay.build).toHaveBeenCalledTimes(2);
         expect(Overlay.build.mock.calls[1][0].focusBack).toBe(focusBack);
+    });
+
+    it('only dismisses after deleting if no markers of the deleted type remain', async () => {
+        const marker = (id, markerType) => ({ id : id, parentId : 10, markerType : markerType, start : 0, end : 10000 });
+        ServerCommands.checkBulkDelete.mockResolvedValue({ markers : [], episodeData : {} });
+        ServerCommands.bulkDelete.mockResolvedValue({ markers : [marker(1, 'intro'), marker(2, 'credits')], deletedMarkers : [] });
+
+        new BulkDeleteOverlay({ metadataId : 1, title : 'Show' }).show(document.body);
+        document.getElementById('deleteApply').click();
+        await vi.waitFor(() => expect(ServerCommands.checkBulkDelete).toHaveBeenCalledOnce());
+        expect(Overlay.dismiss).not.toHaveBeenCalled();
+
+        ServerCommands.bulkDelete.mockResolvedValue({ markers : [], deletedMarkers : [] });
+        document.getElementById('deleteApply').click();
+        await vi.waitFor(() => expect(Overlay.dismiss).toHaveBeenCalledOnce());
     });
 });

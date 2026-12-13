@@ -138,7 +138,7 @@ class BulkDeleteOverlay {
 
             // If the bulk operation deleted all markers of the desired type, dismiss the overlay,
             // otherwise refresh the customization table.
-            const remaining = result.markers.reduce((acc, marker) => acc + MarkerEnum.typeMatch(marker.markerType, applyTo) ? 1 : 0, 0);
+            const remaining = result.markers.reduce((acc, marker) => acc + (MarkerEnum.typeMatch(marker.markerType, applyTo) ? 1 : 0), 0);
             if (remaining === 0) {
                 return Overlay.dismiss();
             }
