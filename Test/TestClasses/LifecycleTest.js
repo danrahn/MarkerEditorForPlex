@@ -70,6 +70,7 @@ class LifecycleTest extends TestBase {
             this.autoSuspendAutoResumesOnRequest,
             this.concurrentRequestsWaitForAutoResume,
             this.failedAutoResumeReturnsErrors,
+            this.resumeDuringAutoResumeWaitsForIt,
             this.autoSuspendKeepsManualSuspend,
             this.autoSuspendDuringResumeIsSkipped,
             this.autoSuspendInDetachedModeIsSkipped,
@@ -191,6 +192,38 @@ class LifecycleTest extends TestBase {
         TestHelpers.verify(resumeResult?.message === 'Server resumed',
             `Expected resume to report 'Server resumed', found ${JSON.stringify(resumeResult)}.`);
         await this.#verifyLibraryQueryAvailable('after resuming from a failed auto-resume');
+    }
+
+    /**
+     * Ensure a manual resume that comes in while the server is automatically resuming waits for that resume,
+     * instead of starting a second one. */
+    async resumeDuringAutoResumeWaitsForIt() {
+        await waitForServerEvent(ServerEvents.AutoSuspend);
+        let restarts = 0;
+        const resume = this.#holdResume(() => { ++restarts; return run(); });
+        try {
+            const requests = [this.send(PostCommands.GetLibraries, {}, true /*raw*/)];
+            await resume.started;
+            const received = this.#nextRequestReceived();
+            requests.push(this.send(PostCommands.ServerResume, {}, true /*raw*/));
+            await Promise.race([received, requests[1]]);
+            resume.finish();
+
+            const [libraries, resumeResult] = await Promise.all(requests);
+            TestHelpers.verify(libraries.status === 200 && resumeResult.status === 200,
+                `Expected requests sent during auto-resume to succeed, found ${libraries.status},${resumeResult.status}.`);
+            const resumeJson = await resumeResult.json();
+            TestHelpers.verify(resumeJson?.message === 'Server resumed',
+                `Expected resume to report 'Server resumed', found ${JSON.stringify(resumeJson)}.`);
+        } finally {
+            resume.finish();
+            setRestartCallback(run);
+        }
+
+        TestHelpers.verify(restarts === 1, `Expected the server to only be restarted once, found ${restarts}.`);
+        TestHelpers.verify(GetServerState() === ServerState.Running,
+            `Expected server state=${ServerState.Running} after auto-resume, found ${GetServerState()}.`);
+        await this.#verifyLibraryQueryAvailable('after resuming during auto-resume');
     }
 
     /**

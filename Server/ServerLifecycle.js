@@ -245,8 +245,15 @@ async function userSuspend(res, autoSuspend=false) {
 /**
  * Resumes the server after being disconnected from the Plex database.
  * @param {ExpressResponse} res */
-function userResume(res) {
+async function userResume(res) {
     Log.verbose('Attempting to resume the server');
+    // The server is also Suspended while it's automatically resuming. Wait for that instead of starting another resume.
+    if (isAutoResuming()) {
+        Log.verbose('userResume: Waiting for automatic resume to finish');
+        await autoResume();
+        return sendJsonSuccess(res, { message : 'Server resumed' });
+    }
+
     if (GetServerState() !== ServerState.Suspended) {
         Log.verbose(`userResume: Server isn't suspended (${GetServerState()})`);
         return sendJsonSuccess(res, { message : 'Server is not suspended' });
