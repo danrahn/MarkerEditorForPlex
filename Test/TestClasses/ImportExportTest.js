@@ -16,6 +16,7 @@ import { Readable, Writable } from 'stream';
 import { DatabaseImportExport } from '../../Server/ImportExport.js';
 import { MarkerCache } from '../../Server/MarkerCacheManager.js';
 import { MarkerConflictResolution } from '../../Shared/PlexTypes.js';
+import { MarkerOp } from '../../Server/MarkerBackupManager.js';
 import { MarkerType } from '../../Shared/MarkerType.js';
 import { ProjectRoot } from '../../Server/Config/MarkerEditorConfig.js';
 import SqliteDatabase from '../../Server/SqliteDatabase.js';
@@ -34,12 +35,14 @@ class ImportExportTest extends TestBase {
             this.exportAllMarkersTest,
             this.exportSection1Test,
             this.exportSection2Test,
+            this.exportModifiedAtTest,
             this.basicImportTest,
             this.overwriteImportTest,
             this.identicalImportTest,
             this.ignoreImportTest,
             this.mergeImportTest,
             this.importMultiEpisodeGuid,
+            this.importManyItems,
             this.importNonSqliteFileRejected,
             this.importFilenameCannotEscapeBackupDirectory,
             this.importTruncatedFileRejected,
@@ -121,6 +124,35 @@ class ImportExportTest extends TestBase {
     }
 
     /**
+     * Exported markers encode their edit state in modified_at: NULL for untouched markers, the edit
+     * date for edited markers, and the negated creation date for user-created markers. */
+    async exportModifiedAtTest() {
+        const edited = TestBase.DefaultMetadata.Show1.Season1.Episode2;
+        const before = Math.floor(Date.now() / 1000);
+        await this.addMarker(TestBase.DefaultMetadata.Show1.Season2.Episode1.Id, 10000, 20000);
+        await this.editMarker(edited.Marker1.Id, edited.Marker1.Start, edited.Marker1.End + 1000);
+        const after = Math.ceil(Date.now() / 1000);
+
+        const data = await this.#getExportedData(1);
+        TestHelpers.verify(data.length === 7, `Expected 7 markers in exported database, found ${data.length}`);
+        for (const row of data) {
+            if (row.guid === '6') { // User-created
+                TestHelpers.verify(row.created_at >= before && row.created_at <= after,
+                    `Expected the added marker to be created between ${before} and ${after}, found ${row.created_at}.`);
+                TestHelpers.verify(row.modified_at === -row.created_at,
+                    `Expected the added marker's modified_at to be -${row.created_at}, found ${row.modified_at}.`);
+            } else if (row.guid === '3') { // Edited
+                TestHelpers.verify(row.end === edited.Marker1.End + 1000, `Unexpected end for edited marker: ${row.end}`);
+                TestHelpers.verify(row.modified_at >= before && row.modified_at <= after,
+                    `Expected the edited marker's modified_at to be between ${before} and ${after}, found ${row.modified_at}.`);
+            } else {
+                TestHelpers.verify(row.modified_at === null,
+                    `Expected an untouched marker to have a NULL modified_at, found ${row.modified_at} for ${row.guid}.`);
+            }
+        }
+    }
+
+    /**
      * Import intro and credits markers to an episode that has no existing markers and ensure everything goes as expected. */
     async basicImportTest() {
         // DefaultMetadata.Show1.Season2.Episode1
@@ -156,6 +188,12 @@ class ImportExportTest extends TestBase {
         vm(markers[0], MarkerType.Intro, 0, 10000, 0, false, this.testDb);
         vm(markers[1], MarkerType.Credits, 500000, 550000, 1, false, this.testDb);
         vm(markers[2], MarkerType.Credits, 560000, 600000, 2, true, this.testDb);
+
+        this.#verifyBackupActions(episodeId, [
+            [MarkerOp.Add, markers[0].id, MarkerType.Intro, 0, 10000, null, null],
+            [MarkerOp.Add, markers[1].id, MarkerType.Credits, 500000, 550000, null, null],
+            [MarkerOp.Add, markers[2].id, MarkerType.Credits, 560000, 600000, null, null],
+        ]);
     }
 
     /**
@@ -173,7 +211,13 @@ class ImportExportTest extends TestBase {
             ignored : 0
         });
 
-        await this.#validateS1S1E2(ep.Marker1.Start - 1000, ep.Marker1.End - 1000);
+        const newMarker = await this.#validateS1S1E2(ep.Marker1.Start - 1000, ep.Marker1.End - 1000);
+
+        // The overwritten marker must be recorded as deleted so it can be restored.
+        this.#verifyBackupActions(ep.Id, [
+            [MarkerOp.Add, newMarker.id, MarkerType.Intro, ep.Marker1.Start - 1000, ep.Marker1.End - 1000, null, null],
+            [MarkerOp.Delete, ep.Marker1.Id, ep.Marker1.Type, ep.Marker1.Start, ep.Marker1.End, null, null],
+        ]);
     }
 
     /**
@@ -227,6 +271,11 @@ class ImportExportTest extends TestBase {
         });
 
         await this.#validateS1S1E2(ep.Marker1.Start - 1000, ep.Marker1.End);
+
+        // The merged marker must be recorded as an edit with its old timings.
+        this.#verifyBackupActions(ep.Id, [
+            [MarkerOp.Edit, ep.Marker1.Id, ep.Marker1.Type, ep.Marker1.Start - 1000, ep.Marker1.End, ep.Marker1.Start, ep.Marker1.End],
+        ]);
     }
 
     /**
@@ -252,6 +301,54 @@ class ImportExportTest extends TestBase {
         TestHelpers.verify(m2.length === 1, `Expected episode2 to have 1 marker after import, found ${m1.length}`);
         TestHelpers.validateMarker(m1[0], MarkerType.Intro, e1.Id, null, null, 15000, 45000, 0, false, this.testDb);
         TestHelpers.validateMarker(m2[0], MarkerType.Intro, e2.Id, null, null, 15000, 45000, 0, false, this.testDb);
+    }
+
+    /**
+     * Imports that touch more than 150 items find the markers they added by reading the whole library
+     * instead of querying each item. Make sure every added marker (and only those) is found and backed up. */
+    async importManyItems() {
+        // One more than the threshold, plus Movie3 below.
+        const firstId = 1000;
+        const movies = Array.from({ length : 151 }, (_, i) => ({ id : firstId + i, guid : `many${i}`, start : i * 1000 }));
+        const insert = new TransactionBuilder(this.testDb);
+        for (const movie of movies) {
+            insert.addStatement(`INSERT INTO metadata_items (id, library_section_id, metadata_type, title, \`index\`, guid)
+                VALUES (?, 2, 1, ?, 1, ?);`, [movie.id, movie.guid, movie.guid]);
+        }
+
+        insert.exec();
+        try {
+            // An existing marker in the same library shouldn't be reported as new.
+            const movie3 = TestBase.DefaultMetadata.Movie3;
+            const importData = movies.map(m => ['intro', m.start, m.start + 5000, undefined, 1000, ExtraData.Intro, m.guid]);
+            importData.push(['intro', movie3.Marker1.Start, movie3.Marker1.End, undefined, 1000, ExtraData.Intro, '02']);
+
+            const result = await this.#importInternal(importData, 2 /*sectionId*/, MarkerConflictResolution.Overwrite);
+            this.#verifyImportResultValues(result, {
+                added : movies.length,
+                identical : 1,
+                deleted : 0,
+                modified : 0,
+                ignored : 0
+            });
+
+            const added = this.testDb.all(`SELECT id, metadata_item_id AS parent_id, time_offset AS start, end_time_offset AS end
+                FROM taggings WHERE metadata_item_id>=? AND tag_id=? ORDER BY id;`, [firstId, PlexQueries.markerTagId()]);
+            const expected = JSON.stringify(movies.map(m => [m.id, m.start, m.start + 5000]));
+            const actual = JSON.stringify(added.map(m => [m.parent_id, m.start, m.end]));
+            TestHelpers.verify(actual === expected, `Expected one imported marker per movie, found ${actual}.`);
+
+            const backedUp = this.backupDb.all('SELECT marker_id, parent_id, start, end FROM actions WHERE op=? ORDER BY marker_id;',
+                [MarkerOp.Add]);
+            TestHelpers.verify(JSON.stringify(backedUp.map(a => [a.marker_id, a.parent_id, a.start, a.end])) === JSON.stringify(
+                added.map(m => [m.id, m.parent_id, m.start, m.end])),
+            `Expected an add action for every imported marker, found ${backedUp.length} add actions for ${added.length} markers.`);
+            const otherActions = this.backupDb.get('SELECT COUNT(*) AS count FROM actions WHERE op<>?;', [MarkerOp.Add]).count;
+            TestHelpers.verify(otherActions === 0, `Expected only add actions, found ${otherActions} other actions.`);
+        } finally {
+            this.testDb.run('DELETE FROM taggings WHERE metadata_item_id>=?;', [firstId]);
+            this.testDb.run('DELETE FROM metadata_items WHERE id>=?;', [firstId]);
+        }
     }
 
     /**
@@ -733,6 +830,17 @@ class ImportExportTest extends TestBase {
                     `actions for existing marker ${index}`);
             }
 
+            // New markers should have a single add.
+            for (const [index, [type, start, end, originalIndex, final]] of expected.entries()) {
+                if (originalIndex === undefined) {
+                    verifyEqual(
+                        actions.filter(a => a.marker_id === rows[index].id)
+                            .map(a => [a.op, a.marker_type, a.final, a.start, a.end, a.old_start, a.old_end]),
+                        [[MarkerOp.Add, type, final ?? 0, start, end, null, null]],
+                        `actions for new marker ${index}`);
+                }
+            }
+
             this.testDb.run('DELETE FROM taggings WHERE metadata_item_id=? AND tag_id=1;', [episodeId]);
             this.backupDb.run('DELETE FROM actions WHERE parent_id=?;', [episodeId]);
             await this.#cleanup();
@@ -1166,9 +1274,25 @@ class ImportExportTest extends TestBase {
     }
 
     /**
+     * Ensure the backup database has exactly the given actions for the given item.
+     * @param {number} parentId
+     * @param {[op: number, markerId: number, type: string, start: number, end: number, oldStart: number?, oldEnd: number?][]} expected
+     * Expected actions, sorted by op and then marker id. */
+    #verifyBackupActions(parentId, expected) {
+        const actions = this.backupDb.all(
+            `SELECT op, marker_id, marker_type, start, end, old_start, old_end FROM actions
+              WHERE parent_id=? ORDER BY op, marker_id;`, [parentId]);
+        const actual = JSON.stringify(
+            actions.map(a => [a.op, a.marker_id, a.marker_type, a.start, a.end, a.old_start, a.old_end]));
+        TestHelpers.verify(actual === JSON.stringify(expected),
+            `Expected backup actions for item ${parentId} to be ${JSON.stringify(expected)}, found ${actual}.`);
+    }
+
+    /**
      * Ensure our single Show1/Season1/Episode1 marker is modified as expected.
      * @param {number} expectedStart
-     * @param {number} expectedEnd */
+     * @param {number} expectedEnd
+     * @returns {Promise<SerializedMarkerData>} The marker. */
     async #validateS1S1E2(expectedStart, expectedEnd) {
         const show = TestBase.DefaultMetadata.Show1;
         const episodeId = TestBase.DefaultMetadata.Show1.Season1.Episode2.Id;
@@ -1187,6 +1311,7 @@ class ImportExportTest extends TestBase {
             0 /*expectedIndex*/,
             false /*deleted*/,
             this.testDb);
+        return markers[0];
     }
 
     /**
@@ -1226,7 +1351,7 @@ class ImportExportTest extends TestBase {
             TestHelpers.verify(/^\d+$/.test(row.end), `DB export should have a numerical end, found ${row.end}`);
 
             TestHelpers.verify(Object.prototype.hasOwnProperty.call(row, 'modified_at'));
-            TestHelpers.verify(!row.modified_at || /^\d+$/.test(row.end),
+            TestHelpers.verify(row.modified_at === null || /^-?\d+$/.test(row.modified_at),
                 `DB export should have undefined or numerical modified_at, found ${row.modified_at}`);
 
             TestHelpers.verify(Object.prototype.hasOwnProperty.call(row, 'created_at'));
