@@ -471,12 +471,12 @@ export class TimestampThumbnails {
             if (unsetCachedHeight) {
                 if (this.#thumbnails.start.src.endsWith('svg')) {
                     // Update to the correct height.
-                    this.#thumbnails.start.src = `t/-1/${this.#cachedHeight}`;
+                    this.#thumbnails.start.src = `t/-1/${this.#cachedHeight}.svg`;
                 }
 
                 if (this.#thumbnails.end.src.endsWith('svg')) {
                     // Update to the correct height.
-                    this.#thumbnails.end.src = `t/-1/${this.#cachedHeight}`;
+                    this.#thumbnails.end.src = `t/-1/${this.#cachedHeight}.svg`;
                 }
             }
         }
