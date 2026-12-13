@@ -1139,11 +1139,15 @@ ORDER BY e.\`index\` ASC;`;
         const toModify = {};
         const transaction = new TransactionBuilder(this.#database);
         for (const [baseItemId, allActions] of Object.entries(actions)) {
+            // Every action ends up restored, identical to an existing marker, or ignored.
+            potentialRestores += allActions.length;
+
             // Don't let a single bad marker prevent all other markers from being restored.
             const markerActions = allActions.filter(action => {
                 const valid = Number.isFinite(action.start) && Number.isFinite(action.end);
                 if (!valid) {
                     Log.warn(action, `Not restoring marker with invalid timestamps`);
+                    ignoredActions.add(action);
                 }
 
                 return valid;
@@ -1209,8 +1213,6 @@ ORDER BY e.\`index\` ASC;`;
 
                 /** @type {(m: TrimmedMarker) => boolean} */
                 const getOverlapping = m => action.start <= m.start ? action.end >= m.start : action.start <= m.end;
-
-                ++potentialRestores;
 
                 // Now check for overlap with existing markers.
                 const overlappingMarkers = existingMarkers[baseItemId].filter(getOverlapping);

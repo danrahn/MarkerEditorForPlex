@@ -32,6 +32,8 @@ class PurgeTest extends TestBase {
             this.restorePurgesMergeIdenticalTest,
             this.restorePurgesMergeSameTimingsTest,
             this.restorePurgesWithIgnoreConflictTest,
+            this.restorePurgesWithInvalidTimestampsTest,
+            this.restoreOnlyInvalidPurgesTest,
             this.restorePurgesWithRedeleteTest,
             this.redeleteThenFailedRestoreUpdatesCacheTest,
             this.failedRedeleteKeepsReaddedMarkerTest,
@@ -477,6 +479,66 @@ class PurgeTest extends TestBase {
      * @returns {number} */
     #restoredId(markerId) {
         return this.backupDb.get('SELECT restored_id FROM actions WHERE marker_id=? ORDER BY id DESC LIMIT 1;', [markerId]).restored_id;
+    }
+
+    /**
+     * A purged marker whose backed up timestamps aren't numbers can't be restored. It should be reported
+     * and persisted as ignored, without preventing other markers from being restored. */
+    async restorePurgesWithInvalidTimestampsTest() {
+        const episode = TestBase.DefaultMetadata.Show1.Season1.Episode1;
+        const valid = await this.#createPurgedMarker(episode.Id, 10000, 20000);
+        const invalid = await this.#createInvalidPurgedMarker(episode.Id);
+
+        const response = await this.sendBody(PostCommands.RestorePurges, {
+            restoreInfo : JSON.stringify({ restoreIds : [valid.id, invalid.id], redeleteIds : [] }),
+            sectionId : 1,
+            resolveType : MarkerConflictResolution.Overwrite,
+        });
+
+        TestHelpers.verify(response.newMarkers[episode.Id]?.length === 1,
+            `Expected 1 restored marker, found ${JSON.stringify(response.newMarkers)}.`);
+        await this.#verifyInvalidPurgeIgnored(response, invalid.id, episode.Id);
+    }
+
+    /**
+     * Restoring only purged markers with invalid timestamps is a successful restore that ignores all of them. */
+    async restoreOnlyInvalidPurgesTest() {
+        const episode = TestBase.DefaultMetadata.Show1.Season1.Episode1;
+        const invalid = await this.#createInvalidPurgedMarker(episode.Id);
+
+        const response = await this.sendBody(PostCommands.RestorePurges, {
+            restoreInfo : JSON.stringify({ restoreIds : [invalid.id], redeleteIds : [] }),
+            sectionId : 1,
+            resolveType : MarkerConflictResolution.Overwrite,
+        });
+
+        TestHelpers.verify(Object.keys(response.newMarkers).length === 0,
+            `Expected no restored markers, found ${JSON.stringify(response.newMarkers)}.`);
+        await this.#verifyInvalidPurgeIgnored(response, invalid.id, episode.Id);
+    }
+
+    /**
+     * Create a purged marker whose backed up start and end timestamps aren't numbers.
+     * @param {number} metadataId */
+    async #createInvalidPurgedMarker(metadataId) {
+        const marker = await this.addMarker(metadataId, 40000, 50000);
+        this.backupDb.run(`UPDATE actions SET start='notANumber', end='alsoNotANumber' WHERE marker_id=?;`, [marker.id]);
+        this.testDb.run(`DELETE FROM taggings WHERE id=${marker.id};`);
+        await this.send(PostCommands.ServerReload);
+        return marker;
+    }
+
+    /**
+     * Verify that the given purged marker with invalid timestamps was ignored by a restore.
+     * @param {any} response The restore_purge response.
+     * @param {number} markerId
+     * @param {number} metadataId */
+    async #verifyInvalidPurgeIgnored(response, markerId, metadataId) {
+        TestHelpers.verify(response.ignoredMarkers === 1,
+            `Expected 1 ignored marker (invalid timestamps), found ${response.ignoredMarkers}.`);
+        TestHelpers.verify(this.#restoredId(markerId) === -1,
+            `Expected purged marker ${markerId} to be ignored, found restored_id=${this.#restoredId(markerId)}.`);
+        await this.#verifyNoPurges(1, metadataId);
     }
 
     /**
