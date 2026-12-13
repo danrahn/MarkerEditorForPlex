@@ -51,6 +51,8 @@ function restoreMarkers(restoreInfo, sectionId, resolveType) {
     }
 
     if (redeleted.length > 0) {
+        // Don't bother updating legacy stats piece by piece, just force them to be recalculated.
+        delete LegacyMarkerBreakdown.Cache[sectionId];
         reindexAfterRedelete(redeleted);
     }
 
@@ -62,6 +64,10 @@ function restoreMarkers(restoreInfo, sectionId, resolveType) {
     const changed = restoredMarkers.length + deletedMarkers.length + modifiedMarkers.length + restoredMarkerData.ignoredMarkers > 0;
     if (!changed && (restoredMarkerData.skippedMarkers > 0 || restoreInfo.redeleteIds.length > 0)) {
         throw new ServerError(`Unable to restore markers, the associated items aren't in this library anymore.`, 400);
+    }
+
+    if (restoredMarkers.length + restoredMarkerData.deletedMarkers.length + modifiedMarkers.length > 0) {
+        delete LegacyMarkerBreakdown.Cache[sectionId];
     }
 
     if (restoredMarkers.length === 0) {
