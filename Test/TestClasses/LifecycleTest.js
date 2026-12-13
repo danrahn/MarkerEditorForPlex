@@ -71,6 +71,7 @@ class LifecycleTest extends TestBase {
             this.concurrentRequestsWaitForAutoResume,
             this.failedAutoResumeReturnsErrors,
             this.resumeDuringAutoResumeWaitsForIt,
+            this.shutdownDuringAutoResumeWaitsForIt,
             this.autoSuspendKeepsManualSuspend,
             this.autoSuspendDuringResumeIsSkipped,
             this.autoSuspendInDetachedModeIsSkipped,
@@ -224,6 +225,52 @@ class LifecycleTest extends TestBase {
         TestHelpers.verify(GetServerState() === ServerState.Running,
             `Expected server state=${ServerState.Running} after auto-resume, found ${GetServerState()}.`);
         await this.#verifyLibraryQueryAvailable('after resuming during auto-resume');
+    }
+
+    /**
+     * Ensure a shutdown that comes in while the server is automatically resuming waits for that resume to finish,
+     * instead of cleaning everything up while the resume is still in progress. */
+    async shutdownDuringAutoResumeWaitsForIt() {
+        await waitForServerEvent(ServerEvents.AutoSuspend);
+        const server = getServer();
+        let closed = false;
+        // Don't actually close the server, as the rest of the tests still need it.
+        setServer({ close : (callback) => { closed = true; callback(); } });
+        const resume = this.#holdResume(run);
+        const requests = [];
+        try {
+            requests.push(this.send(PostCommands.GetLibraries, {}, true /*raw*/));
+            await resume.started;
+            const received = this.#nextRequestReceived();
+            requests.push(this.send(PostCommands.ServerShutdown, {}, true /*raw*/));
+            await Promise.race([received, requests[1]]);
+
+            // Shutting down doesn't wait on anything else once the request is received, so if it didn't wait
+            // for the resume, the server would have already been closed by now.
+            await new Promise(resolve => { setImmediate(resolve); });
+            TestHelpers.verify(!closed && GetServerState() === ServerState.Suspended,
+                `Expected shutdown to wait for the auto-resume to finish, found closed=${closed}, state=${GetServerState()}.`);
+
+            resume.finish();
+            const [libraries, shutdown] = await Promise.all(requests);
+            TestHelpers.verify(libraries.status === 200 && shutdown.status === 200,
+                `Expected requests sent during auto-resume to succeed, found ${libraries.status},${shutdown.status}.`);
+            TestHelpers.verify(closed && GetServerState() === ServerState.ShuttingDown,
+                `Expected the server to shut down after auto-resume, found closed=${closed}, state=${GetServerState()}.`);
+        } finally {
+            resume.finish();
+            await Promise.allSettled(requests);
+            setRestartCallback(run);
+            setServer(server);
+
+            // Bring back everything the shutdown closed.
+            if (GetServerState() === ServerState.ShuttingDown) {
+                SetServerState(ServerState.Suspended);
+                await run();
+            }
+        }
+
+        await this.#verifyLibraryQueryAvailable('after shutting down during auto-resume');
     }
 
     /**

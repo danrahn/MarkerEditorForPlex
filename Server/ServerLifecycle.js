@@ -93,9 +93,10 @@ export function clearServers() {
  * used to ensure we don't try to restart/shutdown when we're already
  * attempting to change states. There's definitely a better way than
  * what's essentially a spin lock, but cases that require this should
- * be rare, mainly isolated to tests. */
+ * be rare, mainly isolated to tests.
+ * The server is also Suspended while it's automatically resuming, so wait for that to finish (or fail) too. */
 async function waitForStable() {
-    while (!ServerState.Stable()) {
+    while (!ServerState.Stable() || isAutoResuming()) {
         await new Promise((resolve, _) => { setTimeout(resolve, 100); });
     }
 }
