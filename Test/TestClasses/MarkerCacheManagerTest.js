@@ -6,9 +6,11 @@ import { ConsoleLog } from '../../Shared/ConsoleLog.js';
 import { BulkMarkerResolveType, MarkerConflictResolution } from '../../Shared/PlexTypes.js';
 import { GetServerState, ServerState } from '../../Server/ServerState.js';
 import { MarkerCache, MarkerCacheManager } from '../../Server/MarkerCacheManager.js';
+import { ServerEvents, waitForServerEvent } from '../../Server/ServerEvents.js';
 import { MarkerBackupManager } from '../../Server/MarkerBackupManager.js';
 import MarkerBreakdown from '../../Shared/MarkerBreakdown.js';
 import { MarkerEnum } from '../../Shared/MarkerType.js';
+import { PlexQueries } from '../../Server/PlexQueryManager.js';
 import { PostCommands } from '../../Shared/PostCommands.js';
 import { ServerConfigState } from '../../Shared/ServerConfig.js';
 
@@ -50,6 +52,8 @@ export default class MarkerCacheManagerTest extends TestBase {
             this.cacheBuildFailureFallsBack,
             this.purgeBuildFailureFallsBack,
             this.extendedStatsCanBeDisabledAfterFallback,
+            this.failedCreateKeepsExistingCache,
+            this.failedReloadFallsBack,
         ];
     }
 
@@ -688,6 +692,57 @@ export default class MarkerCacheManagerTest extends TestBase {
         TestHelpers.verify(newConfig.extendedMarkerStats.value === false && newConfig.extendedStatsUnavailable === false,
             `Expected extended stats to be disabled by the user, found ${JSON.stringify(newConfig.extendedMarkerStats)}, ` +
             `extendedStatsUnavailable=${newConfig.extendedStatsUnavailable}.`);
+    }
+
+    /**
+     * A cache that fails partway through being built should never replace the existing cache. */
+    failedCreateKeepsExistingCache() {
+        const original = MarkerCache;
+        let threw = false;
+        try {
+            using _expectWarn = new ExpectLog(ConsoleLog.Level.Warn);
+            MarkerCacheManager.Create(this.#failingDatabase(), PlexQueries.markerTagId());
+        } catch {
+            threw = true;
+        }
+
+        TestHelpers.verify(threw, 'Expected MarkerCacheManager.Create to fail.');
+        TestHelpers.verify(MarkerCache === original, 'Expected the existing marker cache to be kept after a failed build.');
+        TestHelpers.verify(MarkerCache.markerExists(TestBase.DefaultMetadata.Movie2.Marker1.Id),
+            'Expected the existing marker cache to still have all markers.');
+    }
+
+    /**
+     * If the marker cache can't be rebuilt (e.g. after an import), extended stats should fall back to the legacy
+     * cache instead of leaving a partially built cache in place, and the event shouldn't reject. */
+    async failedReloadFallsBack() {
+        try {
+            using _expectFailure = new ExpectLog(ConsoleLog.Level.Error);
+            await Promise.all([
+                waitForServerEvent(ServerEvents.ReloadMarkerStats, true, this.#failingDatabase(), PlexQueries.markerTagId()),
+                waitForServerEvent(ServerEvents.RebuildPurgedCache)]);
+        } catch (err) {
+            TestHelpers.verify(false, `Expected a failed marker cache rebuild to be handled, found "${err.message}".`);
+        }
+
+        await this.#verifyFallback();
+    }
+
+    /**
+     * Return a database that fails after the marker cache retrieves all markers, but before it retrieves all media items. */
+    #failingDatabase() {
+        const database = PlexQueries.database();
+        let allCalls = 0;
+        return {
+            get : (query, parameters) => database.get(query, parameters),
+            all : (query, parameters) => {
+                if (++allCalls > 1) {
+                    throw new Error('Simulated SQLITE_BUSY');
+                }
+
+                return database.all(query, parameters);
+            },
+        };
     }
 
     /**

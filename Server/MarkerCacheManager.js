@@ -2,6 +2,7 @@ import { ContextualLog } from '../Shared/ConsoleLog.js';
 
 import { MarkerEnum, supportedMarkerType } from '../Shared/MarkerType.js';
 import { ServerEventHandler, ServerEvents } from './ServerEvents.js';
+import { Config } from './Config/MarkerEditorConfig.js';
 import LegacyMarkerBreakdown from './LegacyMarkerBreakdown.js';
 import MarkerBreakdown from '../Shared/MarkerBreakdown.js';
 
@@ -187,7 +188,14 @@ ServerEventHandler.on(ServerEvents.ReloadMarkerStats, (enabled, db, tagId, resol
     MarkerCacheManager.Close();
     LegacyMarkerBreakdown.Clear();
     if (enabled) {
-        MarkerCacheManager.Create(db, tagId);
+        try {
+            MarkerCacheManager.Create(db, tagId);
+        } catch (err) {
+            // Like a failure during startup, fall back to legacy stats until the next restart.
+            Log.error(err.message, 'Failed to rebuild marker cache');
+            Log.error('Extended marker statistics will not be available until the server is restarted.');
+            Config.disableExtendedMarkerStats();
+        }
     }
 
     resolve();
@@ -206,8 +214,10 @@ class MarkerCacheManager {
             Log.warn(`Marker cache already initialized, we shouldn't do it again!`);
         }
 
-        Instance = new MarkerCacheManager(database, tagId);
-        Instance.#init();
+        // Only replace the current instance if the new cache is built successfully.
+        const instance = new MarkerCacheManager(database, tagId);
+        instance.#init();
+        Instance = instance;
         return Instance;
     }
 
