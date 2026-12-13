@@ -120,6 +120,10 @@ export default class ConfigTest extends TestBase {
             TestHelpers.verify(newConfig.dataPath.isValid && newConfig.database?.isValid,
                 `Expected the default data and database paths to be valid, found ` +
                 `${JSON.stringify(newConfig.dataPath)} and ${JSON.stringify(newConfig.database)}.`);
+            for (const setting of Object.keys(defaultConfig)) {
+                TestHelpers.verify(newConfig[setting]?.isValid === true,
+                    `Expected default ${setting} to be valid, found ${JSON.stringify(newConfig[setting])}.`);
+            }
         } finally {
             fs.rmSync(dataPath, { recursive : true, force : true });
         }
@@ -261,7 +265,7 @@ export default class ConfigTest extends TestBase {
 
         config.sslEnabled.value = true;
         config.sslHost.value = 'localhost';
-        config.sslPort.value = this.#findAvailablePort(3234);
+        config.sslPort.value = await this.#findAvailablePort(3234);
         config.certType.value = 'pfx';
         config.pfxPath.value = join(TestBase.root, 'missing-test-cert.pfx');
         config.pfxPassphrase.value = 'placeholder-passphrase';
@@ -385,7 +389,7 @@ export default class ConfigTest extends TestBase {
         // itself, that won't be caught.
         let goodPort = 3333;
         while (goodPort < 65536) {
-            if (testHostPort('localhost', goodPort)) {
+            if ((await testHostPort('localhost', goodPort)).valid) {
                 break;
             }
 
@@ -1037,10 +1041,10 @@ export default class ConfigTest extends TestBase {
     /**
      * Find an available localhost port for config validation scenarios.
      * @param {number} [start=3234] */
-    #findAvailablePort(start=3234) {
+    async #findAvailablePort(start=3234) {
         let port = start;
         while (port < 65536) {
-            if (testHostPort('localhost', port)) {
+            if ((await testHostPort('localhost', port)).valid) {
                 return port;
             }
 

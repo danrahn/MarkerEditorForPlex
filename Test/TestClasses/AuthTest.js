@@ -52,6 +52,7 @@ class AuthTest extends TestBase {
             this.sessionRegenerateFailureRejects,
             this.changePasswordRequiresAuthentication,
             this.changePasswordValidation,
+            this.changePasswordRejectsWrongCredentials,
             this.changePasswordRotatesCredentials,
             this.failedInitialPasswordSetupCanBeRetried,
             this.initialSetupRejectsInvalidUsernames,
@@ -359,6 +360,39 @@ class AuthTest extends TestBase {
             newPass : AuthTest.#initialPassword,
         }, true /*raw*/);
         await TestHelpers.verifyError(response, 400, 'change password with unchanged password');
+    }
+
+    /**
+     * Password changes should be rejected if the old password or the username doesn't match,
+     * even when signed in, and the existing password should keep working. */
+    async changePasswordRejectsWrongCredentials() {
+        await this.#setInitialPassword();
+
+        for (const [username, oldPass, scenario] of [
+            [AuthTest.#username, 'WrongPassword!', 'wrong old password'],
+            ['NotTheRealUser', AuthTest.#initialPassword, 'wrong username'],
+        ]) {
+            using _expectFailure = new ExpectLog(ConsoleLog.Level.Error);
+            const response = await this.sendBody(PostCommands.ChangePassword, {
+                username : username,
+                oldPass : oldPass,
+                newPass : AuthTest.#nextPassword,
+            }, true /*raw*/);
+            await TestHelpers.verifyError(response, 403, `change password with ${scenario}`);
+        }
+
+        this.#verifySuccess(await this.send(PostCommands.Logout), 'logout after rejected password changes');
+
+        {
+            using _expectFailure = new ExpectLog(ConsoleLog.Level.Error);
+            const response = await this.sendBody(PostCommands.Login, {
+                username : AuthTest.#username,
+                password : AuthTest.#nextPassword,
+            }, true /*raw*/);
+            await TestHelpers.verifyError(response, 401, 'login with password from rejected change');
+        }
+
+        await this.#verifyLogin(AuthTest.#username, 'login with original password after rejected changes');
     }
 
     /**
@@ -929,21 +963,31 @@ class AuthTest extends TestBase {
         TestHelpers.verify(ok instanceof Array,
             `Precondition failed: get_sections with valid session should return an array.`);
 
-        // Tamper with the cookie. Use a syntactically-valid but signature-broken cookie value.
-        let response;
-        {
-            using _expectFailure = new ExpectLog(ConsoleLog.Level.Error);
-            response = await fetch(`http://localhost:3233/${PostCommands.GetLibraries}`, {
-                method : 'POST',
-                headers : {
-                    ...AuthTest.#harnessHeaders(),
-                    accept : 'application/json',
-                    cookie : 'markereditor.sid=s%3AnotARealSessionId.fakeSignatureValue',
-                },
-            });
+        // Use real sessions, so a request can only be rejected because of the signature, not because the
+        // session doesn't exist. Make sure both sessions are valid before tampering with them.
+        const cookie = await this.#sessionCookieFromLogin();
+        const otherCookie = await this.#sessionCookieFromLogin();
+        for (const [c, description] of [[cookie, 'first'], [otherCookie, 'second']]) {
+            const response = await this.#fetchWithCookie(PostCommands.GetLibraries, c);
+            TestHelpers.verify(response.status === 200,
+                `Precondition failed: expected ${description} session to be valid, found ${response.status}.`);
         }
 
-        await TestHelpers.verifyError(response, 401, 'request with tampered session cookie');
+        const [, id, signature] = /=s:(?<id>[^.]+)\.(?<sig>.+)$/.exec(decodeURIComponent(cookie));
+        const [, otherId, otherSignature] = /=s:(?<id>[^.]+)\.(?<sig>.+)$/.exec(decodeURIComponent(otherCookie));
+        const signed = (sessionId, sig) => `markereditor.sid=${encodeURIComponent(`s:${sessionId}.${sig}`)}`;
+
+        // Valid session id with an altered signature.
+        const alteredSignature = (signature[0] === 'A' ? 'B' : 'A') + signature.substring(1);
+        await this.#verifySessionRejected(signed(id, alteredSignature), 'request with tampered session signature');
+
+        // Valid session ids, but with each other's (valid) signature.
+        await this.#verifySessionRejected(signed(id, otherSignature), 'request with another session\'s signature');
+        await this.#verifySessionRejected(signed(otherId, signature), 'request with session id swapped');
+
+        // Tampering shouldn't affect the real sessions.
+        const response = await this.#fetchWithCookie(PostCommands.GetLibraries, cookie);
+        TestHelpers.verify(response.status === 200, `Expected untampered session to still be valid, found ${response.status}.`);
     }
 
     /**
