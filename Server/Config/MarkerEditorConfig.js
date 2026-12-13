@@ -497,6 +497,15 @@ class MarkerEditorConfig extends ConfigBase {
             throw err;
         }
 
+        // Settings applied in place don't reload the config file, so make our copy match what we just
+        // wrote, otherwise later saves will compare against stale values (e.g. when resetting to default).
+        // This is the same object ConfigBase reads from, so update it in place instead of replacing it.
+        for (const key of Object.keys(this.#Base.json)) {
+            delete this.#Base.json[key];
+        }
+
+        Object.assign(this.#Base.json, newJson);
+
         result.success = true;
         this.#configState = result.config.state;
         return result;
