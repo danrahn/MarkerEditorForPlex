@@ -185,4 +185,60 @@ describe('VersionManager', () => {
 
         expect(fetchSpy).not.toHaveBeenCalled();
     });
+
+    it.each([
+        'v2.10.0-nightly',
+        '2.10.3.4',
+        'v2.10.0-rc1',
+        'v2.10.0-beta.1.5',
+    ])('treats release tag %s with trailing content as invalid', async tag => {
+        vi.spyOn(globalThis, 'fetch').mockResolvedValue({
+            json : () => Promise.resolve([
+                { tag_name : tag, html_url : 'https://example.test/bad' },
+            ]),
+        });
+
+        await VersionManager.CheckForUpdates('2.9.0');
+        expect(document.querySelector('#updateBar')).toBeNull();
+    });
+
+    it('does not check for updates when the current version has trailing content', async () => {
+        const fetchSpy = vi.spyOn(globalThis, 'fetch');
+
+        await VersionManager.CheckForUpdates('2.9.0-nightly');
+
+        expect(fetchSpy).not.toHaveBeenCalled();
+    });
+
+    it('still accepts every documented version format', async () => {
+        vi.spyOn(globalThis, 'fetch').mockResolvedValue({
+            json : () => Promise.resolve([
+                { tag_name : 'v3.0.0-alpha', html_url : 'https://example.test/a' },
+                { tag_name : 'v3.0.0-alpha.2', html_url : 'https://example.test/a2' },
+                { tag_name : 'v3.0.0-beta', html_url : 'https://example.test/b' },
+                { tag_name : '3.0.0-beta.2', html_url : 'https://example.test/b2' },
+                { tag_name : 'v3.0.0-rc.1', html_url : 'https://example.test/rc1' },
+                { tag_name : 'v3.0.0', html_url : 'https://example.test/r' },
+            ]),
+        });
+
+        await VersionManager.CheckForUpdates('2.9.1-beta');
+
+        expect(document.querySelector('#updateString')?.textContent).toBe('New version (3.0.0) available, 6 versions ahead of 2.9.1-beta');
+    });
+
+    it('never renders release tags as HTML', async () => {
+        vi.spyOn(globalThis, 'fetch').mockResolvedValue({
+            json : () => Promise.resolve([
+                { tag_name : 'v2.0.0<img src=x>', html_url : 'https://example.test/bad' },
+                { tag_name : 'v1.1.0', html_url : 'https://example.test/v1.1.0' },
+            ]),
+        });
+
+        await VersionManager.CheckForUpdates('1.0.0');
+
+        const updateString = document.querySelector('#updateString');
+        expect(updateString.querySelector('img')).toBeNull();
+        expect(updateString.textContent).toBe('New version (1.1.0) available, 1 version ahead of 1.0.0');
+    });
 });

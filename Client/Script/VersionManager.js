@@ -217,7 +217,7 @@ class Version {
      *     * `alpha.0`, where `.0` is optional and 0 is any number with 1 or more digits
      *     * `beta`, where `.0` is optional and 0 is any number with 1 or more digits
      *     * `rc.0`, where `0` is any number with 1 or more digits */
-    static #versionRegex = /^v?(?<major>\d+)\.(?<minor>\d+)\.(?<patch>\d+)(?:-(?<type>alpha|beta|rc)(?:\.(?<rcVersion>\d+))?)?/;
+    static #versionRegex = /^v?(?<major>\d+)\.(?<minor>\d+)\.(?<patch>\d+)(?:-(?<type>alpha|beta|rc)(?:\.(?<rcVersion>\d+))?)?$/;
 
     /**
      * @typedef {Object} VersionRegexGroups
