@@ -20,12 +20,13 @@ class TouchData {
         this.currentCoords = { x : 0, y : 0 };
         if (this.timer) {
             clearTimeout(this.timer);
+            this.timer = 0;
         }
     }
 }
 
 /** List of events we want to listen to. */
-const events = [ 'touchstart', 'touchmove', 'touchend' ];
+const events = [ 'touchstart', 'touchmove', 'touchend', 'touchcancel' ];
 
 /**
  * Handles a single element's "longpress" listener, triggering a callback if
@@ -56,8 +57,9 @@ class LongPressHandler {
             default:
                 return;
             case 'touchstart':
+                // Clear out any pending timer from a previous touch.
+                this.#touches.clear();
                 if (e.touches.length !== 1) {
-                    this.#touches.clear();
                     return;
                 }
 
@@ -75,6 +77,7 @@ class LongPressHandler {
                 this.#touches.currentCoords = { x : e.touches[0].clientX, y : e.touches[0].clientY };
                 break;
             case 'touchend':
+            case 'touchcancel':
                 this.#touches.clear();
                 break;
         }
