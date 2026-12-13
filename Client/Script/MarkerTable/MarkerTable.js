@@ -362,7 +362,7 @@ export class MarkerTable {
                     `Adjust this marker's timings or delete the other marker first to avoid overlap.`;
                 this.#valueErrorToast(
                     `Marker Overlap`,
-                    $textSpan(`New marker overlaps [${msToHms(row.startTime())}-${msToHms(row.endTime())}].`, $br(), message));
+                    $textSpan(`This marker overlaps [${msToHms(row.startTime())}-${msToHms(row.endTime())}].`, $br(), message));
                 return false;
             }
         }

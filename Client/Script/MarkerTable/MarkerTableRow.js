@@ -4,11 +4,11 @@ import { ContextualLog } from '/Shared/ConsoleLog.js';
 
 import { animateOpacity, flashBackground } from '../AnimationHelpers.js';
 import { Attributes, TableNavDelete } from '../DataAttributes.js';
+import { errorMessage, errorToast } from '../ErrorHandling.js';
 import { MarkerEdit, ThumbnailMarkerEdit } from './MarkerEdit.js';
 import { Theme, ThemeColors } from '../ThemeColors.js';
 import ButtonCreator from '../ButtonCreator.js';
 import { ClientSettings } from '../ClientSettings.js';
-import { errorToast } from '../ErrorHandling.js';
 import Icons from '../Icons.js';
 import { MarkerData } from '/Shared/PlexTypes.js';
 import { MarkerType } from '/Shared/MarkerType.js';
@@ -108,6 +108,12 @@ class ExistingMarkerRow extends MarkerRow {
 
     /** @type {TimestampThumbnails?} */
     #thumbnails;
+
+    /** Whether a delete request for this marker is in progress. */
+    #deleteInProgress = false;
+
+    /** Whether the inline delete confirmation UI is being removed. */
+    #deleteCancelInProgress = false;
 
     /**
      * @param {MarkerData} marker The marker to base this row off of.
@@ -263,6 +269,11 @@ class ExistingMarkerRow extends MarkerRow {
 
     /** Makes a request to delete a marker, removing it from the marker table on success. */
     async #onMarkerDelete() {
+        if (this.#deleteInProgress) {
+            return;
+        }
+
+        this.#deleteInProgress = true;
         const confirmBtn = $$('.confirmDelete', this.html);
         try {
             ButtonCreator.setIcon(confirmBtn, Icons.Loading, ThemeColors.Green);
@@ -276,9 +287,11 @@ class ExistingMarkerRow extends MarkerRow {
             mediaItem.markerTable().deleteMarker(deletedMarker, this.row());
         } catch (err) {
             ButtonCreator.setIcon(confirmBtn, Icons.Confirm, ThemeColors.Red);
-            errorToast($textSpan(`Failed to delete marker.`, $br(), err), 5000);
+            errorToast($textSpan(`Failed to delete marker.`, $br(), errorMessage(err)), 5000);
             await flashBackground(confirmBtn, Theme.getHex(ThemeColors.Red, '6'), 500);
-            this.#onMarkerDeleteCancel();
+            await this.#onMarkerDeleteCancel();
+        } finally {
+            this.#deleteInProgress = false;
         }
     }
 
@@ -290,6 +303,11 @@ class ExistingMarkerRow extends MarkerRow {
 
         const options = this.html.children[4];
         const confButtons = $$('.inlineMarkerDeleteButtons', options);
+        if (!confText || !confButtons || this.#deleteCancelInProgress) {
+            return; // Already cancelled, or in the process of cancelling.
+        }
+
+        this.#deleteCancelInProgress = true;
         await Promise.all([
             animateOpacity(confText, 1, 0, { duration : 100, noReset : true }),
             animateOpacity(confButtons, 1, 0, { duration : 100, noReset : true }),
@@ -299,6 +317,7 @@ class ExistingMarkerRow extends MarkerRow {
         dateAdded.children[0].classList.remove('hidden');
         options.removeChild(confButtons);
         options.children[0].classList.remove('hidden');
+        this.#deleteCancelInProgress = false;
         $$('.deleteMarkerBtn', options)?.focus();
         Tooltip.dismiss();
 

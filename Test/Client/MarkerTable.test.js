@@ -202,5 +202,16 @@ describe('MarkerTable', () => {
             expect(table.checkValues(5, 6000, 20000)).toBe(false); // Edit ending at another marker's start
             expect(table.checkValues(5, 5000, 19999)).toBe(true); // Edit touching only its own bounds
         });
+
+        it('does not call an edited marker a new marker in the overlap message', async () => {
+            const { errorToast } = await import('../../Client/Script/ErrorHandling.js');
+            const parentRow = createParentRow();
+            const table = MarkerTable.CreateMarkerTable([marker(5, 5000, 10000), marker(6, 20000, 30000)], parentRow, []);
+            expect(table.checkValues(6, 9000, 25000)).toBe(false);
+            expect(errorToast).toHaveBeenCalledOnce();
+            const message = errorToast.mock.calls[0][0].textContent;
+            expect(message).toContain('This marker overlaps [');
+            expect(message).not.toContain('New marker');
+        });
     });
 });
