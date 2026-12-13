@@ -8,6 +8,7 @@ import { ContextualLog } from '../../Shared/ConsoleLog.js';
 import { DetachedConflictResolution } from '../../Shared/PlexTypes.js';
 import LegacyMarkerBreakdown from '../LegacyMarkerBreakdown.js';
 import { MarkerCache } from '../MarkerCacheManager.js';
+import { markerTypeName } from '../../Shared/MarkerType.js';
 import { MediaAnalysisWriter } from '../MediaAnalysisWriter.js';
 import { PlexQueries } from '../PlexQueryManager.js';
 import { PostCommands } from '../../Shared/PostCommands.js';
@@ -782,10 +783,41 @@ function detachedUndoChange(markerId) {
         operation = 'delete';
     }
 
+    if (baseline) {
+        assertNoUndoOverlap(forkDb, tagId, baseline);
+    }
+
     const parentIds = [...new Set([baseline?.parentId, fork?.parentId].filter(id => id !== undefined))];
     revertForkMarker(forkDb, tagId, baseline, fork, parentIds);
     syncStateAfterUndo(forkDb, markerId, operation, baseline, fork, parentIds);
     return { markerId, operation, parentIds };
+}
+
+/**
+ * Ensure restoring the given baseline marker won't overlap another of the item's markers that was added or edited
+ * during the session. As with regular adds and edits, markers that touch are considered to overlap. Overlap with
+ * unchanged markers is allowed, since it already existed in Plex when the session started.
+ * @param {SqliteDatabase} forkDb
+ * @param {number} tagId
+ * @param {MarkerRow} baseline */
+function assertNoUndoOverlap(forkDb, tagId, baseline) {
+    for (const marker of markersForParent(forkDb, tagId, baseline.parentId)) {
+        if (marker.id === baseline.id || marker.end < baseline.start || marker.start > baseline.end) {
+            continue;
+        }
+
+        const original = forkDb.get(`SELECT ${markerColumns('b')} FROM ${DetachedBaselineTable} b WHERE b.id=?;`, [marker.id]);
+        const originalMarker = original && toMarkerRow(original);
+        if (originalMarker && sameContent(originalMarker, marker)) {
+            continue;
+        }
+
+        const operation = originalMarker?.parentId === marker.parentId ? 'edited' : 'added';
+        const hms = ms => new Date(ms).toISOString().substring(11, 23);
+        throw new ServerError(`Restoring this marker (${hms(baseline.start)}-${hms(baseline.end)}) would overlap the ${operation} ` +
+            `${markerTypeName(marker.markerType)} marker ${marker.id} (${hms(marker.start)}-${hms(marker.end)}). ` +
+            `Undo or move that marker first.`, 400);
+    }
 }
 
 /**

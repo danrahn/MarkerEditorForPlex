@@ -54,6 +54,9 @@ class DetachedModeTest extends TestBase {
             this.detachedUndoPendingAddChange,
             this.detachedUndoPendingDeleteChange,
             this.detachedUndoPendingEditChange,
+            this.detachedUndoEditRejectedWhenOverlappingAddTest,
+            this.detachedUndoDeleteRejectedWhenTouchingAddTest,
+            this.detachedUndoAllowsOverlapFromSessionStartTest,
             this.detachedDiscardDropsForkChanges,
             this.detachedDiscardClearsBackupActions,
             this.detachedPendingChangesIncludePlexGeneratedDeletes,
@@ -587,6 +590,83 @@ INSERT INTO actions (
             `Expected marker ${episode.Marker1.Id} start=${baselineStart} after undo, found ${restored.start}`);
         TestHelpers.verify(restored.end === baselineEnd,
             `Expected marker ${episode.Marker1.Id} end=${baselineEnd} after undo, found ${restored.end}`);
+    }
+
+    /**
+     * Undoing an edit shouldn't restore the original marker if it would overlap a marker added during the
+     * session, since that overlap would then be committed to Plex. The conflicting change has to be undone first. */
+    async detachedUndoEditRejectedWhenOverlappingAddTest() {
+        const episode = TestBase.DefaultMetadata.Show1.Season1.Episode2;
+        const marker = episode.Marker1;
+        await this.send(PostCommands.DetachedStart);
+        await this.editMarker(marker.Id, 100000, 110000, marker.Type, marker.Final);
+        const added = await this.addMarker(episode.Id, 0, marker.Start + 1000, 'credits');
+
+        await this.#verifyUndoOverlapRejected(marker.Id, added.id);
+        await this.#verifyForkMarkers(episode.Id, [[added.id, 0, marker.Start + 1000], [marker.Id, 100000, 110000]]);
+
+        // Undoing the conflicting add first allows the original undo.
+        await this.send(PostCommands.DetachedUndoChange, { markerId : added.id });
+        await this.send(PostCommands.DetachedUndoChange, { markerId : marker.Id });
+        await this.#verifyForkMarkers(episode.Id, [[marker.Id, marker.Start, marker.End]]);
+    }
+
+    /**
+     * Like regular adds and edits, markers that touch are considered to overlap when restoring a deleted marker. */
+    async detachedUndoDeleteRejectedWhenTouchingAddTest() {
+        const episode = TestBase.DefaultMetadata.Show1.Season1.Episode2;
+        const marker = episode.Marker1;
+        await this.send(PostCommands.DetachedStart);
+        await this.send(PostCommands.DeleteMarker, { id : marker.Id });
+        const added = await this.addMarker(episode.Id, marker.End, marker.End + 10000);
+
+        await this.#verifyUndoOverlapRejected(marker.Id, added.id);
+        await this.#verifyForkMarkers(episode.Id, [[added.id, marker.End, marker.End + 10000]]);
+    }
+
+    /**
+     * Markers that already overlapped when the session started (e.g. created by Plex) don't block an undo, since
+     * that just restores the item to what's already in Plex. */
+    async detachedUndoAllowsOverlapFromSessionStartTest() {
+        const episode = TestBase.DefaultMetadata.Show1.Season1.Episode2;
+        const marker = episode.Marker1;
+        const plexMarker = this.#insertLiveMarker(episode.Id, 'credits', marker.End - 5000, marker.End + 5000);
+        await this.send(PostCommands.DetachedStart);
+        await this.editMarker(marker.Id, 100000, 110000, marker.Type, marker.Final);
+
+        await this.send(PostCommands.DetachedUndoChange, { markerId : marker.Id });
+        await this.#verifyForkMarkers(episode.Id,
+            [[marker.Id, marker.Start, marker.End], [plexMarker, marker.End - 5000, marker.End + 5000]]);
+    }
+
+    /**
+     * Verify that undoing the given marker's change fails because it would overlap another pending change.
+     * @param {number} markerId
+     * @param {number} conflictId The id of the pending change that's in the way. */
+    async #verifyUndoOverlapRejected(markerId, conflictId) {
+        using _expectFailure = new ExpectLog(ConsoleLog.Level.Error);
+        const response = await this.send(PostCommands.DetachedUndoChange, { markerId }, true /*raw*/);
+        TestHelpers.verify(response.status === 400, `Expected overlapping undo to return 400, got ${response.status}.`);
+        const message = (await response.json()).Error;
+        TestHelpers.verify(/overlap/.test(message) && /added/.test(message) && message.includes(`${conflictId}`),
+            `Expected overlap error to point to the added marker ${conflictId}, found "${message}".`);
+    }
+
+    /**
+     * Verify the detached database has exactly the given markers ([id, start, end], ordered by start time) for an item.
+     * @param {number} parentId
+     * @param {number[][]} expected */
+    async #verifyForkMarkers(parentId, expected) {
+        const forkDb = SqliteDatabase.OpenDatabase(
+            (await this.send(PostCommands.DetachedStatus)).forkDatabasePath, false /*allowCreate*/, { readonly : true });
+        try {
+            const actual = forkDb.all(`SELECT id, time_offset AS start, end_time_offset AS end FROM taggings
+                WHERE metadata_item_id=? AND tag_id=1 ORDER BY time_offset;`, [parentId]).map(m => [m.id, m.start, m.end]);
+            TestHelpers.verify(JSON.stringify(actual) === JSON.stringify(expected),
+                `Expected detached markers ${JSON.stringify(expected)}, found ${JSON.stringify(actual)}.`);
+        } finally {
+            forkDb.close();
+        }
     }
 
     /**
