@@ -1,6 +1,7 @@
 import { pbkdf2Sync, randomBytes } from 'crypto';
 
 import { AuthDB } from './AuthDatabase.js';
+import { ContextualLog } from '../../Shared/ConsoleLog.js';
 import ServerError from '../ServerError.js';
 import { UserTableName } from './AuthenticationConstants.js';
 
@@ -23,6 +24,11 @@ const SALT_LEN = 64;
 const SALT_ITERATIONS = 10_000;
 const HASH_KEY_LEN = 128;
 const HASH_ALG = 'sha512';
+
+/** Condition that matches users that can't log in. Older versions could create them during initial setup. */
+const unusableUser = `username=''`;
+
+const Log = ContextualLog.Create('Auth');
 
 /** @readonly @type {UserAuthentication} */ // readonly in the sense that external classes should not be modifying it.
 export let User;
@@ -52,12 +58,24 @@ export class UserAuthentication {
             throw new ServerError(`UserAuthentication initialized before authentication database. Cannot continue.`, 500);
         }
 
+        const db = AuthDB.db();
         /** @type {DBUser[]} */
-        const allUsers = AuthDB.db().all(`SELECT * FROM ${UserTableName};`);
+        let allUsers = db.all(`SELECT * FROM ${UserTableName};`);
 
-        // We only expect one user (for now?)
+        // A user with an empty username can't log in, and would make setup add a second user, so remove it.
+        // Other invalid usernames (e.g. with whitespace) can still log in, so they're kept.
+        const unusableCount = allUsers.filter(user => !user.username).length;
+        if (unusableCount > 0) {
+            Log.warn(`Removing ${unusableCount} user(s) with an empty username from auth.db, since they can't be used to log in.`);
+            db.run(`DELETE FROM ${UserTableName} WHERE ${unusableUser};`);
+            allUsers = allUsers.filter(user => user.username);
+        }
+
+        // We only expect one user (for now?). We can't tell which one the user expects to log in with
+        // (password changes don't add a new row), so don't guess, since deleting the wrong one can't be undone.
         if (allUsers.length > 1) {
-            throw new ServerError(`Found more than one user in the database. That's not expected! You may need to delete auth.db.`, 500);
+            throw new ServerError(`Found ${allUsers.length} users in auth.db, but only one is supported. ` +
+                `Remove all but one row from its ${UserTableName} table, or delete auth.db to set up a new login.`, 500);
         }
 
         if (allUsers.length !== 1) {
@@ -131,11 +149,27 @@ export class UserAuthentication {
 
             this.#username = newUsername;
         } else {
-            // Initial setup. Only set the username once the user exists, so a failure leaves us needing setup.
-            AuthDB.db().run(
-                `INSERT INTO ${UserTableName} (username, user_norm, password) VALUES (?, ?, ?)`,
-                [username, username.toLowerCase(), pass]
-            );
+            // Initial setup. Replace any users that can't log in, and make sure there isn't one we don't know about,
+            // so we never end up with multiple users, which prevents the server from starting.
+            // Only set the username once the user exists, so a failure leaves us needing setup.
+            const db = AuthDB.db();
+            db.exec('BEGIN IMMEDIATE TRANSACTION;');
+            try {
+                db.run(`DELETE FROM ${UserTableName} WHERE ${unusableUser};`);
+                if (db.get(`SELECT COUNT(*) AS count FROM ${UserTableName};`).count !== 0) {
+                    throw new ServerError(`Cannot set up a new login, auth.db already has a user that wasn't loaded. ` +
+                        `Restart Marker Editor to use it, or delete auth.db to set up a new login.`, 500);
+                }
+
+                db.run(
+                    `INSERT INTO ${UserTableName} (username, user_norm, password) VALUES (?, ?, ?)`,
+                    [username, username.toLowerCase(), pass]
+                );
+                db.exec('COMMIT TRANSACTION;');
+            } catch (err) {
+                db.rollbackIfActive();
+                throw err;
+            }
 
             this.#username = username;
         }

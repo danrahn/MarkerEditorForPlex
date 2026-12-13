@@ -55,6 +55,11 @@ class AuthTest extends TestBase {
             this.changePasswordRotatesCredentials,
             this.failedInitialPasswordSetupCanBeRetried,
             this.initialSetupRejectsInvalidUsernames,
+            this.startupRemovesEmptyUsername,
+            this.startupRemovesEmptyUsernameAlongsideUser,
+            this.startupWithMultipleUsersFails,
+            this.initialSetupReplacesEmptyUsername,
+            this.initialSetupWithUnknownUserAddsNoRow,
             this.loginWithMissingUserRowRejected,
             this.changeUsernameUpdatesCredentials,
             this.changeUsernameCasing,
@@ -442,6 +447,90 @@ class AuthTest extends TestBase {
         TestHelpers.verify(userCount === 1, `Expected a single user after valid setup, found ${userCount}.`);
         this.#verifySuccess(await this.send(PostCommands.Logout), 'logout after setup following invalid usernames');
         await this.#verifyLogin(AuthTest.#username, 'login after setup following invalid usernames');
+    }
+
+    /**
+     * Older versions could save a user with an empty username, which can't be used to log in, but still blocked
+     * setup from working. Startup should remove it so setup can be completed. */
+    async startupRemovesEmptyUsername() {
+        this.#insertUser('');
+        let freshUser;
+        {
+            using _expectWarn = new ExpectLog(ConsoleLog.Level.Warn);
+            freshUser = await this.#reloadUser('emptyUsername');
+        }
+
+        TestHelpers.verify(!freshUser.passwordSet(), `Expected setup to be required, found user '${freshUser.username()}'.`);
+        const users = AuthDB.db().all(`SELECT username FROM ${UserTableName};`);
+        TestHelpers.verify(users.length === 0, `Expected the empty username to be removed, found ${JSON.stringify(users)}.`);
+    }
+
+    /**
+     * A user with an empty username shouldn't prevent startup when there's also a real user, which should be kept. */
+    async startupRemovesEmptyUsernameAlongsideUser() {
+        await this.#setInitialPassword();
+        this.#insertUser('');
+        let freshUser;
+        {
+            using _expectWarn = new ExpectLog(ConsoleLog.Level.Warn);
+            freshUser = await this.#reloadUser('emptyAndValidUsername');
+        }
+
+        this.#verifyUsername(AuthTest.#username);
+        TestHelpers.verify(freshUser.username() === AuthTest.#username,
+            `Expected the existing user to be loaded, found '${freshUser.username()}'.`);
+        TestHelpers.verify(freshUser.login(AuthTest.#username, AuthTest.#initialPassword),
+            'Expected the existing user to log in after removing the empty username.');
+    }
+
+    /**
+     * There's no way to tell which of multiple real users should be kept, so startup should
+     * fail without deleting either one. */
+    async startupWithMultipleUsersFails() {
+        await this.#setInitialPassword();
+        this.#insertUser(AuthTest.#nextUsername);
+        let message = '';
+        try {
+            await this.#reloadUser('multipleUsers');
+        } catch (err) {
+            message = err.message;
+        }
+
+        TestHelpers.verify(message.includes('auth.db'), `Expected startup to fail with multiple users, found '${message}'.`);
+        const users = AuthDB.db().all(`SELECT username FROM ${UserTableName};`);
+        TestHelpers.verify(users.length === 2, `Expected both users to be kept, found ${JSON.stringify(users)}.`);
+    }
+
+    /**
+     * Initial setup should replace an existing unusable user instead of adding a second one,
+     * which would prevent the server from starting. */
+    async initialSetupReplacesEmptyUsername() {
+        this.#insertUser('');
+        TestHelpers.verify(!User.passwordSet(), 'Expected setup to be required with only an empty username.');
+        await this.#setInitialPassword();
+        this.#verifyUsername(AuthTest.#username);
+        this.#verifySuccess(await this.send(PostCommands.Logout), 'logout after replacing an empty username');
+        await this.#verifyLogin(AuthTest.#username, 'login after replacing an empty username');
+    }
+
+    /**
+     * If auth.db has a real user we don't know about, initial setup should fail instead of adding a second one. */
+    async initialSetupWithUnknownUserAddsNoRow() {
+        this.#insertUser(AuthTest.#nextUsername);
+        {
+            using _expectFailure = new ExpectLog(ConsoleLog.Level.Error);
+            const response = await this.sendBody(PostCommands.ChangePassword, {
+                username : AuthTest.#username,
+                oldPass : '',
+                newPass : AuthTest.#initialPassword,
+            }, true /*raw*/);
+            await TestHelpers.verifyError(response, 500, 'initial password setup with an unknown existing user');
+        }
+
+        TestHelpers.verify(!User.passwordSet(), `Expected setup to still be required, found user '${User.username()}'.`);
+        const users = AuthDB.db().all(`SELECT username FROM ${UserTableName};`);
+        TestHelpers.verify(users.length === 1 && users[0].username === AuthTest.#nextUsername,
+            `Expected only the existing user, found ${JSON.stringify(users)}.`);
     }
 
     /**
@@ -1492,6 +1581,23 @@ class AuthTest extends TestBase {
         }
 
         this.#verifyUser(AuthTest.#username, AuthTest.#initialPassword);
+    }
+
+    /**
+     * Add a user directly to auth.db, without the active User knowing about it.
+     * @param {string} username */
+    #insertUser(username) {
+        AuthDB.db().run(`INSERT INTO ${UserTableName} (username, user_norm, password) VALUES (?, ?, ?);`,
+            [username, username.toLowerCase(), 'salt/2710/sha512/hash']);
+    }
+
+    /**
+     * Load the user from auth.db like a new process would, using a new copy of the
+     * module (which has its own User).
+     * @param {string} tag Unique identifier for the module copy. */
+    async #reloadUser(tag) {
+        const freshModule = await import(`../../Server/Authentication/Authentication.js?${tag}`);
+        return freshModule.UserAuthentication.Initialize();
     }
 
     /** Verify that the given username is the only one that exists. */
