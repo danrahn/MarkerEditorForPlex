@@ -1,7 +1,8 @@
-import TestBase from '../TestBase.js';
+import TestBase, { ExpectLog } from '../TestBase.js';
 import TestHelpers from '../TestHelpers.js';
 
 import { BulkMarkerResolveType, MarkerConflictResolution } from '../../Shared/PlexTypes.js';
+import { ConsoleLog } from '../../Shared/ConsoleLog.js';
 import { PostCommands } from '../../Shared/PostCommands.js';
 
 import LegacyMarkerBreakdown from '../../Server/LegacyMarkerBreakdown.js';
@@ -21,7 +22,7 @@ class LegacyStatsTest extends TestBase {
             this.emptySectionTest,
             this.bulkAddUpdatesStatsTest,
             this.restorePurgeUpdatesStatsTest,
-            this.redeleteUpdatesStatsTest,
+            this.redeleteRejectedWithoutPurgeCacheTest,
             this.addDeleteCreditsUpdatesStatsTest,
             this.editTypeUpdatesStatsTest,
         ];
@@ -124,21 +125,30 @@ class LegacyStatsTest extends TestBase {
     }
 
     /**
-     * Deleting a marker that Plex added back should update the cached stats. */
-    async redeleteUpdatesStatsTest() {
+     * Without extended marker stats there's no purge cache to say which markers Plex added back,
+     * so re-deleting shouldn't delete anything or change the cached stats. */
+    async redeleteRejectedWithoutPurgeCacheTest() {
         const episode = TestBase.DefaultMetadata.Show1.Season1.Episode2;
         const original = await this.addMarker(episode.Id, 100000, 110000);
         await this.send(PostCommands.DeleteMarker, { id : original.id });
         const readded = await this.addMarker(episode.Id, 100000, 110000);
 
         const before = await this.send(PostCommands.GetStats, { id : 1 });
-        const result = await this.sendBody(PostCommands.RestorePurges, {
-            restoreInfo : JSON.stringify({ restoreIds : [], redeleteIds : [{ oldId : original.id, newId : readded.id }] }),
-            sectionId : 1,
-            resolveType : MarkerConflictResolution.Overwrite,
-        });
-        TestHelpers.verify(result.deletedMarkers[episode.Id]?.length === 1, 'Expected readded marker to be deleted.');
-        await this.#verifyCachedStatsChanged(1, before);
+        {
+            using _expectFailure = new ExpectLog(ConsoleLog.Level.Error);
+            const response = await this.sendBody(PostCommands.RestorePurges, {
+                restoreInfo : JSON.stringify({ restoreIds : [], redeleteIds : [{ oldId : original.id, newId : readded.id }] }),
+                sectionId : 1,
+                resolveType : MarkerConflictResolution.Overwrite,
+            }, true /*raw*/);
+            await TestHelpers.verifyBadRequest(response, 'redelete without a purge cache');
+        }
+
+        TestHelpers.verify(this.testDb.get('SELECT id FROM taggings WHERE id=?;', [readded.id]),
+            `Expected marker ${readded.id} to still exist.`);
+        const after = await this.send(PostCommands.GetStats, { id : 1 });
+        TestHelpers.verify(JSON.stringify(after) === JSON.stringify(before),
+            `Expected stats to stay ${JSON.stringify(before)}, found ${JSON.stringify(after)}.`);
     }
 
     /**

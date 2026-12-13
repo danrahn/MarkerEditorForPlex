@@ -36,6 +36,7 @@ class PurgeTest extends TestBase {
             this.redeleteThenFailedRestoreUpdatesCacheTest,
             this.failedRedeleteKeepsReaddedMarkerTest,
             this.redeleteWithBackupFailureUpdatesCacheTest,
+            this.redeleteRequiresReaddedMarkerTest,
             this.purgeOfEditedMarkerTest,
             this.purgeOfFinalCreditsMarkerPreservesFlagsTest,
             this.allPurgesEmptySectionReturnsEmptyTest,
@@ -517,16 +518,9 @@ class PurgeTest extends TestBase {
         const episode = TestBase.DefaultMetadata.Show1.Season1.Episode1;
 
         // Simulate the lifecycle: Plex creates a marker, user deletes it, Plex regenerates it with a new id.
-        const original = await this.addMarker(episode.Id, 8000, 24000, 'intro');
-        const originalDelete = await this.send(PostCommands.DeleteMarker, { id : original.id });
-        TestHelpers.verify(originalDelete?.id === original.id,
-            `Expected delete of marker ${original.id} to succeed.`);
-
-        // Plex re-generates the marker - simulated by adding it back manually via the API at the same offsets.
-        // It gets a new id.
-        const regenerated = await this.addMarker(episode.Id, 8000, 24000, 'intro');
-        TestHelpers.verify(regenerated.id !== original.id,
-            'Expected regenerated marker to have a different id.');
+        const { oldId, newId } = await this.#createReaddedMarker(episode.Id);
+        const original = { id : oldId };
+        const regenerated = { id : newId };
 
         // Use restorePurges with redeleteIds to clear the regenerated copy and (effectively) confirm the deletion.
         const response = await this.sendBody(PostCommands.RestorePurges, {
@@ -554,9 +548,9 @@ class PurgeTest extends TestBase {
      * re-deleted markers are already gone from Plex, so they must also be gone from the marker cache. */
     async redeleteThenFailedRestoreUpdatesCacheTest() {
         const episode = TestBase.DefaultMetadata.Show1.Season1.Episode1;
-        const original = await this.addMarker(episode.Id, 8000, 24000, 'intro');
-        await this.send(PostCommands.DeleteMarker, { id : original.id });
-        const regenerated = await this.addMarker(episode.Id, 8000, 24000, 'intro');
+        const { oldId, newId } = await this.#createReaddedMarker(episode.Id);
+        const original = { id : oldId };
+        const regenerated = { id : newId };
         TestHelpers.verify(MarkerCache.markerExists(regenerated.id),
             `Expected regenerated marker ${regenerated.id} to be in the marker cache.`);
 
@@ -580,9 +574,9 @@ class PurgeTest extends TestBase {
      * claim the re-added marker was dealt with, and trying again should still work. */
     async failedRedeleteKeepsReaddedMarkerTest() {
         const episode = TestBase.DefaultMetadata.Show1.Season1.Episode1;
-        const original = await this.addMarker(episode.Id, 8000, 24000, 'intro');
-        await this.send(PostCommands.DeleteMarker, { id : original.id });
-        const regenerated = await this.addMarker(episode.Id, 8000, 24000, 'intro');
+        const { oldId, newId } = await this.#createReaddedMarker(episode.Id);
+        const original = { id : oldId };
+        const regenerated = { id : newId };
         const redeleteIds = [{ oldId : original.id, newId : regenerated.id }];
 
         PlexQueries.bulkDelete = () => { throw new Error('SQLITE_BUSY: database is locked'); };
@@ -615,9 +609,9 @@ class PurgeTest extends TestBase {
      * from Plex, so they must also be gone from the marker cache. */
     async redeleteWithBackupFailureUpdatesCacheTest() {
         const episode = TestBase.DefaultMetadata.Show1.Season1.Episode1;
-        const original = await this.addMarker(episode.Id, 8000, 24000, 'intro');
-        await this.send(PostCommands.DeleteMarker, { id : original.id });
-        const regenerated = await this.addMarker(episode.Id, 8000, 24000, 'intro');
+        const { oldId, newId } = await this.#createReaddedMarker(episode.Id);
+        const original = { id : oldId };
+        const regenerated = { id : newId };
 
         const { exec } = TransactionBuilder.prototype;
         TransactionBuilder.prototype.exec = function() {
@@ -643,6 +637,57 @@ class PurgeTest extends TestBase {
         TestHelpers.verify(!MarkerCache.markerExists(regenerated.id),
             `Expected regenerated marker ${regenerated.id} to be removed from the marker cache after redelete.`);
         await this.#verifyNoPurges(1 /*sectionId*/, episode.Id);
+    }
+
+    /**
+     * Re-deleting should only delete the marker that Plex re-added, not any marker the request asks for,
+     * and shouldn't change anything if part of the request is invalid. */
+    async redeleteRequiresReaddedMarkerTest() {
+        const episode = TestBase.DefaultMetadata.Show1.Season1.Episode1;
+        const show = TestBase.DefaultMetadata.Show1;
+        const { oldId, newId } = await this.#createReaddedMarker(episode.Id);
+        const unrelated = await this.addMarker(episode.Id, 50000, 60000);
+        const purged = await this.#createPurgedMarker(episode.Id, 70000, 80000);
+
+        const verifyUnchanged = async () => {
+            const markers = this.testDb.all('SELECT id FROM taggings WHERE metadata_item_id=?;', [episode.Id]).map(m => m.id);
+            TestHelpers.verify(markers.includes(unrelated.id) && markers.includes(newId),
+                `Expected markers ${unrelated.id} and ${newId} to still exist, found ${JSON.stringify(markers)}.`);
+            TestHelpers.verify(this.#restoredId(oldId) === null && this.#restoredId(purged.id) === null,
+                `Expected purged markers to not be handled, found ${this.#restoredId(oldId)}/${this.#restoredId(purged.id)}.`);
+            const purges = (await this.send(PostCommands.AllPurges, { sectionId : 1 }))[show.Id]?.[show.Season1.Id]?.[episode.Id];
+            TestHelpers.verify(purges?.[oldId]?.readded_id === newId && purges?.[purged.id],
+                `Expected ${oldId} and ${purged.id} to still be purged, found ${JSON.stringify(purges)}.`);
+        };
+
+        const invalidRequests = [
+            [{ oldId : oldId, newId : unrelated.id }], // Not the re-added marker
+            [{ oldId : unrelated.id, newId : unrelated.id }], // Not a purged marker
+            [{ oldId : purged.id, newId : unrelated.id }], // Purged, but not re-added
+            [{ oldId : oldId, newId : newId + 0.5 }], // Not an integer
+            [{ oldId, newId }, { oldId : oldId, newId : unrelated.id }], // Valid pair alongside an invalid one
+            [{ oldId, newId }, { oldId : purged.id, newId : unrelated.id }],
+        ];
+
+        for (const redeleteIds of invalidRequests) {
+            {
+                using _expectFailure = new ExpectLog(ConsoleLog.Level.Error);
+                const response = await this.#restorePurges([], 1 /*sectionId*/, redeleteIds, true /*raw*/);
+                await TestHelpers.verifyBadRequest(response, `redelete of ${JSON.stringify(redeleteIds)}`);
+            }
+
+            await verifyUnchanged();
+        }
+
+        const response = await this.#restorePurges([], 1 /*sectionId*/, [{ oldId, newId }]);
+        const deleted = (response.deletedMarkers[episode.Id] || []).map(m => m.id);
+        TestHelpers.verify(deleted.length === 1 && deleted[0] === newId,
+            `Expected only marker ${newId} to be re-deleted, found ${JSON.stringify(deleted)}.`);
+        const markers = this.testDb.all('SELECT id FROM taggings WHERE metadata_item_id=?;', [episode.Id]).map(m => m.id);
+        TestHelpers.verify(markers.length === 1 && markers[0] === unrelated.id,
+            `Expected only marker ${unrelated.id} to remain, found ${JSON.stringify(markers)}.`);
+        TestHelpers.verify(this.#restoredId(oldId) === -2,
+            `Expected marker ${oldId} to be marked as re-deleted, found restored_id=${this.#restoredId(oldId)}.`);
     }
 
     /**
@@ -1013,8 +1058,9 @@ class PurgeTest extends TestBase {
 
         const purged = await this.#createPurgedMarker(episode.Id, 5000, 15000);
         const movedPurged = await this.#createPurgedMarker(moved.Id, 5000, 15000);
-        const existing = await this.addMarker(moved.Id, 10000, 20000);
-        const readded = [{ oldId : movedPurged.id, newId : existing.id }];
+        const readdedIds = await this.#createReaddedMarker(moved.Id);
+        const existing = { id : readdedIds.newId };
+        const readded = [readdedIds];
         const purges = await this.send(PostCommands.AllPurges, { sectionId : 1 });
         TestHelpers.verify(purges[show.Id]?.[season.Id]?.[moved.Id]?.[movedPurged.id],
             `Expected ${movedPurged.id} to be purged, found ${JSON.stringify(purges)}.`);
@@ -1464,6 +1510,28 @@ class PurgeTest extends TestBase {
                     `Expected ${column} in section ${sectionUuid} to be ${expected}, found ${action[column]}.`);
             }
         }
+    }
+
+    /**
+     * Simulate Plex adding back a Plex-generated marker after the user deleted it.
+     * @param {number} metadataId The episode/movie to add the marker to.
+     * @returns {Promise<{ oldId: number, newId: number }>} The deleted marker, and the marker Plex added in its place. */
+    async #createReaddedMarker(metadataId) {
+        const addPlexMarker = () => {
+            this.testDb.run(`
+                INSERT INTO taggings
+                    (metadata_item_id, tag_id, "index", text, time_offset, end_time_offset, created_at, extra_data)
+                SELECT ?, tag_id, 0, text, 8000, 24000, created_at, extra_data FROM taggings WHERE id=?;`,
+            [metadataId, TestBase.DefaultMetadata.Show1.Season1.Episode2.Marker1.Id]);
+            return this.testDb.get('SELECT MAX(id) AS id FROM taggings;').id;
+        };
+
+        const oldId = addPlexMarker();
+        await this.send(PostCommands.ServerReload);
+        TestHelpers.checkError(await this.send(PostCommands.DeleteMarker, { id : oldId }));
+        const newId = addPlexMarker();
+        await this.send(PostCommands.ServerReload);
+        return { oldId, newId };
     }
 
     /**

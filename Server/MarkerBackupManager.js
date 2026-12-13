@@ -1835,6 +1835,23 @@ ORDER BY id DESC;`;
             throw new ServerError(`Unable to re-delete marker - unexpected section id: ${sectionId}`, 400);
         }
 
+        // Only delete the markers we found that Plex re-added. Anything else might be a marker the user wants
+        // to keep, e.g. if the client's view is out of date. Check everything first so we don't delete anything
+        // if part of the request is invalid.
+        const readdedIds = new Map();
+        for (const action of this.#purgedActionsInSection(sectionId)) {
+            if (action.readded) {
+                readdedIds.set(action.marker_id, action.readded_id);
+            }
+        }
+
+        for (const readded of markerInfo) {
+            if (!readdedIds.has(readded.oldId) || readdedIds.get(readded.oldId) !== readded.newId) {
+                throw new ServerError(
+                    `Unable to re-delete marker ${readded.newId}, it isn't the re-added copy of marker ${readded.oldId}.`, 400);
+            }
+        }
+
         // Like restores, never touch items outside of the given library.
         const readdedMarkers = PlexQueries.getMarkersFromIds(markerInfo.map(m => m.newId));
         const toDelete = readdedMarkers.filter(m => m.section_id === sectionId);
@@ -1877,6 +1894,24 @@ ORDER BY id DESC;`;
         }
 
         return toRecord;
+    }
+
+    /**
+     * Return all purged marker actions in the given section's purge cache.
+     * @param {number} sectionId
+     * @returns {MarkerAction[]} */
+    #purgedActionsInSection(sectionId) {
+        const section = this.#purgeCache?.[sectionId];
+        if (!section) {
+            return [];
+        }
+
+        if (this.#sectionTypes[sectionId] === MetadataType.Movie) {
+            return Object.values(section).flatMap(movie => Object.values(movie));
+        }
+
+        return Object.values(section).flatMap(show => Object.values(show).flatMap(
+            season => Object.values(season).flatMap(episode => Object.values(episode))));
     }
 
     /**
