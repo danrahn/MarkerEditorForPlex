@@ -277,7 +277,7 @@ function getChapters(metadataId) {
  * @param {number} metadataId */
 function extendedQuery(metadataId) {
     return {
-        markers : PlexQueries.getBaseTypeMarkers(metadataId).map(m => new MarkerData(m)),
+        markers : PlexQueries.getBaseTypeMarkers(metadataId).filter(m => supportedMarkerType(m.marker_type)).map(m => new MarkerData(m)),
         hasThumbnails : checkForThumbs(metadataId).hasThumbnails,
         chapters : getChapters(metadataId)[metadataId],
     };

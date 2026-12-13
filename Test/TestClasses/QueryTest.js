@@ -43,6 +43,7 @@ class QueryTest extends TestBase {
             this.getBreakdownTest,
             this.getBreakdownWithoutSeasonsTest,
             this.extendedQueryTest,
+            this.extendedQueryUnsupportedTypeTest,
             this.getBreakdownForMovieTest,
             this.getBreakdownWithSeasonsForMovieTest,
             this.extendedQueryForShowIsBadRequestTest,
@@ -363,6 +364,23 @@ class QueryTest extends TestBase {
             TestHelpers.verify(chapter.name === `part${index}`,
                 `Expected chapter ${index} to be named "part${index}", found "${chapter.name}".`);
         }
+    }
+
+    /**
+     * query_full should leave out marker types that query does, so both agree on an item's markers. */
+    async extendedQueryUnsupportedTypeTest() {
+        const episode = TestBase.DefaultMetadata.Show1.Season1.Episode2;
+        this.testDb.run(`INSERT INTO taggings
+            (metadata_item_id, tag_id, "index", text, time_offset, end_time_offset, created_at, extra_data)
+            VALUES (?, 1, 1, 'unsupported', 60000, 70000, (strftime('%s','now')), '{"url":""}');`, [episode.Id]);
+
+        const markers = (await this.send(PostCommands.Query, { keys : episode.Id }))[episode.Id];
+        /** @type {ExtendedQueryInfo} */
+        const result = await this.send(PostCommands.FullQuery, { id : episode.Id });
+        TestHelpers.verify(markers.length === 1, `Expected query to return 1 marker, found ${markers.length}.`);
+        TestHelpers.verify(result.markers.length === 1, `Expected query_full to return 1 marker, found ${result.markers.length}.`);
+        TestHelpers.verify(result.markers[0].markerType === 'intro',
+            `Expected query_full to return the intro marker, found ${result.markers[0].markerType}.`);
     }
 
     /**
