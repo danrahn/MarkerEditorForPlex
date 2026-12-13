@@ -545,10 +545,13 @@ class FfmpegThumbnailManager extends ThumbnailManager {
         const savePath = join(ProjectRoot(), 'cache', `${metadataId}`);
         const saveFile = join(savePath, `${timestamp}.jpg`);
         if (this.#canReadFile(saveFile)) {
-            Log.tmi(`Found cached thumbnail file for ${metadataId}:${timestamp}`);
             const data =  readFileSync(saveFile);
-            this.#cache.add(metadataId, timestamp, data);
-            return data;
+            // An empty file is left over from a failed ffmpeg run, not a real thumbnail. Regenerate it.
+            if (data.length > 0) {
+                Log.tmi(`Found cached thumbnail file for ${metadataId}:${timestamp}`);
+                this.#cache.add(metadataId, timestamp, data);
+                return data;
+            }
         }
 
         mkdirSync(savePath, { recursive : true });
@@ -567,6 +570,9 @@ class FfmpegThumbnailManager extends ThumbnailManager {
             );
         } catch (err) {
             Log.tmi(err.message, `Failed to generate thumbnail for ${metadataId}:${timestamp} with ffmpeg`);
+            // ffmpeg might have been killed (e.g. timed out) after it started writing the output. Don't let
+            // future requests use that partial file.
+            rmSync(saveFile, { force : true });
             throw new ThumbnailNotGeneratedError(metadataId, timestamp);
         }
 

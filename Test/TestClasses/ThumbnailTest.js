@@ -8,6 +8,7 @@ import TestHelpers from '../TestHelpers.js';
 import { TestLog } from '../TestRunner.js';
 
 import { PostCommands } from '../../Shared/PostCommands.js';
+import { ProjectRoot } from '../../Server/Config/MarkerEditorConfig.js';
 import { testFfmpeg } from '../../Server/RuntimeChecks.js';
 import { Thumbnails } from '../../Server/ThumbnailManager.js';
 
@@ -38,6 +39,7 @@ export default class ThumbnailTest extends TestBase {
             this.missingFileFoundAfterNegativeResultExpires,
             this.renamedFileFoundAgain,
             this.generationDoesNotBlockServer,
+            this.emptyCachedFileIsRegenerated,
             this.regeneratedBifFoundAgain,
             this.missingBifHashDoesNotBreakEpisodes,
             this.missingFileDoesNotBreakThumbnailCheck,
@@ -185,6 +187,22 @@ export default class ThumbnailTest extends TestBase {
 
         TestHelpers.verify(order[0] === 'immediate', `Expected the event loop to keep running while generating a thumbnail.`);
         TestHelpers.verify(a === b, `Expected concurrent requests for the same thumbnail to share the result.`);
+    }
+
+    /**
+     * An empty thumbnail file left behind by a failed ffmpeg run shouldn't be served from the file cache. */
+    async emptyCachedFileIsRegenerated() {
+        if (this.#skip()) {
+            return;
+        }
+
+        this.#setFile(join(this.#dir, 'red.mp4'), 4000);
+        const cacheDir = join(ProjectRoot(), 'cache', `${ThumbnailTest.#movieId}`);
+        mkdirSync(cacheDir, { recursive : true });
+        writeFileSync(join(cacheDir, '1700.jpg'), '');
+
+        const thumb = await this.#getThumbnail(1700);
+        TestHelpers.verify(thumb.length > 0, `Expected an empty cached thumbnail file to be regenerated.`);
     }
 
     /**
