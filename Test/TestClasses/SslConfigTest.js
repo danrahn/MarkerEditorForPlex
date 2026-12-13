@@ -97,6 +97,7 @@ class SslConfigTest extends TestBase {
             this.passphraseChangeRequiresRestart,
             this.brokenCertificateKeepsHttpsInConfig,
             this.cliSetupSavesHttpsHostAndPort,
+            this.invalidHttpsPortDisablesHttps,
         ];
     }
 
@@ -447,6 +448,29 @@ class SslConfigTest extends TestBase {
             TestHelpers.verify(ssl.sslOnly.value() === sslOnly, `Expected sslOnly=${sslOnly}, found ${ssl.sslOnly.value()}.`);
             TestHelpers.verify(ssl.active, `Expected HTTPS to be enabled after CLI setup (sslOnly=${sslOnly}).`);
         }
+    }
+
+    /**
+     * An out-of-range HTTPS port in config.json shouldn't be passed to listen(), which would either throw
+     * or pick a random port. HTTPS should stay off, and the port should be marked invalid with a reason. */
+    invalidHttpsPortDisablesHttps() {
+        for (const sslPort of [0, -1, 70000, 3241.5]) {
+            using _expectWarning = new ExpectLog(ConsoleLog.Level.Warn);
+            const ssl = new SslConfig({ enabled : true, sslPort : sslPort, pfxPath : TestPfxPath, pfxPassphrase : TestPassphrase });
+            TestHelpers.verify(!ssl.active, `Expected HTTPS to be disabled with sslPort=${sslPort}.`);
+            TestHelpers.verify(ssl.enabled.value() === true, `Expected to remember that HTTPS was enabled (sslPort=${sslPort}).`);
+            TestHelpers.verify(!ssl.sslPort.valid() && ssl.sslPort.message(),
+                `Expected sslPort=${sslPort} to be invalid with a message.`);
+            TestHelpers.verify(!ssl.enabled.valid() && ssl.enabled.message(),
+                `Expected enabled to say why HTTPS is disabled (sslPort=${sslPort}).`);
+        }
+
+        const valid = new SslConfig({ enabled : true, sslPort : 3241, pfxPath : TestPfxPath, pfxPassphrase : TestPassphrase });
+        TestHelpers.verify(valid.active && valid.sslPort.valid(), 'Expected HTTPS to be enabled with a valid port.');
+
+        // The port doesn't matter if HTTPS is off.
+        const disabled = new SslConfig({ enabled : false, sslPort : 70000 });
+        TestHelpers.verify(!disabled.active && disabled.enabled.valid(), 'Expected an unused HTTPS port to be ignored.');
     }
 
     /**

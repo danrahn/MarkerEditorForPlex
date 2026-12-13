@@ -3,6 +3,7 @@ import { createServer as createHttpsServer } from 'https';
 
 import ConfigBase from './ConfigBase.js';
 import { ContextualLog } from '../../Shared/ConsoleLog.js';
+import { validPort } from './ConfigHelpers.js';
 
 /** @typedef {!import('./ConfigBase').ConfigBaseProtected} ConfigBaseProtected */
 /** @typedef {!import('./ConfigBase').GetOrDefault} GetOrDefault */
@@ -86,6 +87,12 @@ export default class SslConfig extends ConfigBase {
 
         if (!this.enabled.value()) {
             // Not enabled, we don't care if anything's invalid.
+            return;
+        }
+
+        if (!validPort(this.sslPort.value())) {
+            this.sslPort.setValid(false, 'Port must be between 1 and 65535');
+            this.#disable(`Invalid HTTPS port "${this.sslPort.value()}".`);
             return;
         }
 
