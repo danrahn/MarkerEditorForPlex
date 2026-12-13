@@ -1,5 +1,5 @@
 import { access, constants as fsConstants } from 'fs/promises';
-import { accessSync, mkdirSync, readFileSync, rmSync, statSync } from 'fs';
+import { accessSync, mkdirSync, readFileSync, renameSync, rmSync, statSync } from 'fs';
 import { join, join as joinPath } from 'path';
 import { execFile } from 'child_process';
 import { promisify } from 'util';
@@ -544,6 +544,9 @@ class FfmpegThumbnailManager extends ThumbnailManager {
     async #fileCacheOrGenerate(metadataId, timestamp, episodeCache) {
         const savePath = join(ProjectRoot(), 'cache', `${metadataId}`);
         const saveFile = join(savePath, `${timestamp}.jpg`);
+        // Write to a temporary file first, so a partial file (e.g. if ffmpeg is killed mid-write) is never
+        // picked up as a cached thumbnail. Keep the .jpg extension so ffmpeg still knows what to output.
+        const tempFile = join(savePath, `${timestamp}.tmp.jpg`);
         if (this.#canReadFile(saveFile)) {
             const data =  readFileSync(saveFile);
             // An empty file is left over from a failed ffmpeg run, not a real thumbnail. Regenerate it.
@@ -565,14 +568,13 @@ class FfmpegThumbnailManager extends ThumbnailManager {
                     '-vf', 'scale=240:-1',       // Thumbnails are displayed with a width of 240, no need to go over that.
                     '-vframes', '1',             // Grab a single frame
                     '-y',                        // Force overwrite (though we shouldn't get here if that's the case)
-                    saveFile],
+                    tempFile],
                 {   timeout : 10000 }            // Give up if it takes more than 10 seconds.
             );
         } catch (err) {
             Log.tmi(err.message, `Failed to generate thumbnail for ${metadataId}:${timestamp} with ffmpeg`);
-            // ffmpeg might have been killed (e.g. timed out) after it started writing the output. Don't let
-            // future requests use that partial file.
-            rmSync(saveFile, { force : true });
+            // ffmpeg might have been killed (e.g. timed out) after it started writing the output. Clean it up.
+            rmSync(tempFile, { force : true });
             throw new ThumbnailNotGeneratedError(metadataId, timestamp);
         }
 
@@ -580,8 +582,10 @@ class FfmpegThumbnailManager extends ThumbnailManager {
         // the reported duration and the real duration of the video stream. Return 404
         let data;
         try {
+            renameSync(tempFile, saveFile);
             data = readFileSync(saveFile);
         } catch (ex) {
+            rmSync(tempFile, { force : true });
             throw new ThumbnailNotGeneratedError(metadataId, timestamp);
         }
 

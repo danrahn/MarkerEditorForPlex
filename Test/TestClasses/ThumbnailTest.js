@@ -1,4 +1,4 @@
-import { copyFileSync, mkdirSync, mkdtempSync, renameSync, rmSync, writeFileSync } from 'fs';
+import { copyFileSync, mkdirSync, mkdtempSync, readdirSync, renameSync, rmSync, writeFileSync } from 'fs';
 import { execFileSync } from 'child_process';
 import { join } from 'path';
 import { tmpdir } from 'os';
@@ -40,6 +40,7 @@ export default class ThumbnailTest extends TestBase {
             this.renamedFileFoundAgain,
             this.generationDoesNotBlockServer,
             this.emptyCachedFileIsRegenerated,
+            this.noTempFilesLeftBehind,
             this.regeneratedBifFoundAgain,
             this.missingBifHashDoesNotBreakEpisodes,
             this.missingFileDoesNotBreakThumbnailCheck,
@@ -203,6 +204,25 @@ export default class ThumbnailTest extends TestBase {
 
         const thumb = await this.#getThumbnail(1700);
         TestHelpers.verify(thumb.length > 0, `Expected an empty cached thumbnail file to be regenerated.`);
+    }
+
+    /**
+     * ffmpeg writes to a temporary file that's renamed once it succeeds, so a partial file is never served.
+     * Neither successful nor failed runs should leave temporary files behind. */
+    async noTempFilesLeftBehind() {
+        if (this.#skip()) {
+            return;
+        }
+
+        // Unknown duration, so requests past the end of the video aren't clamped, and fail.
+        this.#setFile(join(this.#dir, 'red.mp4'), null);
+        await this.#getThumbnail(1200);
+        const failed = await this.get(`t/${ThumbnailTest.#movieId}/30000`);
+        TestHelpers.verify(failed.status !== 200, `Expected a thumbnail past the end of the video to fail, found ${failed.status}.`);
+
+        const files = readdirSync(join(ProjectRoot(), 'cache', `${ThumbnailTest.#movieId}`));
+        TestHelpers.verify(files.length === 1 && files[0] === '1200.jpg',
+            `Expected only the generated thumbnail in the cache folder, found ${JSON.stringify(files)}.`);
     }
 
     /**
