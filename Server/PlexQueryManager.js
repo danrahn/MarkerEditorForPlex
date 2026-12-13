@@ -295,12 +295,15 @@ FROM taggings
             Log.tmi(`Checking taggings table for extra_data to determine PMS version.`);
 
             // Need to check extra_data of a marker to determine whether we should use plain text or JSON strings
-            // for markers' extra_data.
-            const marker = db.get('SELECT extra_data FROM taggings WHERE tag_id=?', [row.id]);
+            // for markers' extra_data. Ignore markers without extra_data (commercials, placeholder rows), since
+            // they don't say anything about the format.
+            const marker = db.get(
+                `SELECT extra_data FROM taggings WHERE tag_id=? AND extra_data IS NOT NULL AND extra_data <> '' LIMIT 1;`, [row.id]);
             // Always reset, since we might have previously been connected to a different (or not yet upgraded) database.
             ExtraData.isLegacy = false;
             if (!marker) {
-                Log.warn('No existing markers found. Assuming PMS >=1.40. If you are not running PMS >= 1.40, DO NOT ADD CUSTOM MARKERS.');
+                Log.warn('No existing markers with extra_data found. Assuming PMS >=1.40. If you are not running PMS >= 1.40, ' +
+                    'DO NOT ADD CUSTOM MARKERS.');
             } else if (marker.extra_data && marker.extra_data[0] !== '{') {
                 Log.verbose('PMS < 1.40 detected, falling back to legacy extra_data (non-JSON)');
                 ExtraData.isLegacy = true;

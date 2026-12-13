@@ -59,6 +59,7 @@ class ExtraDataTest extends TestBase {
             this.malformedMarkerDataIsReplaced,
             this.validationIsNotReusedAcrossDatabases,
             this.legacyFormatIsRedetectedOnReconnect,
+            this.legacyFormatIgnoresMarkersWithoutExtraData,
             this.failingItemDoesNotBlockOtherItems,
             this.commercialMarkersAreNotFinal,
         ];
@@ -403,6 +404,29 @@ class ExtraDataTest extends TestBase {
         for (const part of this.#partData(episodeId)) {
             TestHelpers.verify(part.intros?.includes('"startTimeOffset":1000,"endTimeOffset":5000'),
                 `Expected writeExtraData to still be enabled after resuming, found intros ${part.intros}`);
+        }
+    }
+
+    /**
+     * Markers without extra_data (e.g. commercials, or Plex's placeholder rows) say nothing about the format the
+     * database uses, so they shouldn't make a legacy database look like a PMS 1.40+ one. */
+    async legacyFormatIgnoresMarkersWithoutExtraData() {
+        await this.#setWriteExtraData(false);
+        this.#restoreLegacyExtraData();
+        for (const marker of this.testDb.all('SELECT id, text, extra_data FROM taggings WHERE tag_id=1;')) {
+            this.testDb.run('UPDATE taggings SET extra_data=? WHERE id=?;',
+                [ExtraData.get(marker.text, marker.extra_data?.includes('final') ? 1 : 0), marker.id]);
+        }
+
+        // Make sure the first marker the server sees doesn't have any extra_data.
+        const firstId = this.testDb.get('SELECT MIN(id) AS id FROM taggings WHERE tag_id=1;').id;
+        for (const extraData of [null, '']) {
+            this.testDb.run('UPDATE taggings SET extra_data=? WHERE id=?;', [extraData, firstId]);
+            ExtraData.isLegacy = false;
+            await this.suspend();
+            await this.resume();
+            TestHelpers.verify(ExtraData.isLegacy,
+                `Expected a legacy database to be detected when the first marker has extra_data ${JSON.stringify(extraData)}.`);
         }
     }
 
