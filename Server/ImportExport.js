@@ -15,6 +15,7 @@ import { PostCommands } from '../Shared/PostCommands.js';
 import { registerCommand } from './Commands/PostCommand.js';
 import ServerError from './ServerError.js';
 import SqliteDatabase from './SqliteDatabase.js';
+import { supportedMarkerType } from '../Shared/MarkerType.js';
 import TransactionBuilder from './TransactionBuilder.js';
 
 /** @typedef {!import('express').Response} ExpressResponse */
@@ -367,6 +368,22 @@ WHERE t.tag_id=$tagId`;
     }
 
     /**
+     * Determine whether the given row from an imported database is a valid marker. The uploaded
+     * database controls its own schema, so we can't assume anything about the types of its values.
+     * @param {BackupRow} row */
+    static #validBackupRow(row) {
+        const integerOrNull = n => n === null || Number.isInteger(n);
+        return supportedMarkerType(row.marker_type)
+            && Number.isInteger(row.start)
+            && Number.isInteger(row.end)
+            && row.start >= 0
+            && row.start < row.end
+            && integerOrNull(row.created_at)
+            && integerOrNull(row.modified_at)
+            && (row.extra === null || typeof row.extra === 'string');
+    }
+
+    /**
      * Read the newly uploaded database file and attempt to import its markers into this section (or server)
      * @param {string} importedFile Full path to the uploaded database file.
      * @param {number} sectionId Section ID to apply markers to. -1 to apply server-wide
@@ -435,19 +452,29 @@ WHERE (base.metadata_type=1 OR base.metadata_type=4)`;
 
         allMedia += ';';
 
+        let invalidRows = 0;
+
         /**
+         * Add the valid markers of the given backup rows to the given map of items to restore.
          * @param {BackupRow[]} backupRows
-         * @param {MinimalBaseItem} baseItem Not actually a MarkerQueryResult, but close */
-        const backupRowToMarkerAction = (backupRows, baseItem) => {
+         * @param {MinimalBaseItem} baseItem Not actually a MarkerQueryResult, but close
+         * @param {{[baseId: number]: MarkerAction[]}} items */
+        const addMarkerActions = (backupRows, baseItem, items) => {
             const markerActions = [];
             for (const backupRow of backupRows) {
+                if (!DatabaseImportExport.#validBackupRow(backupRow)) {
+                    Log.warn(backupRow, `Not importing invalid marker`);
+                    ++invalidRows;
+                    continue;
+                }
+
                 markerActions.push({
                     marker_type : backupRow.marker_type,
                     final : backupRow.extra?.includes('%3Afinal=1') ? 1 : 0,
                     start : backupRow.start,
                     end : backupRow.end,
                     modified_at : backupRow.modified_at === null ? null : Math.abs(backupRow.modified_at),
-                    created_at : backupRow.created_at,
+                    created_at : backupRow.created_at ?? undefined, // undefined will use the current time.
                     extra_data : backupRow.extra,
                     user_created : backupRow.modified_at < 0,
                     parent_guid : backupRow.guid,
@@ -458,7 +485,9 @@ WHERE (base.metadata_type=1 OR base.metadata_type=4)`;
                 });
             }
 
-            return markerActions;
+            if (markerActions.length > 0) {
+                items[baseItem.id] = markerActions;
+            }
         };
 
         // For each section, go through all items and check to see if its guid matches one from the imported DB.
@@ -479,7 +508,7 @@ WHERE (base.metadata_type=1 OR base.metadata_type=4)`;
             }
 
             if (backupGuidMap[item.guid]) {
-                sectionsToUpdate[item.section_id].items[item.id] = backupRowToMarkerAction(backupGuidMap[item.guid], item);
+                addMarkerActions(backupGuidMap[item.guid], item, sectionsToUpdate[item.section_id].items);
             }
         }
 
@@ -488,7 +517,7 @@ WHERE (base.metadata_type=1 OR base.metadata_type=4)`;
             identical : 0,
             deleted : 0,
             modified : 0,
-            ignored : 0
+            ignored : invalidRows,
         };
 
         /** @type {number[]} Libraries whose markers were successfully imported. */

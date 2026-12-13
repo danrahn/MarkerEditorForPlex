@@ -65,6 +65,8 @@ class ImportExportTest extends TestBase {
             this.importWritesExtraData,
             this.importUnknownResolveTypeRejected,
             this.importSkipsNonNumericTimestamps,
+            this.importSkipsInvalidRows,
+            this.importUntypedDatabase,
             this.exportSectionNames,
             this.canceledExportClosesFile,
             this.failedExportClosesDatabase,
@@ -762,7 +764,7 @@ class ImportExportTest extends TestBase {
             identical : 0,
             deleted : 0,
             modified : 0,
-            ignored : 0
+            ignored : 3
         });
 
         const markers = (await this.send(PostCommands.Query, { keys : ep.Id }))[ep.Id];
@@ -770,6 +772,69 @@ class ImportExportTest extends TestBase {
         const badCount = this.testDb.get(
             `SELECT COUNT(*) AS count FROM taggings WHERE typeof(time_offset)='text' OR typeof(end_time_offset)='text';`).count;
         TestHelpers.verify(badCount === 0, `Expected no markers with invalid timestamps, found ${badCount}`);
+    }
+
+    /**
+     * Rows with unknown marker types, invalid timestamps, or invalid dates should be skipped and reported
+     * as ignored without blocking the rest of the import. */
+    async importSkipsInvalidRows() {
+        const ep = TestBase.DefaultMetadata.Show1.Season1.Episode3;
+        const result = await this.#importInternal([
+            ['intro', 100000, 110000, undefined, 1000, ExtraData.Intro, '4'],
+            ['foo', 200000, 210000, undefined, 1000, ExtraData.Intro, '4'], // Unknown type
+            ['intro', 320000, 310000, undefined, 1000, ExtraData.Intro, '4'], // start > end
+            ['intro', 330000, 330000, undefined, 1000, ExtraData.Intro, '4'], // start == end
+            ['intro', -5000, 5000, undefined, 1000, ExtraData.Intro, '4'], // Negative start
+            ['intro', 400000.5, 410000, undefined, 1000, ExtraData.Intro, '4'], // Non-integer start
+            ['intro', 420000, 430000.5, undefined, 1000, ExtraData.Intro, '4'], // Non-integer end
+            ['intro', 500000, 510000, undefined, 'abc', ExtraData.Intro, '4'], // Text created_at
+            ['intro', 600000, 610000, 'abc', 1000, ExtraData.Intro, '4'], // Text modified_at
+            ['credits', 700000, 710000, -1002, 1000, ExtraData.CreditsFinal, '4'],
+        ], 1 /*sectionId*/, MarkerConflictResolution.Overwrite);
+
+        this.#verifyImportResultValues(result, {
+            added : 2,
+            identical : 0,
+            deleted : 0,
+            modified : 0,
+            ignored : 8
+        });
+
+        const markers = (await this.send(PostCommands.Query, { keys : ep.Id }))[ep.Id];
+        TestHelpers.verify(markers.length === 2, `Expected 2 markers after import, found ${markers.length}`);
+        TestHelpers.verify(markers[0].start === 100000 && markers[0].end === 110000 && markers[0].markerType === 'intro',
+            `Unexpected first imported marker: ${JSON.stringify(markers[0])}`);
+        TestHelpers.verify(markers[1].start === 700000 && markers[1].end === 710000 && markers[1].markerType === 'credits',
+            `Unexpected second imported marker: ${JSON.stringify(markers[1])}`);
+    }
+
+    /**
+     * The uploaded database controls its own schema, so values might not have the types we expect. A row with
+     * non-string extra data shouldn't fail the entire import, and a missing creation date shouldn't be written to Plex. */
+    async importUntypedDatabase() {
+        const ep = TestBase.DefaultMetadata.Show1.Season1.Episode3;
+        this.#writeImportDb([
+            ['intro', 100000, 110000, undefined, 1000, ExtraData.Intro, '4'],
+            ['credits', 200000, 210000, undefined, 1000, 5, '4'], // Non-string extra data
+            ['credits', 300000, 310000, undefined, null, ExtraData.Credits, '4'], // No creation date
+        ], false /*typedColumns*/);
+
+        const result = await this.#importFile(1 /*sectionId*/, MarkerConflictResolution.Overwrite);
+        this.#verifyImportResultValues(result, {
+            added : 2,
+            identical : 0,
+            deleted : 0,
+            modified : 0,
+            ignored : 1
+        });
+
+        const markers = this.testDb.all(
+            'SELECT time_offset, created_at FROM taggings WHERE metadata_item_id=? AND tag_id=? ORDER BY time_offset;',
+            [ep.Id, PlexQueries.markerTagId()]);
+        TestHelpers.verify(markers.length === 2 && markers[0].time_offset === 100000 && markers[1].time_offset === 300000,
+            `Expected only the valid markers to be imported, found ${JSON.stringify(markers)}`);
+        TestHelpers.verify(markers[0].created_at === 1000, `Expected the original creation date, found ${markers[0].created_at}`);
+        TestHelpers.verify(markers[1].created_at !== null, `Expected a missing creation date to be replaced with the current time.`);
     }
 
     /**
@@ -1057,8 +1122,16 @@ class ImportExportTest extends TestBase {
      * @param {any[][]} importData
      * @param {number} sectionId
      * @param {number} resolveType */
-    async #importInternal(importData, sectionId, resolveType) {
+    #importInternal(importData, sectionId, resolveType) {
         this.#writeImportDb(importData);
+        return this.#importFile(sectionId, resolveType);
+    }
+
+    /**
+     * Send the current #dbPath() file to the server as a POST request and return the parsed result.
+     * @param {number} sectionId
+     * @param {number} resolveType */
+    async #importFile(sectionId, resolveType) {
         const form = new FormData();
         form.append('sectionId', sectionId);
         form.append('resolveType', resolveType);
@@ -1166,13 +1239,15 @@ class ImportExportTest extends TestBase {
 
     /**
      * Write the given rows to a new database to be imported
-     * @param {any[][]} rows */
-    #writeImportDb(rows) {
+     * @param {any[][]} rows
+     * @param {boolean} typedColumns Whether to use our real schema. If false, columns won't have any type affinity,
+     *                               so values are stored exactly as given, like a database not created by us might. */
+    #writeImportDb(rows, typedColumns=true) {
         const db = SqliteDatabase.OpenDatabase(this.#dbPath(), true /*allowCreate*/);
 
         // Copied from Server/ImportExport.js
         let query = new TransactionBuilder(db);
-        query.addStatement(`
+        query.addStatement(typedColumns ? `
         CREATE TABLE IF NOT EXISTS markers (
             id           INTEGER PRIMARY KEY AUTOINCREMENT,
             marker_type  TEXT    NOT NULL,
@@ -1182,6 +1257,9 @@ class ImportExportTest extends TestBase {
             created_at   INTEGER NOT NULL,
             extra        TEXT    NOT NULL,
             guid         TEXT    NOT NULL
+        );` : `
+        CREATE TABLE IF NOT EXISTS markers (
+            id INTEGER PRIMARY KEY AUTOINCREMENT, marker_type, start, end, modified_at, created_at, extra, guid
         );`);
         query.addStatement(`CREATE TABLE IF NOT EXISTS schema_version (version INTEGER);`);
         query.addStatement(`

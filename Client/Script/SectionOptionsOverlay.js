@@ -180,7 +180,7 @@ class SectionOptionsOverlay {
                 $plainDivHolder($h(2, `Marker Import Succeeded`), $hr(),
                     `Markers Added: ${result.added}`, $br(),
                     `Ignored Markers (identical): ${result.identical}`, $br(),
-                    `Ignored Markers (merge/ignore/self-overlap): ${result.ignored}`, $br(),
+                    `Ignored Markers (merge/ignore/self-overlap/invalid): ${result.ignored}`, $br(),
                     `Existing Markers Deleted (overwritten): ${result.deleted}`, $br(),
                     `Existing Markers Modified (merged): ${result.modified}`, $br()),
                 'Reload',
