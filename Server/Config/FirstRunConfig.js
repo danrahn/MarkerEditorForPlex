@@ -6,9 +6,9 @@ import { read } from 'read';
 import { ContextualLog } from '../../Shared/ConsoleLog.js';
 
 import { testFfmpeg, testHostPort } from '../RuntimeChecks.js';
+import { User, usernameError } from '../Authentication/Authentication.js';
 import { getDefaultPlexDataPath } from './ConfigHelpers.js';
 import { saveFile } from '../FileHelpers.js';
-import { User } from '../Authentication/Authentication.js';
 
 /** @typedef {!import('./MarkerEditorConfig').PathMapping} PathMapping */
 /** @typedef {!import('./MarkerEditorConfig').RawConfig} RawConfig */
@@ -225,10 +225,8 @@ async function setupUserPass() {
         }
     }
 
-    const username = (await askUser('Username: ', null, value => {
-        value = value.trim();
-        return value.length === value.replace(/ /g, '').length && value.length <= 256 && value.length > 0;
-    }, 'Username cannot contain spaces and has a maximum length of 256 characters')).trim();
+    // Use the same rules as the Username setting, without changing what was entered.
+    const username = await askUser('Username: ', null, value => !usernameError(value), usernameError);
 
     let password;
     let failures = 0;
@@ -421,7 +419,8 @@ async function askUserPath(question, defaultPath='', canSkip=false) {
  * @param {string} question The question to ask the user.
  * @param {string} defaultValue The default value if one is not provided.
  * @param {(value: string) => boolean|Promise<boolean>} [validateFunc=null] Function to validate the user's input, if any.
- * @param {string} validateMsg The message to display if validation fails.
+ * @param {string|((value: string) => string)} validateMsg The message to display if validation fails, or a function
+ *                                                         that returns the message for the given input.
  * @returns {Promise<string>} */
 function askUser(question, defaultValue, validateFunc=null, validateMsg=null) {
     return askUserCore(question, defaultValue, validateFunc, validateMsg, false /*silent*/);
@@ -443,7 +442,8 @@ function askUserPrivate(question, defaultValue, validateFunc=null, validateMsg=n
  * @param {string} question The question to ask the user.
  * @param {string} defaultValue The default value if one is not provided.
  * @param {(value: string) => boolean|Promise<boolean>} [validateFunc=null] Function to validate the user's input, if any.
- * @param {string} validateMsg The message to display if validation fails.
+ * @param {string|((value: string) => string)} validateMsg The message to display if validation fails, or a function
+ *                                                         that returns the message for the given input.
  * @returns {Promise<string>} */
 async function askUserCore(question, defaultValue, validateFunc=null, validateMsg=null, silent=false) {
     if (defaultValue) {
@@ -463,7 +463,7 @@ async function askUserCore(question, defaultValue, validateFunc=null, validateMs
         }
 
         if (validateMsg) {
-            console.log(validateMsg);
+            console.log(typeof validateMsg === 'function' ? validateMsg(answer) : validateMsg);
         }
     }
 

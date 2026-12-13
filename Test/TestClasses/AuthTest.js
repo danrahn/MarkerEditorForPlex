@@ -70,6 +70,7 @@ class AuthTest extends TestBase {
             this.changeUsernameFailedSaveKeepsOldName,
             this.disablingAuthRequiresPassword,
             this.cliSetupCreatesUser,
+            this.cliSetupRejectsInvalidUsernames,
             this.cliSetupChangesPassword,
             this.cliSetupChangesUsername,
             this.cliSetupChangesUsernameAndPassword,
@@ -777,6 +778,26 @@ class AuthTest extends TestBase {
 
         TestHelpers.verify(config.authentication.enabled === true, 'Expected auth to be enabled after initial CLI setup.');
         this.#verifyUser(AuthTest.#username, AuthTest.#initialPassword);
+    }
+
+    /**
+     * CLI setup should reject the same usernames that set_config does, explaining why and asking again. */
+    async cliSetupRejectsInvalidUsernames() {
+        const config = await this.#runCliSetup({
+            Username : ['', ' ', 'New\tAuthUser', ` ${AuthTest.#username}`, 'a'.repeat(257), AuthTest.#username],
+            Password : [AuthTest.#initialPassword],
+            'Confirm password' : [AuthTest.#initialPassword],
+        });
+
+        TestHelpers.verify(config.authentication.enabled === true, 'Expected auth to be enabled after CLI setup.');
+        this.#verifyUser(AuthTest.#username, AuthTest.#initialPassword);
+        const messages = ['Username cannot be empty', 'Username cannot contain whitespace', 'Usernames are limited to 256 characters'];
+        for (const message of messages) {
+            TestHelpers.verify(this.#cliOutput.includes(message), `Expected CLI setup to print '${message}', found '${this.#cliOutput}'.`);
+        }
+
+        TestHelpers.verify(this.#cliOutput.match(/Username cannot contain whitespace/g).length === 3,
+            `Expected all three usernames with whitespace to be rejected, found '${this.#cliOutput}'.`);
     }
 
     /**

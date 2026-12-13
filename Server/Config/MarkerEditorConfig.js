@@ -24,6 +24,7 @@ import {
 import { GetServerState, ServerState } from '../ServerState.js';
 import { isBinary, testFfmpeg, testHostPort } from '../RuntimeChecks.js';
 import { ServerEvents, waitForServerEvent } from '../ServerEvents.js';
+import { User, usernameError } from '../Authentication/Authentication.js';
 import AuthenticationConfig from './AuthenticationConfig.js';
 import ConfigBase from './ConfigBase.js';
 import PlexFeatures from './FeaturesConfig.js';
@@ -31,7 +32,6 @@ import { redactSecrets } from './LogRedaction.js';
 import { saveFile } from '../FileHelpers.js';
 import ServerError from '../ServerError.js';
 import SslConfig from './SslConfig.js';
-import { User } from '../Authentication/Authentication.js';
 
 /** @typedef {!import('./AuthenticationConfig').RawAuthConfig} RawAuthConfig */
 /** @typedef {!import('./FeaturesConfig').RawConfigFeatures} RawConfigFeatures */
@@ -891,11 +891,8 @@ class MarkerEditorConfig extends ConfigBase {
             {
                 const val = setting.value();
                 setting.setUnchanged(val === User.username());
-                return setting.setValid(val && val.length <= 256 && val.length === val.replace(/\s/g, '').length,
-                    val ? val.length > 256 ?
-                        'Usernames are limited to 256 characters' :
-                        'Username cannot contain whitespace' :
-                        'Username cannot be empty');
+                const error = usernameError(val);
+                return setting.setValid(!error, error);
             }
             case ServerSettings.Password:
             {

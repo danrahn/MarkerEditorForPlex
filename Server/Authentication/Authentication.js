@@ -30,6 +30,26 @@ const unusableUser = `username=''`;
 
 const Log = ContextualLog.Create('Auth');
 
+/**
+ * Return why the given username can't be used, or an empty string if it's valid.
+ * Everything that sets a username should use this, so the rules stay the same everywhere.
+ * @param {string} username */
+export function usernameError(username) {
+    if (!username) {
+        return 'Username cannot be empty';
+    }
+
+    if (typeof username !== 'string') {
+        return 'Username must be a string';
+    }
+
+    if (username.length > 256) {
+        return 'Usernames are limited to 256 characters';
+    }
+
+    return /\s/.test(username) ? 'Username cannot contain whitespace' : '';
+}
+
 /** @readonly @type {UserAuthentication} */ // readonly in the sense that external classes should not be modifying it.
 export let User;
 
