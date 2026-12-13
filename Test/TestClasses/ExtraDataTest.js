@@ -1,5 +1,5 @@
 import { BaseLog, ConsoleLog } from '../../Shared/ConsoleLog.js';
-import { BulkMarkerResolveType } from '../../Shared/PlexTypes.js';
+import { BulkMarkerResolveType, MarkerConflictResolution } from '../../Shared/PlexTypes.js';
 import { MarkerEnum } from '../../Shared/MarkerType.js';
 import { PostCommands } from '../../Shared/PostCommands.js';
 
@@ -60,6 +60,11 @@ class ExtraDataTest extends TestBase {
             this.validationIsNotReusedAcrossDatabases,
             this.legacyFormatIsRedetectedOnReconnect,
             this.legacyFormatIgnoresMarkersWithoutExtraData,
+            this.legacyDatabaseDoesNotWriteExtraData,
+            this.plexMarkerDataAllowsWriting,
+            this.unexpectedMarkerDataPreventsWriting,
+            this.restorePurgesUpdatesExtraData,
+            this.restorePurgesWithMergeUpdatesExtraData,
             this.failingItemDoesNotBlockOtherItems,
             this.commercialMarkersAreNotFinal,
         ];
@@ -431,6 +436,147 @@ class ExtraDataTest extends TestBase {
     }
 
     /**
+     * Enabling writeExtraData for a legacy database must not result in anything being written to media parts,
+     * including when the first marker the server sees has no extra_data. */
+    async legacyDatabaseDoesNotWriteExtraData() {
+        await this.#setWriteExtraData(false);
+        this.#restoreLegacyExtraData();
+        for (const marker of this.testDb.all('SELECT id, text, extra_data FROM taggings WHERE tag_id=1;')) {
+            this.testDb.run('UPDATE taggings SET extra_data=? WHERE id=?;',
+                [ExtraData.get(marker.text, marker.extra_data?.includes('final') ? 1 : 0), marker.id]);
+        }
+
+        const firstId = this.testDb.get('SELECT MIN(id) AS id FROM taggings WHERE tag_id=1;').id;
+        this.testDb.run('UPDATE taggings SET extra_data=NULL WHERE id=?;', [firstId]);
+        ExtraData.isLegacy = false;
+        await this.suspend();
+        await this.resume();
+
+        const config = await this.send(PostCommands.GetConfig);
+        config.writeExtraData.value = true;
+        await this.sendBody(PostCommands.SetConfig, { config : JSON.stringify(config) });
+        TestHelpers.verify(!PlexQueries.shouldWriteExtraData(), `Expected writeExtraData to not be enabled for a legacy database.`);
+
+        const episode = TestBase.DefaultMetadata.Show1.Season1.Episode2;
+        await this.addMarker(TestBase.DefaultMetadata.Show1.Season1.Episode1.Id, 1000, 5000, 'intro');
+        await this.editMarker(episode.Marker1.Id, 20000, 50000, 'credits');
+        this.#verifyUntouched([]);
+    }
+
+    /**
+     * Existing marker data in the format Plex writes shouldn't prevent writeExtraData from being enabled. */
+    async plexMarkerDataAllowsWriting() {
+        const movie = TestBase.DefaultMetadata.Movie1;
+        const episodeId = TestBase.DefaultMetadata.Show1.Season1.Episode3.Id;
+        await this.#seedAndEnable(movie.Id, ExtraDataTest.#markerExtraData({
+            intros : '{"MediaPartMarkersArray":{"attributeName":"intros","version":5,' +
+                '"MediaPartMarker":[{"startTimeOffset":1000,"endTimeOffset":5000}]}}',
+            credits : '{"MediaPartMarkersArray":{"attributeName":"credits","version":4,"MediaPartMarker":[' +
+                '{"startTimeOffset":500000,"endTimeOffset":550000},{"startTimeOffset":560000,"endTimeOffset":600000,"final":true}]}}',
+            commercials : '{"MediaPartMarkersArray":{"attributeName":"commercials","version":-1,' +
+                '"MediaPartMarker":[{"startTimeOffset":300000,"endTimeOffset":330000}]}}',
+        }), { [episodeId] : ExtraDataTest.#markerExtraData({ intros : '', credits : EmptyCredits }) });
+
+        TestHelpers.verify(PlexQueries.shouldWriteExtraData(), `Expected writeExtraData to be enabled with Plex-style marker data.`);
+        const targetId = TestBase.DefaultMetadata.Show1.Season1.Episode1.Id;
+        await this.addMarker(targetId, 1000, 5000, 'intro');
+        for (const part of this.#partData(targetId)) {
+            this.#verifyValue(part.intros,
+                '{"MediaPartMarkersArray":{"attributeName":"intros","version":5,' +
+                '"MediaPartMarker":[{"startTimeOffset":1000,"endTimeOffset":5000}]}}', 'intros');
+        }
+    }
+
+    /**
+     * Marker data that isn't in the format we expect should prevent writeExtraData from being enabled,
+     * since we don't know whether what we write would be understood by Plex. */
+    async unexpectedMarkerDataPreventsWriting() {
+        const movieId = TestBase.DefaultMetadata.Movie1.Id;
+        const episodeId = TestBase.DefaultMetadata.Show1.Season1.Episode1.Id;
+        const intro = '{"startTimeOffset":1000,"endTimeOffset":5000}';
+        for (const markerData of [
+            { intros : `{"MediaPartMarkersArray":{"attributeName":"credits","version":5,"MediaPartMarker":[${intro}]}}` },
+            { intros : `{"MediaPartMarkerList":{"attributeName":"intros","version":5,"MediaPartMarker":[${intro}]}}` },
+            { intros : `{"MediaPartMarkersArray":{"attributeName":"intros","version":5,"MediaPartMarker":[${intro}],"extra":1}}` },
+            { intros : `{"MediaPartMarkersArray":{"attributeName":"intros","version":"5","MediaPartMarker":[${intro}]}}` },
+            { intros : '{"MediaPartMarkersArray":{"attributeName":"intros","version":5,"MediaPartMarker":[]}}' },
+            { intros : '{"MediaPartMarkersArray":{"attributeName":"intros","version":5,"MediaPartMarker":[{"startTimeOffset":"1000"}]}}' },
+            { credits : '{"MediaPartMarkersArray":{"attributeName":"credits","version":4,' +
+                '"MediaPartMarker":[{"startTimeOffset":1000,"endTimeOffset":5000,"final":1}]}}' },
+            { commercials : `{"MediaPartMarkersArray":{"attributeName":"ads","version":-1,"MediaPartMarker":[${intro}]}}` },
+        ]) {
+            const extraData = ExtraDataTest.#markerExtraData(markerData);
+            const errors = BaseLog.getHitCount(ConsoleLog.Level.Error);
+            await this.#seedAndEnable(movieId, extraData);
+
+            const context = `with existing extra_data ${extraData}`;
+            this.#verifyValue(BaseLog.getHitCount(ConsoleLog.Level.Error) - errors, 1, `error count ${context}`);
+            TestHelpers.verify(!PlexQueries.shouldWriteExtraData(), `Expected writeExtraData to not be enabled ${context}.`);
+            const marker = await this.addMarker(episodeId, 1000, 5000, 'intro');
+            for (const partId of this.#partIds(episodeId)) {
+                this.#verifyValue(this.#partFromId(partId), BaseExtraData, `part ${partId} of episode ${episodeId} ${context}`);
+            }
+
+            await this.send(PostCommands.DeleteMarker, { id : marker.id });
+        }
+    }
+
+    /**
+     * Restoring purged markers should update the media parts of every item that got a marker back, including
+     * when restoring overwrites an existing marker. */
+    async restorePurgesUpdatesExtraData() {
+        const season = TestBase.DefaultMetadata.Show1.Season1;
+        const overwriting = await this.#createPurgedMarker(season.Episode1.Id, 10000, 30000);
+        const restored = await this.#createPurgedMarker(season.Episode3.Id, 20000, 40000);
+        await this.send(PostCommands.ServerReload);
+        await this.addMarker(season.Episode1.Id, 25000, 50000, 'intro');
+
+        const result = await this.sendBody(PostCommands.RestorePurges, {
+            restoreInfo : JSON.stringify({ restoreIds : [overwriting.id, restored.id], redeleteIds : [] }),
+            sectionId : 1,
+            resolveType : MarkerConflictResolution.Overwrite,
+        });
+
+        TestHelpers.verify(result.deletedMarkers[season.Episode1.Id]?.length === 1,
+            `Expected the existing marker to be overwritten, found ${JSON.stringify(result.deletedMarkers)}`);
+        for (const [episodeId, start, end] of [[season.Episode1.Id, 10000, 30000], [season.Episode3.Id, 20000, 40000]]) {
+            for (const part of this.#partData(episodeId)) {
+                this.#verifyValue(part.intros,
+                    '{"MediaPartMarkersArray":{"attributeName":"intros","version":5,' +
+                    `"MediaPartMarker":[{"startTimeOffset":${start},"endTimeOffset":${end}}]}}`, `intros of item ${episodeId}`);
+            }
+        }
+
+        this.#verifyUntouched([season.Episode1.Id, season.Episode3.Id]);
+    }
+
+    /**
+     * Restoring a purged marker by merging it into an existing marker should update the media parts,
+     * even though no new marker is added. */
+    async restorePurgesWithMergeUpdatesExtraData() {
+        const episodeId = TestBase.DefaultMetadata.Show1.Season1.Episode1.Id;
+        const purged = await this.#createPurgedMarker(episodeId, 10000, 30000);
+        await this.send(PostCommands.ServerReload);
+        await this.addMarker(episodeId, 25000, 50000, 'intro');
+
+        const result = await this.sendBody(PostCommands.RestorePurges, {
+            restoreInfo : JSON.stringify({ restoreIds : [purged.id], redeleteIds : [] }),
+            sectionId : 1,
+            resolveType : MarkerConflictResolution.Merge,
+        });
+
+        TestHelpers.verify(result.modifiedMarkers[episodeId]?.length === 1 && !result.newMarkers[episodeId]?.length,
+            `Expected the existing marker to be modified, found ${JSON.stringify(result)}`);
+        for (const part of this.#partData(episodeId)) {
+            this.#verifyValue(part.intros,
+                '{"MediaPartMarkersArray":{"attributeName":"intros","version":5,' +
+                '"MediaPartMarker":[{"startTimeOffset":10000,"endTimeOffset":50000}]}}', 'intros');
+        }
+
+        this.#verifyUntouched([episodeId]);
+    }
+
+    /**
      * An item whose media parts can't be updated shouldn't prevent the other items of the same operation from being updated. */
     failingItemDoesNotBlockOtherItems() {
         const episode = TestBase.DefaultMetadata.Show1.Season1.Episode2;
@@ -454,6 +600,57 @@ class ExtraDataTest extends TestBase {
             const expected = marker.id === movie.Marker3.Id ? 1 : 0;
             this.#verifyValue(marker.final, expected, `final flag of ${marker.marker_type} marker ${marker.id}`);
         }
+    }
+
+    /**
+     * Add a marker and then remove it directly from the database, like Plex does when an item is re-analyzed.
+     * Plex also clears out the marker data from the item's media parts.
+     * @param {number} metadataId
+     * @param {number} start
+     * @param {number} end */
+    async #createPurgedMarker(metadataId, start, end) {
+        const marker = await this.addMarker(metadataId, start, end, 'intro');
+        this.testDb.run('DELETE FROM taggings WHERE id=?;', [marker.id]);
+        this.testDb.run(`UPDATE media_parts SET extra_data=? WHERE media_item_id IN
+            (SELECT id FROM media_items WHERE metadata_item_id=?);`, [BaseExtraData, metadataId]);
+        return marker;
+    }
+
+    /**
+     * Build media part extra_data that contains the given marker data, like Plex does.
+     * @param {{ intros?: string, credits?: string, commercials?: string }} markerData */
+    static #markerExtraData(markerData) {
+        const data = {};
+        for (const key of ['commercials', 'credits', 'intros']) {
+            if (key in markerData) {
+                data[`pv:${key}`] = markerData[key];
+            }
+        }
+
+        data['pv:version'] = '5';
+        const encoded = ExtraDataTest.#plexUrlEncode;
+        data.url = Object.keys(data).map(key => `${encoded(key)}=${encoded(data[key])}`).join('&');
+        return JSON.stringify(data);
+    }
+
+    /**
+     * Disable writeExtraData, set the extra_data of the given items' media parts, then reconnect so the new data
+     * is validated, and attempt to enable writeExtraData again.
+     * @param {number} metadataId
+     * @param {string} extraData
+     * @param {{[metadataId: number]: string}} [otherItems={}] */
+    async #seedAndEnable(metadataId, extraData, otherItems={}) {
+        await this.#setWriteExtraData(false);
+        for (const [itemId, itemData] of [[metadataId, extraData], ...Object.entries(otherItems)]) {
+            this.testDb.run(`UPDATE media_parts SET extra_data=? WHERE media_item_id IN
+                (SELECT id FROM media_items WHERE metadata_item_id=?);`, [itemData, itemId]);
+        }
+
+        await this.suspend();
+        await this.resume();
+        const config = await this.send(PostCommands.GetConfig);
+        config.writeExtraData.value = true;
+        await this.sendBody(PostCommands.SetConfig, { config : JSON.stringify(config) });
     }
 
     /**

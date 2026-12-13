@@ -133,12 +133,8 @@ class BasicCRUD extends TestBase {
      * It'd be interesting if flipped markers would allow us to seek back in time though, if
      * someone wanted to do that for whatever reason. */
     testAddFlippedStartAndEnd() {
-        const show = TestBase.DefaultMetadata.Show1;
-        return this.#flippedTestHelper('add', {
-            metadataId : show.Season1.Episode1.Id,
-            start : 1000,
-            end : 0
-        });
+        const episodeId = TestBase.DefaultMetadata.Show1.Season1.Episode1.Id;
+        return this.#flippedTestHelper('add', () => this.addMarkerRaw(episodeId, 1000, 0, 'intro', false /*final*/));
     }
 
     /**
@@ -309,13 +305,8 @@ class BasicCRUD extends TestBase {
     /**
      * Ensure we fail to edit a marker to have a start time greater than the end time. */
     testEditFlippedStartAndEnd() {
-        const show = TestBase.DefaultMetadata.Show1;
-        return this.#flippedTestHelper('edit', {
-            id : show.Season1.Episode2.Marker1.Id,
-            start : 10000,
-            end : 0,
-            userCreated : 0
-        });
+        const markerId = TestBase.DefaultMetadata.Show1.Season1.Episode2.Marker1.Id;
+        return this.#flippedTestHelper('edit', () => this.editMarkerRaw(markerId, 10000, 0, 'intro', false /*final*/));
     }
 
     /**
@@ -483,12 +474,23 @@ class BasicCRUD extends TestBase {
         TestHelpers.verify(markerCount() === initialCount + 1, `Expected a marker that starts at 0 to be added.`);
     }
 
-    /** Small helper that tests start > end requests for adding and editing markers. */
-    async #flippedTestHelper(endpoint, parameters) {
+    /**
+     * Small helper that tests start > end requests for adding and editing markers. Requests are otherwise valid,
+     * so make sure they're rejected because of the flipped timestamps, and that no markers were changed.
+     * @param {string} endpoint
+     * @param {() => Promise<Response>} sendRequest */
+    async #flippedTestHelper(endpoint, sendRequest) {
         using _expectFailure = new ExpectLog(ConsoleLog.Level.Error);
-        const response = await this.send(endpoint, parameters, true /*raw*/);
-
-        return TestHelpers.verifyBadRequest(response, `${endpoint} with startMs greater than endMs`);
+        const markerQuery = 'SELECT * FROM taggings ORDER BY id;';
+        const markersBefore = JSON.stringify(this.testDb.all(markerQuery));
+        const response = await sendRequest();
+        const testCase = `${endpoint} with startMs greater than endMs`;
+        TestHelpers.verify(response.status === 400, `Expected ${testCase} to return 400, got ${response.status}.`);
+        const error = (await response.json()).Error;
+        TestHelpers.verify(/Start time \(\d+\) must be less than end time \(\d+\)\.$/.test(error),
+            `Expected ${testCase} to fail because of the flipped timestamps, got "${error}".`);
+        TestHelpers.verify(JSON.stringify(this.testDb.all(markerQuery)) === markersBefore,
+            `Expected ${testCase} to leave existing markers unchanged.`);
     }
 
     /**
