@@ -2,6 +2,7 @@ import { Config } from '../Config/MarkerEditorConfig.js';
 import { PostCommands } from '../../Shared/PostCommands.js';
 import { registerCommand } from './PostCommand.js';
 import ServerError from '../ServerError.js';
+import { ServerSettings } from '../../Shared/ServerConfig.js';
 import { User } from '../Authentication/Authentication.js';
 
 /** @typedef {!import('express').Request} ExpressRequest */
@@ -70,6 +71,14 @@ function changePassword(username, oldPassword, newPassword, request) {
 
     if (oldPassword === newPassword) {
         throw new ServerError('New password cannot match old password.', 400);
+    }
+
+    // Initial setup creates the user, so it has to follow the same rules as changing the username.
+    if (!User.passwordSet()) {
+        const usernameSetting = Config.validateField(ServerSettings.Username, { value : username, isValid : true });
+        if (!usernameSetting.valid()) {
+            throw new ServerError(`Invalid username: ${usernameSetting.message()}`, 400);
+        }
     }
 
     if (!(User.changePassword(username, oldPassword, newPassword))) {

@@ -51,6 +51,7 @@ class AuthTest extends TestBase {
             this.changePasswordValidation,
             this.changePasswordRotatesCredentials,
             this.failedInitialPasswordSetupCanBeRetried,
+            this.initialSetupRejectsInvalidUsernames,
             this.loginWithMissingUserRowRejected,
             this.changeUsernameUpdatesCredentials,
             this.changeUsernameCasing,
@@ -340,6 +341,38 @@ class AuthTest extends TestBase {
         await this.#setInitialPassword();
         this.#verifySuccess(await this.send(PostCommands.Logout), 'logout after retried initial setup');
         await this.#verifyLogin(AuthTest.#username, 'login after retried initial setup');
+    }
+
+    /**
+     * Initial setup should reject the same usernames that set_config does, without adding a user to auth.db.
+     * Otherwise an empty username adds a row while setup is still required, and the next setup adds a second
+     * row, which prevents the server from starting. */
+    async initialSetupRejectsInvalidUsernames() {
+        for (const badName of ['', ' ', '\t', 'New AuthUser', 'a'.repeat(257)]) {
+            {
+                using _expectFailure = new ExpectLog(ConsoleLog.Level.Error);
+                const response = await this.sendBody(PostCommands.ChangePassword, {
+                    username : badName,
+                    oldPass : '',
+                    newPass : AuthTest.#initialPassword,
+                }, true /*raw*/);
+                await TestHelpers.verifyError(response, 400, `initial password setup with username '${badName}'`);
+            }
+
+            const userCount = AuthDB.db().get(`SELECT COUNT(*) AS count FROM ${UserTableName};`).count;
+            TestHelpers.verify(userCount === 0, `Expected no users after setup with username '${badName}', found ${userCount}.`);
+            TestHelpers.verify(!User.passwordSet(), `Expected setup to still be required after setup with username '${badName}'.`);
+        }
+
+        const needsPassword = await this.send(PostCommands.NeedsPassword);
+        TestHelpers.verify(needsPassword?.value === true,
+            `Expected check_password to report setup needed after invalid setups, found ${JSON.stringify(needsPassword)}.`);
+
+        await this.#setInitialPassword();
+        const userCount = AuthDB.db().get(`SELECT COUNT(*) AS count FROM ${UserTableName};`).count;
+        TestHelpers.verify(userCount === 1, `Expected a single user after valid setup, found ${userCount}.`);
+        this.#verifySuccess(await this.send(PostCommands.Logout), 'logout after setup following invalid usernames');
+        await this.#verifyLogin(AuthTest.#username, 'login after setup following invalid usernames');
     }
 
     /**
