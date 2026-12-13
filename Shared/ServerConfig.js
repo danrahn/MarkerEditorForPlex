@@ -353,6 +353,31 @@ export function isAuthSetting(setting) {
 }
 
 /**
+ * Return why the given username can't be used, or an empty string if it's valid.
+ * Everything that sets a username (server settings, first-run setup, the login page) uses this,
+ * so the rules stay the same everywhere.
+ * @param {string} username */
+export function usernameError(username) {
+    if (!username) {
+        return 'Username cannot be empty';
+    }
+
+    if (typeof username !== 'string') {
+        return 'Username must be a string';
+    }
+
+    if (username.length > 256) {
+        return 'Usernames are limited to 256 characters';
+    }
+
+    if (/\s/.test(username)) {
+        return 'Username cannot contain whitespace';
+    }
+
+    return '';
+}
+
+/**
  * Return whether the given setting is part of the Features settings group.
  * @param {string} setting */
 export function isFeaturesSetting(setting) {

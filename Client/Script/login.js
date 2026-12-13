@@ -3,6 +3,7 @@ import { BaseLog } from '/Shared/ConsoleLog.js';
 import { errorToast } from './ErrorHandling.js';
 import { ServerCommands } from './Commands.js';
 import { SettingsManager } from './ClientSettings.js';
+import { usernameError } from '/Shared/ServerConfig.js';
 
 /** @typedef {!import('/Shared/ServerConfig').RawSerializedConfig} RawSerializedConfig */
 
@@ -144,8 +145,9 @@ class LoginManager {
         }
 
         const username = this.#username.value;
-        if (!username || username.length !== username.replace(/\s/g, '').length) {
-            errorToast('Username cannot contain whitespace.', 5000);
+        const error = usernameError(username);
+        if (error) {
+            errorToast(error, 5000);
             return;
         }
 
