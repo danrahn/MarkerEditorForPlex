@@ -47,6 +47,9 @@ class AuthTest extends TestBase {
             this.lifecycleCommandsRequireHarnessToken,
             this.loginLogoutCycle,
             this.logoutSessionDestroyFailureRejects,
+            this.loginRegeneratesSession,
+            this.initialPasswordSetRegeneratesSession,
+            this.sessionRegenerateFailureRejects,
             this.changePasswordRequiresAuthentication,
             this.changePasswordValidation,
             this.changePasswordRotatesCredentials,
@@ -247,6 +250,72 @@ class AuthTest extends TestBase {
         TestHelpers.verify(cookieCleared, 'Expected logout to clear the session cookie even when destroying the session fails.');
 
         this.#verifySuccess(await this.send(PostCommands.Logout), 'logout after simulated failure');
+    }
+
+    /**
+     * Logging in should switch to a new session id, so that a session id that was known before signing in
+     * (e.g. one planted by someone else) can't be used to access the signed in session. */
+    async loginRegeneratesSession() {
+        await this.#setInitialPassword();
+        const oldCookie = await this.#unauthenticatedSessionCookie();
+
+        const response = await this.#postWithCookie(PostCommands.Login, {
+            username : AuthTest.#username,
+            password : AuthTest.#initialPassword,
+        }, oldCookie);
+
+        await this.#verifySessionRegenerated(response, oldCookie, 'login');
+    }
+
+    /**
+     * Initial password setup authenticates the current session, so it should also switch to a new session id. */
+    async initialPasswordSetRegeneratesSession() {
+        await this.#setInitialPassword();
+        const oldCookie = await this.#unauthenticatedSessionCookie();
+        User.removePassword();
+
+        const response = await this.#postWithCookie(PostCommands.ChangePassword, {
+            username : AuthTest.#username,
+            oldPass : '',
+            newPass : AuthTest.#initialPassword,
+        }, oldCookie);
+
+        await this.#verifySessionRegenerated(response, oldCookie, 'initial password setup');
+    }
+
+    /**
+     * If the session can't be regenerated, login and initial setup should fail without authenticating the
+     * session, and initial setup should not create the user. */
+    async sessionRegenerateFailureRejects() {
+        const failingRequest = () => {
+            const request = {};
+            request.session = {
+                // Like express-session, a new (unauthenticated) session replaces the old one even if destroying the old one fails.
+                regenerate : callback => setImmediate(() => {
+                    request.session = {};
+                    callback(new Error('Simulated session store failure'));
+                }),
+            };
+
+            return request;
+        };
+
+        const runCommand = async (endpoint, fields, request) => {
+            const query = { fs : key => fields[key], r : () => request };
+            const command = Promise.resolve().then(() => getPostCommand(endpoint).handler()(query));
+            const timeout = new Promise(resolve => { setTimeout(() => resolve('timed out'), 1000); });
+            const result = await Promise.race([command.then(() => 'resolved', err => err), timeout]);
+            TestHelpers.verify(result instanceof ServerError && result.code === 500,
+                `Expected ${endpoint} to reject with a 500 ServerError, found ${result?.code ?? ''} ${result?.message ?? result}.`);
+            TestHelpers.verify(!request.session?.authenticated, `Expected ${endpoint} not to authenticate the session.`);
+        };
+
+        await runCommand(PostCommands.ChangePassword,
+            { username : AuthTest.#username, oldPass : '', newPass : AuthTest.#initialPassword }, failingRequest());
+        TestHelpers.verify(!User.passwordSet(), `Expected no user after a failed initial setup, found '${User.username()}'.`);
+
+        await this.#setInitialPassword();
+        await runCommand(PostCommands.Login, { username : AuthTest.#username, password : AuthTest.#initialPassword }, failingRequest());
     }
 
     /**
@@ -1265,6 +1334,58 @@ class AuthTest extends TestBase {
         const setCookie = response.headers.get('set-cookie');
         const match = /markereditor\.sid=(?<sessionId>[^;]*)/.exec(setCookie || '');
         return match?.groups?.sessionId ? `markereditor.sid=${match.groups.sessionId}` : '';
+    }
+
+    /**
+     * Return the cookie for a valid session that isn't signed in. The session store only saves sessions with data,
+     * so create one by logging in, then remove the authenticated flag from the stored session. */
+    async #unauthenticatedSessionCookie() {
+        const cookie = await this.#sessionCookieFromLogin();
+        AuthDB.db().run(`UPDATE ${SessionTableName} SET session=json_remove(session, '$.authenticated') WHERE session_id=?;`,
+            [this.#sessionId(cookie)]);
+        await this.#verifySessionRejected(cookie, 'request with unauthenticated session');
+        TestHelpers.verify(this.#sessionExpiration(cookie) !== undefined, 'Expected the unauthenticated session to still exist.');
+        return cookie;
+    }
+
+    /**
+     * Post form data with the given cookie, bypassing the test's #sessionCookie.
+     * @param {string} endpoint
+     * @param {{ [key: string]: string }} fields
+     * @param {string} cookie */
+    #postWithCookie(endpoint, fields, cookie) {
+        const form = new FormData();
+        for (const [key, value] of Object.entries(fields)) {
+            form.append(key, value);
+        }
+
+        return fetch(`http://localhost:3233/${endpoint}`, {
+            method : 'POST',
+            headers : { ...AuthTest.#harnessHeaders(), cookie },
+            body : form,
+        });
+    }
+
+    /**
+     * Verify that the given successful response signed in with a new session, and that the old session can't be used.
+     * @param {Response} response
+     * @param {string} oldCookie
+     * @param {string} action */
+    async #verifySessionRegenerated(response, oldCookie, action) {
+        TestHelpers.verify(response.status === 200, `Expected ${action} to succeed, found ${response.status}.`);
+        await response.arrayBuffer(); // Make sure the session has been saved.
+        const match = /markereditor\.sid=(?<sessionId>[^;]*)/.exec(response.headers.get('set-cookie') || '');
+        const newCookie = match?.groups?.sessionId ? `markereditor.sid=${match.groups.sessionId}` : '';
+        TestHelpers.verify(newCookie, `Expected ${action} to set a session cookie.`);
+        TestHelpers.verify(this.#sessionId(newCookie) !== this.#sessionId(oldCookie),
+            `Expected ${action} to switch to a new session id, but it kept the old one.`);
+        TestHelpers.verify(this.#sessionExpiration(oldCookie) === undefined,
+            `Expected ${action} to remove the old session.`);
+        await this.#verifySessionRejected(oldCookie, `request with the session from before ${action}`);
+
+        const newResponse = await this.#fetchWithCookie(PostCommands.GetLibraries, newCookie);
+        TestHelpers.verify(newResponse.status === 200,
+            `Expected the new session to be signed in after ${action}, found ${newResponse.status}.`);
     }
 
     /** Make a raw request with the given cookie, bypassing the test's #sessionCookie. */
