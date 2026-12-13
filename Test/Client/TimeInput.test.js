@@ -269,3 +269,15 @@ describe('TimeInput paste', () => {
         expect(paste({}, '-30', '=M1S', 4)).toBe('=M1S-30');
     });
 });
+
+describe('TimeInput without a marker table', () => {
+    it('falls back to plain parsing when the media item has no marker table', () => {
+        const mediaItem = { markerTable : () => undefined };
+        let timeInput;
+        expect(() => { timeInput = new TimeInput({ mediaItem }); }).not.toThrow();
+
+        const input = timeInput.input();
+        input.value = '1:00';
+        expect(timeInput.ms()).toBe(60000);
+    });
+});

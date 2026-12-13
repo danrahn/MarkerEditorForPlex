@@ -124,16 +124,17 @@ export class TimeInput {
         this.#customValidate = !!options.customValidate;
         this.#onExpressionChanged = options.onExpressionChanged;
         this.#plainOnly = 'plainOnly' in options && options.plainOnly;
+        if (this.#mediaItem && !this.#mediaItem.markerTable()) {
+            this.#mediaItem = undefined;
+            Log.error(`Media item does not have a marker table, can't use expression-based parsing!`);
+        }
+
         this.#expression = new TimeExpression(
             this.#mediaItem?.markerTable().markers(),
             this.#mediaItem?.markerTable().chapters(),
             this.#isEnd,
             this.#plainOnly);
         this.#lastState = this.#expression.state();
-        if (this.#mediaItem && !this.#mediaItem.markerTable()) {
-            this.#mediaItem = undefined;
-            Log.error(`Media item does not have a marker table, can't use expression-based parsing!`);
-        }
 
         const iter = i => i ? i instanceof Array ? i : [i] : [];
         events.paste = [this.#onPaste.bind(this), ...iter(events.paste)];
