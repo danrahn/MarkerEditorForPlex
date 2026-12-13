@@ -121,8 +121,8 @@ async function FirstRunConfig(dataRoot, forceCli) {
     config.authentication = {};
     config.authentication.enabled = await askUserYesNo('Do you want to require a username/password to access this application', false);
     if (config.authentication.enabled) {
-        config.authentication.sessionTimeout = await askUser(
-            'Session timeout', 86400, validTimeout, 'Timeout must be a number greater than 300');
+        config.authentication.sessionTimeout = parseInt(await askUser(
+            'Session timeout', '86400', validTimeout, 'Timeout must be a number of seconds, at least 300'));
         if (!await setupUserPass()) {
             config.authentication.enabled = false;
             console.log('Auth setup canceled, disabling.');

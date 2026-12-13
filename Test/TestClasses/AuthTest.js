@@ -71,6 +71,7 @@ class AuthTest extends TestBase {
             this.disablingAuthRequiresPassword,
             this.cliSetupCreatesUser,
             this.cliSetupRejectsInvalidUsernames,
+            this.cliSetupSavesSessionTimeoutAsNumber,
             this.cliSetupChangesPassword,
             this.cliSetupChangesUsername,
             this.cliSetupChangesUsernameAndPassword,
@@ -798,6 +799,22 @@ class AuthTest extends TestBase {
 
         TestHelpers.verify(this.#cliOutput.match(/Username cannot contain whitespace/g).length === 3,
             `Expected all three usernames with whitespace to be rejected, found '${this.#cliOutput}'.`);
+    }
+
+    /**
+     * A session timeout typed during CLI setup should be saved as a number, and invalid timeouts should be rejected. */
+    async cliSetupSavesSessionTimeoutAsNumber() {
+        const config = await this.#runCliSetup({
+            'Session timeout' : ['abc', '299', '600'],
+            Username : [AuthTest.#username],
+            Password : [AuthTest.#initialPassword],
+            'Confirm password' : [AuthTest.#initialPassword],
+        });
+
+        const timeout = config.authentication.sessionTimeout;
+        TestHelpers.verify(timeout === 600, `Expected sessionTimeout to be saved as the number 600, found ${JSON.stringify(timeout)}.`);
+        TestHelpers.verify(this.#cliOutput.match(/at least 300/g)?.length === 2,
+            `Expected both invalid timeouts to be rejected, found '${this.#cliOutput}'.`);
     }
 
     /**
@@ -1667,6 +1684,8 @@ class AuthTest extends TestBase {
                     answer = 'y';
                 } else if (prompt.startsWith('Do you want to view preview thumbnails')) {
                     answer = 'n';
+                } else if (prompt.startsWith('Session timeout')) {
+                    answer = answers['Session timeout']?.shift() ?? '';
                 } else if (/^(?:Current password|Username|Password|Confirm password)$/.test(prompt)) {
                     answer = answers[prompt]?.shift();
                     if (answer === undefined) {
