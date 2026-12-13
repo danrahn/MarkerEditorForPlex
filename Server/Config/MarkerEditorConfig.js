@@ -802,7 +802,8 @@ class MarkerEditorConfig extends ConfigBase {
     validateField(field, value) {
         const setting = new Setting();
         setting.setFromSerialized(value);
-        setting.setValid(true);
+        // Validation decides whether the setting is valid and/or unchanged, not the caller.
+        setting.setValid(true).setUnchanged(true);
 
         /**
          * @param {Setting<boolean>} boolSetting */

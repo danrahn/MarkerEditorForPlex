@@ -59,6 +59,27 @@ describe('ClientSettings', () => {
     });
 });
 
+describe('Setting', () => {
+    it('keeps the invalid message and unchanged state when deserialized', () => {
+        const original = new Setting('/bad/path', null).setValid(false, 'Path does not exist').setUnchanged(false);
+        const copy = new Setting().setFromSerialized(original.serialize(true /*includeUnchanged*/));
+        expect(copy.valid()).toBe(false);
+        expect(copy.message()).toBe('Path does not exist');
+        expect(copy.isUnchanged()).toBe(false);
+    });
+
+    it('keeps the disabled message when deserialized', () => {
+        const original = new Setting(true, false).setDisabled(true, 'Not supported');
+        const copy = new Setting().setFromSerialized(original.serialize());
+        expect(copy.message()).toBe('Not supported');
+    });
+
+    it('defaults to unchanged when the serialized setting does not say', () => {
+        const copy = new Setting().setFromSerialized(new Setting(1, 2).serialize());
+        expect(copy.isUnchanged()).toBe(true);
+    });
+});
+
 const SettingsKey = 'plexIntro_settings';
 
 /** @returns The client settings currently saved in localStorage. */

@@ -137,6 +137,11 @@ export class Setting {
         this.#defaultValue = other.defaultValue;
         this.#isValid = other.isValid;
         this.#isDisabled = other.isDisabled;
+        this.#invalidMessage = other.invalidMessage;
+        if (other.unchanged !== undefined) {
+            this.#unchanged = other.unchanged;
+        }
+
         return this;
     }
 

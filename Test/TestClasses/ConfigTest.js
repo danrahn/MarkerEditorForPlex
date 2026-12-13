@@ -55,6 +55,7 @@ export default class ConfigTest extends TestBase {
             this.baseUrlPostRequestsIgnoreCaseTest,
             this.baseUrlEmptyStringNormalizesToRootTest,
             this.pathMappingsRejectsNonObjectRowsTest,
+            this.validateConfigIgnoresClientUnchangedTest,
             this.badDataPathAtStartupIsInvalidTest,
             this.badDataPathAtStartupCanBeIgnoredTest,
             this.validatingBadDataPathKeepsConfigValidTest,
@@ -983,6 +984,17 @@ export default class ConfigTest extends TestBase {
             TestHelpers.verify(row.row === i && !!row.fromError && !!row.toError,
                 `Expected invalid pathMappings row ${i} to include fromError and toError, found ${JSON.stringify(row)}.`);
         }
+    }
+
+    /**
+     * The server decides whether a setting is unchanged. A stale or bogus 'unchanged' value
+     * sent by the client shouldn't make an unchanged setting look changed. */
+    async validateConfigIgnoresClientUnchangedTest() {
+        const config = await this.#getConfig();
+        config.pathMappings.unchanged = false;
+        const validated = await this.sendBody(PostCommands.ValidateConfig, { config : JSON.stringify(config) });
+        TestHelpers.verify(validated?.pathMappings?.unchanged === true,
+            `Expected unchanged pathMappings to be marked unchanged, found ${JSON.stringify(validated?.pathMappings)}.`);
     }
 
     /**
