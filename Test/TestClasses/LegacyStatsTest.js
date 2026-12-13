@@ -1,12 +1,19 @@
 import TestBase, { ExpectLog } from '../TestBase.js';
 import TestHelpers from '../TestHelpers.js';
 
+import { readFileSync, rmSync } from 'fs';
+import { join } from 'path';
+
+
 import { BulkMarkerResolveType, MarkerConflictResolution } from '../../Shared/PlexTypes.js';
 import { ConsoleLog } from '../../Shared/ConsoleLog.js';
 import { PostCommands } from '../../Shared/PostCommands.js';
 
+import { DatabaseImportExport } from '../../Server/ImportExport.js';
 import LegacyMarkerBreakdown from '../../Server/LegacyMarkerBreakdown.js';
 import { MarkerCache } from '../../Server/MarkerCacheManager.js';
+import { PlexQueries } from '../../Server/PlexQueryManager.js';
+import SqliteDatabase from '../../Server/SqliteDatabase.js';
 
 /**
  * Tests section-wide marker stats when extended marker stats are disabled.
@@ -25,6 +32,8 @@ class LegacyStatsTest extends TestBase {
             this.redeleteRejectedWithoutPurgeCacheTest,
             this.addDeleteCreditsUpdatesStatsTest,
             this.editTypeUpdatesStatsTest,
+            this.importUpdatesStatsTest,
+            this.partialImportUpdatesStatsTest,
         ];
     }
 
@@ -170,6 +179,77 @@ class LegacyStatsTest extends TestBase {
         const before = await this.send(PostCommands.GetStats, { id : 1 });
         await this.send(PostCommands.EditMarker, { id : marker.id, type : 'credits', start : 100000, end : 110000, final : 0 });
         await this.#verifyCachedStatsChanged(1, before);
+    }
+
+    /**
+     * Importing markers should update the cached stats. */
+    async importUpdatesStatsTest() {
+        const before = await this.send(PostCommands.GetStats, { id : 1 });
+        // DefaultMetadata.Show1.Season2.Episode1
+        const stats = await this.#importMarkers([['intro', 0, 10000, '6']], 1 /*sectionId*/);
+        TestHelpers.verify(stats.added === 1, `Expected 1 marker to be imported, found ${stats.added}.`);
+        await this.#verifyCachedStatsChanged(1, before);
+    }
+
+    /**
+     * If a server-wide import fails partway through, the cached stats of libraries that were already imported should
+     * still be updated. */
+    async partialImportUpdatesStatsTest() {
+        const before = await this.send(PostCommands.GetStats, { id : 1 });
+
+        // Let the first library succeed, but fail the second.
+        const { bulkRestore } = PlexQueries;
+        let restoreCount = 0;
+        PlexQueries.bulkRestore = (...args) => {
+            if (restoreCount++ > 0) {
+                throw new Error('Simulated SQLITE_BUSY');
+            }
+
+            return bulkRestore.apply(PlexQueries, args);
+        };
+
+        try {
+            // DefaultMetadata.Show1.Season2.Episode1 (section 1) and DefaultMetadata.Movie1 (section 2)
+            await this.#importMarkers([['intro', 0, 10000, '6'], ['intro', 0, 10000, '00']], -1 /*sectionId*/);
+            TestHelpers.verify(false, 'Expected the server-wide import to fail.');
+        } catch (err) {
+            TestHelpers.verify(/partially applied/i.test(err.message), `Expected a partial import error, found "${err.message}".`);
+        } finally {
+            PlexQueries.bulkRestore = bulkRestore; // eslint-disable-line require-atomic-updates
+        }
+
+        TestHelpers.verify(restoreCount === 2, `Expected two libraries to be restored, found ${restoreCount}.`);
+        await this.#verifyCachedStatsChanged(1, before);
+    }
+
+    /**
+     * Import the given markers into the given section.
+     * @param {[string, number, number, string][]} markers The type, start, end, and guid of each marker to import.
+     * @param {number} sectionId */
+    async #importMarkers(markers, sectionId) {
+        const dbPath = join(TestBase.root, 'legacyStatsImport.db');
+        const db = SqliteDatabase.OpenDatabase(dbPath, true /*allowCreate*/);
+        try {
+            db.exec(`CREATE TABLE markers (id INTEGER PRIMARY KEY AUTOINCREMENT, marker_type TEXT NOT NULL,
+                start INTEGER NOT NULL, end INTEGER NOT NULL, modified_at INTEGER DEFAULT NULL, created_at INTEGER NOT NULL,
+                extra TEXT NOT NULL, guid TEXT NOT NULL);
+                CREATE TABLE schema_version (version INTEGER);
+                INSERT INTO schema_version (version) VALUES (1);`);
+            for (const [type, start, end, guid] of markers) {
+                db.run('INSERT INTO markers (marker_type, start, end, created_at, extra, guid) VALUES (?, ?, ?, 1000, \'\', ?);',
+                    [type, start, end, guid]);
+            }
+        } finally {
+            db.close();
+        }
+
+        try {
+            const data = readFileSync(dbPath).toString('binary');
+            return await DatabaseImportExport.importDatabase(
+                { filename : 'import.db', data : data }, sectionId, MarkerConflictResolution.Overwrite);
+        } finally {
+            rmSync(dbPath);
+        }
     }
 
     /**
