@@ -40,6 +40,9 @@ class LoginManager {
     /** Used to prevent multiple login attempts at the same time. */
     #loggingIn = false;
 
+    /** Milliseconds to wait before retrying a failed needsPassword request. */
+    static #retryDelay = 5000;
+
     constructor() {
         this.#init();
     }
@@ -48,13 +51,19 @@ class LoginManager {
         try {
             this.#unset = (await ServerCommands.needsPassword()).value;
         } catch (_ex) {
-            errorToast('Server Error, check your authentication settings.');
+            // Don't leave the page inert if the server is temporarily unreachable (e.g. mid-restart).
+            // Show a persistent message and keep retrying until we get a response.
+            this.#message.innerText = 'Server error, check your authentication settings. Retrying...';
+            this.#message.classList.remove('hidden');
+            setTimeout(() => this.#init(), LoginManager.#retryDelay);
             return;
         }
 
+        this.#message.classList.add('hidden');
+
+        // No keyup listener for #go, since Enter on a focused button already triggers a click.
         this.#username.addEventListener('keyup', this.#onKeyup.bind(this));
         this.#password.addEventListener('keyup', this.#onKeyup.bind(this));
-        this.#go.addEventListener('keyup', this.#onKeyup.bind(this));
 
         if (this.#unset) {
             // Config says auth is enabled, but it hasn't been configured yet.
@@ -104,6 +113,7 @@ class LoginManager {
         this.#loggingIn = true;
         try {
             await ServerCommands.login(username, password);
+            // Leave #loggingIn set, since we're navigating away.
             window.location = 'index.html';
         } catch (ex) {
             ++this.#failures;
@@ -119,7 +129,7 @@ class LoginManager {
             } else {
                 errorToast(`Login failed: ${ex.message}`, 8000);
             }
-        } finally {
+
             this.#loggingIn = false;
         }
     }
@@ -152,10 +162,10 @@ class LoginManager {
         this.#loggingIn = true;
         try {
             await ServerCommands.changePassword(username, '' /*oldPass*/, this.#password.value);
+            // Leave #loggingIn set, since we're navigating away.
             window.location = 'index.html';
         } catch (ex) {
             errorToast(`Setting password failed: ${ex.message}`, 5000);
-        } finally {
             this.#loggingIn = false;
         }
     }
