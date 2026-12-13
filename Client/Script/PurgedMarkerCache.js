@@ -173,6 +173,17 @@ class PurgedServer extends PurgedGroup {
     /** @returns {PurgedServer} */
     deepClone() { return this.deepCloneInternal(new PurgedServer(this.id)); }
 
+    /**
+     * Remove the given library section and everything in it.
+     * @param {number} id */
+    removeSection(id) {
+        const section = this.data[id];
+        if (section) {
+            delete this.data[id];
+            this.count -= section.count;
+        }
+    }
+
     // The following only exist for intellisense/"TypeScript" safety.
     /** @returns {PurgedSection} */ get(/**@type {number} */id) { return this.data[id]; }
 

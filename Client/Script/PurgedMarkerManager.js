@@ -1129,6 +1129,17 @@ class PurgedMarkerManager {
      * @type {AgnosticPurgeCache} */
     #purgeCache = new AgnosticPurgeCache();
 
+    /**
+     * Library sections whose purges should be requested from the server again, even if we already have them.
+     * @type {Set<number>} */
+    #staleSections = new Set();
+
+    /**
+     * In-progress all_purges requests for each library section, so everything that needs a section's purges at the
+     * same time (e.g. when a library is loaded) shares a single request.
+     * @type {Map<number, Promise<void>>} */
+    #sectionRequests = new Map();
+
     static CreateInstance(findAllEnabled) {
         if (PurgeManagerSingleton) {
             Log.error('We should only have a single PurgedMarkerManager instance!');
@@ -1152,7 +1163,8 @@ class PurgedMarkerManager {
     async findPurgedMarkers(dryRun=false) {
         const section = PlexClientState.activeSection();
         const cachedSection = this.#serverPurgeInfo.get(section);
-        if (cachedSection && cachedSection.status === PurgeCacheStatus.Complete) {
+        if (cachedSection && cachedSection.status === PurgeCacheStatus.Complete
+            && !this.#staleSections.has(section) && !this.#sectionRequests.has(section)) {
             // We have full cached data, used that.
             Log.tmi(`PurgedMarkerManager::findPurgedMarkers: Found cached data, bypassing all_purges call to server.`);
             if (!dryRun) {
@@ -1162,13 +1174,44 @@ class PurgedMarkerManager {
             return;
         }
 
-        // Capture the section type before the request, since the user can switch libraries while it's in flight.
-        const isMovieSection = PlexClientState.activeSectionType() === SectionType.Movie;
         try {
-            this.#onMarkersFound(await ServerCommands.allPurges(section), section, isMovieSection, dryRun);
+            await this.#requestSectionPurges(section);
         } catch (err) {
             errorResponseOverlay(`Something went wrong retrieving purged markers. Please try again later.`, err);
+            return;
         }
+
+        // Don't show purges for a section the user has since navigated away from.
+        if (!dryRun && section === PlexClientState.activeSection()) {
+            new PurgeOverlay(this.#serverPurgeInfo.get(section), section).show();
+        }
+    }
+
+    /**
+     * Indicate that the given section's purges should be requested from the server again the next time they're
+     * needed, even if we already have them. The server looks for markers Plex removed or added back when the
+     * library is loaded, so its purges might have changed since we last asked for them.
+     * @param {number} sectionId */
+    invalidateSection(sectionId) {
+        this.#staleSections.add(sectionId);
+    }
+
+    /**
+     * Request all purges in the given section from the server, unless a request for it is already in progress.
+     * @param {number} sectionId */
+    #requestSectionPurges(sectionId) {
+        let request = this.#sectionRequests.get(sectionId);
+        if (!request) {
+            // Capture the section type before the request, since the user can switch libraries while it's in flight.
+            const isMovieSection = PlexClientState.activeSectionType() === SectionType.Movie;
+            this.#staleSections.delete(sectionId);
+            request = ServerCommands.allPurges(sectionId)
+                .then(purges => this.#onMarkersFound(purges, sectionId, isMovieSection))
+                .finally(() => this.#sectionRequests.delete(sectionId));
+            this.#sectionRequests.set(sectionId, request);
+        }
+
+        return request;
     }
 
     /** Retrieve all purged markers for the show with the given metadata id.
@@ -1417,17 +1460,18 @@ class PurgedMarkerManager {
      * Callback invoked when we successfully queried for purged markers (regardless of whether we found any).
      * @param {PurgeSection} purgeSection Tree of purged markers in the queried library section.
      * @param {number} sectionId The library section that was queried, which may no longer be the active section.
-     * @param {boolean} isMovieSection Whether the queried section is a movie library.
-     * @param {boolean} dryRun Whether we just want to populate our cache data, not show the purges. */
-    #onMarkersFound(purgeSection, sectionId, isMovieSection, dryRun) {
+     * @param {boolean} isMovieSection Whether the queried section is a movie library. */
+    #onMarkersFound(purgeSection, sectionId, isMovieSection) {
+        // These are all purges in the section, so replace anything we already have, which might be out of date.
+        this.#serverPurgeInfo.get(sectionId)?.forEach(/**@this {PurgedMarkerManager}*/function(/**@type {MarkerAction}*/ action) {
+            this.#purgeCache.remove(action.parent_id);
+            this.#purgeCache.remove(action.season_id);
+            this.#purgeCache.remove(action.show_id);
+        }.bind(this));
+
+        this.#serverPurgeInfo.removeSection(sectionId);
         if (isMovieSection) {
             for (const [movieId, movie] of Object.entries(purgeSection)) {
-                const movieCache = this.#purgeCache.get(movieId);
-                if (movieCache && movieCache.status === PurgeCacheStatus.Complete) {
-                    Log.tmi(`#onMarkersFound: Not caching completely cached movie ${movieId}`);
-                    continue;
-                }
-
                 for (const markerAction of Object.values(movie)) {
                     this.#addToCache(markerAction);
                 }
@@ -1437,18 +1481,12 @@ class PurgedMarkerManager {
         } else {
             // TV section
             for (const [showId, show] of Object.entries(purgeSection)) {
-                const showCache = this.#purgeCache.get(showId);
-                if (showCache && showCache.status === PurgeCacheStatus.Complete) {
-                    Log.tmi(`#onMarkersFound: Not caching completely cached show ${showId}`);
-                    continue;
-                }
-
                 for (const [seasonId, season] of Object.entries(show)) {
-                    // If we're here, we shouldn't have anything cached
+                    // We cleared out the section above, so we shouldn't have anything cached
                     Log.assert(
                         !this.#purgeCache.get(seasonId),
                         `#onMarkersFound: [!this.#purgeCache.get(seasonId)] - ` +
-                            `If the season isn't complete, the season shouldn't exist.`);
+                            `The season shouldn't exist after clearing out the section.`);
                     for (const [episodeId, episode] of Object.entries(season)) {
                         for (const markerAction of Object.values(episode)) {
                             this.#addToCache(markerAction);
@@ -1465,13 +1503,6 @@ class PurgedMarkerManager {
         }
 
         this.#serverPurgeInfo.getOrAdd(sectionId, isMovieSection).status = PurgeCacheStatus.Complete;
-
-        // Don't show purges for a section the user has since navigated away from.
-        if (dryRun || sectionId !== PlexClientState.activeSection()) {
-            return;
-        }
-
-        new PurgeOverlay(this.#serverPurgeInfo.get(sectionId), sectionId).show();
     }
 }
 

@@ -178,6 +178,9 @@ const firstArg = ([arg]) => arg;
 /** Let already-settled request promises run their continuations. */
 const flushPromises = () => new Promise(resolve => { setTimeout(resolve, 0); });
 
+/** Return whether the given promise has already settled. */
+const isSettled = promise => Promise.race([promise.then(() => true, () => true), Promise.resolve(false)]);
+
 describe('PurgedMarkerManager', () => {
     beforeEach(async () => {
         mocks.clientState.section = 1;
@@ -288,6 +291,81 @@ describe('PurgedMarkerManager', () => {
             await PurgedMarkers.findPurgedMarkers();
             expect(mocks.overlay.build).toHaveBeenCalledOnce();
             expect(document.getElementById('purgerow_100')).not.toBeNull();
+        });
+
+        it('shares a single all_purges request between everything that needs it at the same time', async () => {
+            // E.g. loading a library and building its section options row both look for purges.
+            const failed = deferred();
+            mocks.serverCommands.allPurges.mockReturnValueOnce(failed.promise);
+            let requests = [PurgedMarkers.findPurgedMarkers(true /*dryRun*/), PurgedMarkers.findPurgedMarkers(true /*dryRun*/)];
+            failed.reject(new Error('failed'));
+            await Promise.all(requests);
+            expect(mocks.serverCommands.allPurges).toHaveBeenCalledTimes(1);
+
+            // A failed request isn't reused.
+            const request = deferred();
+            mocks.serverCommands.allPurges.mockReturnValueOnce(request.promise);
+            requests = [PurgedMarkers.findPurgedMarkers(true /*dryRun*/), PurgedMarkers.findPurgedMarkers(true /*dryRun*/)];
+            request.resolve(tvPurgeSection([tvAction(100)]));
+            await Promise.all(requests);
+
+            expect(mocks.serverCommands.allPurges).toHaveBeenCalledTimes(2);
+            expect(PurgedMarkers.getSectionPurgeCount(1)).toBe(1);
+        });
+
+        it('waits for an in-progress request instead of using the purges it already has', async () => {
+            mocks.serverCommands.allPurges.mockResolvedValueOnce(tvPurgeSection([tvAction(100)]));
+            await PurgedMarkers.findPurgedMarkers(true /*dryRun*/);
+
+            const request = deferred();
+            mocks.serverCommands.allPurges.mockReturnValueOnce(request.promise);
+            PurgedMarkers.invalidateSection(1);
+            const first = PurgedMarkers.findPurgedMarkers(true /*dryRun*/);
+            const second = PurgedMarkers.findPurgedMarkers(true /*dryRun*/);
+            await flushPromises();
+            expect(await isSettled(second)).toBe(false);
+
+            request.resolve(tvPurgeSection([tvAction(100), tvAction(101)]));
+            await Promise.all([first, second]);
+            expect(mocks.serverCommands.allPurges).toHaveBeenCalledTimes(2);
+            expect(PurgedMarkers.getSectionPurgeCount(1)).toBe(2);
+        });
+
+        it('only requests purges again after the section is invalidated, and replaces the old ones', async () => {
+            mocks.serverCommands.allPurges.mockResolvedValueOnce(tvPurgeSection([tvAction(100), tvAction(101, { episodeId : 31 })]));
+            await PurgedMarkers.findPurgedMarkers(true /*dryRun*/);
+            await PurgedMarkers.findPurgedMarkers(true /*dryRun*/);
+            expect(mocks.serverCommands.allPurges).toHaveBeenCalledTimes(1);
+            expect(PurgedMarkers.getPurgeCount(31)).toBe(1);
+
+            // E.g. the library was loaded again after Plex deleted another marker, and the purged marker
+            // of episode 31 was restored by a different client.
+            mocks.serverCommands.allPurges.mockResolvedValueOnce(tvPurgeSection([tvAction(100), tvAction(102)]));
+            PurgedMarkers.invalidateSection(1);
+            await PurgedMarkers.findPurgedMarkers(true /*dryRun*/);
+            expect(mocks.serverCommands.allPurges).toHaveBeenCalledTimes(2);
+            expect(PurgedMarkers.getSectionPurgeCount(1)).toBe(2);
+            expect(PurgedMarkers.getPurgeCount(30)).toBe(2);
+            expect(PurgedMarkers.getPurgeCount(31)).toBe(0);
+            expect(PurgedMarkers.getPurgeCount(10)).toBe(2);
+        });
+
+        it('replaces purges found when opening a show with the ones from all_purges', async () => {
+            mocks.serverCommands.purgeCheck.mockResolvedValueOnce([tvAction(100)]);
+            await PurgedMarkers.getPurgedShowMarkers(10);
+            expect(PurgedMarkers.getPurgeCount(10)).toBe(1);
+
+            // E.g. the marker was restored by a different client, and Plex deleted a different one.
+            mocks.serverCommands.allPurges.mockResolvedValueOnce(tvPurgeSection([tvAction(101, { episodeId : 31 })]));
+            await PurgedMarkers.findPurgedMarkers(true /*dryRun*/);
+            expect(PurgedMarkers.getSectionPurgeCount(1)).toBe(1);
+            expect(PurgedMarkers.getPurgeCount(10)).toBe(1);
+            expect(PurgedMarkers.getPurgeCount(30)).toBe(0);
+            expect(PurgedMarkers.getPurgeCount(31)).toBe(1);
+
+            // The section's purges are complete, so opening the show again doesn't need to ask the server.
+            await PurgedMarkers.getPurgedShowMarkers(10);
+            expect(mocks.serverCommands.purgeCheck).toHaveBeenCalledTimes(1);
         });
     });
 

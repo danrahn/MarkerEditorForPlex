@@ -265,6 +265,10 @@ class PlexUIManager {
         ClientSettings.setLastSection(section);
         this.#searchContainer.classList.remove('hidden');
 
+        // The server looked for changes Plex made to this library when we loaded it, so ask for its latest purges
+        // instead of using the ones we got the last time this library was loaded.
+        PurgedMarkers.invalidateSection(section);
+
         if (ClientSettings.showExtendedMarkerInfo()) {
             // In this case, we should have pre-built our purge cache, so grab everything now so that
             // we don't have to 'Find Purged Markers' to hydrate the warning icons at the movie/show/season/episode level

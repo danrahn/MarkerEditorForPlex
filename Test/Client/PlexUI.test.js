@@ -45,7 +45,7 @@ async function loadPlexUIModule() {
         default : { show : vi.fn() },
     }));
     vi.doMock('../../Client/Script/PurgedMarkerManager.js', () => ({
-        PurgedMarkers : { findPurgedMarkers : vi.fn() },
+        PurgedMarkers : { findPurgedMarkers : vi.fn(), invalidateSection : vi.fn() },
     }));
     vi.doMock('../../Client/Script/FilterDialog.js', () => ({
         FilterSettings : {
@@ -385,6 +385,25 @@ describe('PlexUI overlapping library changes', () => {
         expect(clientState.search).toHaveBeenCalledTimes(1);
         expect(container().classList.contains('hidden')).toBe(true);
         expect(clientSettings.setLastSection).toHaveBeenCalledTimes(1);
+    });
+
+    it('asks for fresh purges every time a library is loaded', async () => {
+        const purges = (await import('../../Client/Script/PurgedMarkerManager.js')).PurgedMarkers;
+        selectLibrary(1);
+        selectLibrary(2);
+        await vi.advanceTimersByTimeAsync(0);
+        expect(purges.invalidateSection.mock.calls).toEqual([[2]]);
+
+        // Libraries that were replaced by another one before they finished loading are ignored.
+        finishLoad[1]();
+        await vi.advanceTimersByTimeAsync(0);
+        expect(purges.invalidateSection.mock.calls).toEqual([[2]]);
+
+        // Going back to a library should look for changes again.
+        selectLibrary(-1);
+        selectLibrary(2);
+        await vi.advanceTimersByTimeAsync(0);
+        expect(purges.invalidateSection.mock.calls).toEqual([[2], [2]]);
     });
 });
 
