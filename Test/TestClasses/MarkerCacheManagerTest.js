@@ -47,6 +47,7 @@ export default class MarkerCacheManagerTest extends TestBase {
             this.newMovieSectionStatsTest,
             this.newTVSectionStatsTest,
             this.sectionOnlySyncedAfterChangesTest,
+            this.markersChangedByPlexAreFoundTest,
             this.nukeSectionRemovesAllMatchingMarkers,
             this.reinitializeRebuildsFromDatabase,
             this.cacheBuildFailureFallsBack,
@@ -572,6 +573,55 @@ export default class MarkerCacheManagerTest extends TestBase {
         } finally {
             this.testDb.run('UPDATE metadata_items SET parent_id=? WHERE id=?;', [show.Season1.Id, moved]);
         }
+    }
+
+    /**
+     * Markers Plex deletes or edits should be found the next time the library is used, even though that doesn't change
+     * the newest marker id, and the library's change id should only be updated when something actually changed. */
+    async markersChangedByPlexAreFoundTest() {
+        const episode = TestBase.DefaultMetadata.Show3.Season1.Episode2;
+        const before = await this.#getStats(1);
+        let expectedSyncs = MarkerCache.fullSyncCount();
+        let lastChange = MarkerCache.sectionChangeId(1);
+        const moviesChange = MarkerCache.sectionChangeId(2);
+        const verifyChanges = (syncs, changed, step) => {
+            expectedSyncs += syncs;
+            const actualSyncs = MarkerCache.fullSyncCount();
+            TestHelpers.verify(actualSyncs === expectedSyncs, `Expected ${expectedSyncs} full syncs ${step}, found ${actualSyncs}.`);
+            const changeId = MarkerCache.sectionChangeId(1);
+            TestHelpers.verify((changeId !== lastChange) === changed,
+                `Expected the TV library to ${changed ? '' : 'not '}be marked as changed ${step}.`);
+            lastChange = changeId;
+        };
+
+        await this.send(PostCommands.GetLibrary, { id : 1 });
+        await this.send(PostCommands.AllPurges, { sectionId : 1 });
+        verifyChanges(0, false, 'without any changes');
+
+        // Our own changes aren't changes made by someone else.
+        const marker = await this.addMarker(TestBase.DefaultMetadata.Show1.Season1.Episode1.Id, 1000, 5000);
+        await this.send(PostCommands.DeleteMarker, { id : marker.id });
+        await this.#getStats(1);
+        verifyChanges(0, false, 'after changing markers ourselves');
+
+        // Neither of these changes the newest marker id.
+        this.testDb.run('DELETE FROM taggings WHERE id=?;', [episode.Marker1.Id]);
+        this.testDb.run('UPDATE taggings SET time_offset=?, end_time_offset=? WHERE id=?;', [301000, 346000, episode.Marker2.Id]);
+        this.#verifyStats('section after Plex deleted a marker', await this.#getStats(1), before.totalItems(), before.totalMarkers() - 1);
+        verifyChanges(1, true, 'after Plex deleted and edited markers');
+        TestHelpers.verify(!MarkerCache.markerExists(episode.Marker1.Id),
+            `Expected marker ${episode.Marker1.Id} to be removed from the cache after Plex deleted it.`);
+        const existing = MarkerCache.existingMarkerMapFromDeletes([{
+            parent_id : episode.Id, season_id : TestBase.DefaultMetadata.Show3.Season1.Id, show_id : TestBase.DefaultMetadata.Show3.Id,
+            section_id : 1 }]);
+        const timings = existing[TestBase.DefaultMetadata.Show3.Id]?.[TestBase.DefaultMetadata.Show3.Season1.Id]?.[episode.Id];
+        TestHelpers.verify(timings?.[301000]?.[346000] === episode.Marker2.Id && !timings?.[episode.Marker2.Start],
+            `Expected the cache to have the timings Plex set for marker ${episode.Marker2.Id}, found ${JSON.stringify(timings)}.`);
+
+        await this.send(PostCommands.GetLibrary, { id : 1 });
+        await this.send(PostCommands.AllPurges, { sectionId : 1 });
+        verifyChanges(0, false, 'after the changes were found');
+        TestHelpers.verify(MarkerCache.sectionChangeId(2) === moviesChange, `Expected the movie library to not be marked as changed.`);
     }
 
     /**

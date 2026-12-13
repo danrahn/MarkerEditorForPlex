@@ -26,6 +26,9 @@ function purgeCheck(metadataId) {
  * Find all purged markers for the given library section.
  * @param {number} sectionId The library section */
 function allPurges(sectionId) {
+    // Plex might have deleted markers (or added deleted ones back) since we last looked at the library. The client
+    // doesn't load a library again when switching back to it, so we can't rely on that having looked for changes.
+    MarkerCache?.syncSection(sectionId);
     return BackupManager.purgesForSection(sectionId);
 }
 

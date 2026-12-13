@@ -61,6 +61,9 @@ class PurgeTest extends TestBase {
             this.restorePurgesOfMovedEpisodeTest,
             this.readdedMarkerOfMovedShowTest,
             this.readdedMarkerOfMovedEpisodeTest,
+            this.plexDeletedMarkerFoundWithoutRestartTest,
+            this.plexReaddedMarkerFoundWithoutRestartTest,
+            this.plexRestoredMarkerNoLongerPurgedTest,
         ];
     }
 
@@ -697,6 +700,78 @@ class PurgeTest extends TestBase {
         await this.send(PostCommands.ServerReload);
 
         await this.#verifyNoPurges(1 /*sectionId*/, episode.Id);
+    }
+
+    /**
+     * Markers Plex deletes while we're running should be reported as purged the next time the library is used, without
+     * restarting, whether or not it's the newest marker. */
+    async plexDeletedMarkerFoundWithoutRestartTest() {
+        const show = TestBase.DefaultMetadata.Show1;
+        const episode = show.Season1.Episode1;
+        const older = await this.addMarker(episode.Id, 10000, 20000);
+        const newer = await this.addMarker(episode.Id, 30000, 40000, 'credits');
+        await this.#verifyNoPurges(1 /*sectionId*/);
+
+        // Loading the library looks for changes made by Plex.
+        this.testDb.run('DELETE FROM taggings WHERE id=?;', [newer.id]);
+        await this.send(PostCommands.GetLibrary, { id : 1 });
+        let purges = (await this.send(PostCommands.AllPurges, { sectionId : 1 }))[show.Id]?.[show.Season1.Id]?.[episode.Id];
+        this.#verifyPurgedAction(purges?.[newer.id], newer.id, episode.Id, 1, 'credits', 30000, 40000, false);
+        TestHelpers.verify(Object.keys(purges).length === 1, `Expected 1 purged marker, found ${JSON.stringify(purges)}.`);
+
+        // Deleting an older marker doesn't change the newest marker id. The library doesn't have to be loaded again,
+        // since the client doesn't do that when switching back to a library.
+        this.testDb.run('DELETE FROM taggings WHERE id=?;', [older.id]);
+        purges = (await this.send(PostCommands.AllPurges, { sectionId : 1 }))[show.Id]?.[show.Season1.Id]?.[episode.Id];
+        this.#verifyPurgedAction(purges?.[older.id], older.id, episode.Id, 1, 'intro', 10000, 20000, false);
+        this.#verifyPurgedAction(purges?.[newer.id], newer.id, episode.Id, 1, 'credits', 30000, 40000, false);
+        TestHelpers.verify(!MarkerCache.markerExists(older.id) && !MarkerCache.markerExists(newer.id),
+            `Expected markers deleted by Plex to be removed from the marker cache.`);
+    }
+
+    /**
+     * A marker Plex adds back after the user deleted it should be reported the next time the library is used,
+     * without restarting. */
+    async plexReaddedMarkerFoundWithoutRestartTest() {
+        const episode = TestBase.DefaultMetadata.Show1.Season1.Episode1;
+        const addPlexMarker = () => {
+            this.testDb.run(`
+                INSERT INTO taggings
+                    (metadata_item_id, tag_id, "index", text, time_offset, end_time_offset, created_at, extra_data)
+                SELECT ?, tag_id, 0, text, 8000, 24000, created_at, extra_data FROM taggings WHERE id=?;`,
+            [episode.Id, TestBase.DefaultMetadata.Show1.Season1.Episode2.Marker1.Id]);
+            return this.testDb.get('SELECT MAX(id) AS id FROM taggings;').id;
+        };
+
+        const oldId = addPlexMarker();
+        await this.send(PostCommands.GetLibrary, { id : 1 });
+        TestHelpers.checkError(await this.send(PostCommands.DeleteMarker, { id : oldId }));
+        await this.#verifyNoPurges(1 /*sectionId*/);
+
+        const newId = addPlexMarker();
+        await this.#verifyReadded(episode.Id, oldId, newId);
+    }
+
+    /**
+     * A purged marker that comes back (e.g. a database restored from a backup) should no longer be reported. */
+    async plexRestoredMarkerNoLongerPurgedTest() {
+        const show = TestBase.DefaultMetadata.Show1;
+        const episode = show.Season1.Episode1;
+        const marker = await this.addMarker(episode.Id, 10000, 20000);
+        await this.addMarker(episode.Id, 30000, 40000);
+        const row = this.testDb.get('SELECT * FROM taggings WHERE id=?;', [marker.id]);
+        this.testDb.run('DELETE FROM taggings WHERE id=?;', [marker.id]);
+        const purges = await this.send(PostCommands.AllPurges, { sectionId : 1 });
+        TestHelpers.verify(purges[show.Id]?.[show.Season1.Id]?.[episode.Id]?.[marker.id],
+            `Expected marker ${marker.id} to be purged, found ${JSON.stringify(purges)}.`);
+
+        this.testDb.run(`
+            INSERT INTO taggings (id, metadata_item_id, tag_id, "index", text, time_offset, end_time_offset, created_at, extra_data)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?);`,
+        [row.id, row.metadata_item_id, row.tag_id, row.index, row.text,
+            row.time_offset, row.end_time_offset, row.created_at, row.extra_data]);
+        await this.#verifyNoPurges(1 /*sectionId*/, episode.Id);
+        TestHelpers.verify(MarkerCache.markerExists(marker.id), `Expected marker ${marker.id} to be cached again.`);
     }
 
     /**

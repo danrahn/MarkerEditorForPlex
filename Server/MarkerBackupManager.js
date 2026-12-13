@@ -355,6 +355,11 @@ class MarkerBackupManager {
 
     /** @type {PurgeMap} */
     #purgeCache = null;
+    /** The marker cache's lastChangeId() when we last looked for purges in all sections. */
+    #purgesBuiltAt = 0;
+    /** The marker cache's sectionChangeId() when we last looked for purges in a single section.
+     * @type {Map<number, number>} */
+    #sectionPurgesBuiltAt = new Map();
     /** @type {{[sectionId: number]: number}} */
     #sectionTypes = {};
 
@@ -1246,7 +1251,6 @@ ORDER BY id DESC;`;
      * whether they exist in the Plex database.
      * @returns {void} */
     buildAllPurges() {
-        const incompleteDetachedActionIds = this.#incompleteDetachedActionIdSet();
         const allActionsQuery = this.#allActionsQuery();
 
         /** @type {MarkerAction[]} */
@@ -1256,6 +1260,76 @@ ORDER BY id DESC;`;
         if (this.#verifySectionIds(actions)) {
             return this.buildAllPurges();
         }
+
+        // We're about to check every section against the current state of the marker cache.
+        this.#purgesBuiltAt = MarkerCache.lastChangeId();
+        this.#sectionPurgesBuiltAt.clear();
+        const readded = this.#findPurges(actions);
+
+        // If no purged markers were found, initialize an empty cache to indicate that.
+        this.#purgeCache ??= {};
+
+        const purgeCount = this.purgeCount();
+        if (purgeCount > 0) {
+            Log.warn(`Found ${purgeCount} purged markers to be addressed (${readded.size} readded).`);
+        } else {
+            Log.info(`Looked for purged markers and didn't find any`);
+        }
+    }
+
+    /**
+     * Look for purged markers in the given section again if the marker cache found that items or markers in it changed
+     * since we last looked, e.g. because Plex deleted a marker we know about, or added back a marker that was deleted.
+     * The marker cache only looks for changes when a section is used, and only reads the section when something
+     * looks like it changed, so this doesn't touch the Plex database if nothing changed.
+     * @param {number} sectionId */
+    #refreshSectionPurges(sectionId) {
+        if (!this.#purgeCache || !MarkerCache) {
+            return;
+        }
+
+        const changeId = MarkerCache.sectionChangeId(sectionId);
+        if (changeId <= (this.#sectionPurgesBuiltAt.get(sectionId) ?? this.#purgesBuiltAt) || !this.#ensureSection(sectionId)) {
+            return;
+        }
+
+        const start = performance.now();
+        const previous = this.#purgeCache[sectionId];
+        /** @type {Set<MarkerAction>} */
+        let readded;
+        try {
+            /** @type {MarkerAction[]} */
+            const actions = this.#actions.all(`
+SELECT *, MAX(id) FROM actions
+WHERE section_uuid=? AND restored_id IS NULL
+GROUP BY marker_id
+ORDER BY id DESC;`, [this.#uuids[sectionId]]);
+
+            delete this.#purgeCache[sectionId];
+            readded = this.#findPurges(actions);
+        } catch (err) {
+            // Keep the purges we already had instead of a partial list, and try again next time.
+            Log.error(err.message, `Unable to look for purged markers in section ${sectionId}`);
+            if (previous) {
+                this.#purgeCache[sectionId] = previous;
+            } else {
+                delete this.#purgeCache[sectionId];
+            }
+
+            return;
+        }
+
+        this.#sectionPurgesBuiltAt.set(sectionId, changeId);
+        Log.verbose(`Section ${sectionId} changed, found ${this.#purgedActionsInSection(sectionId).length} purged markers ` +
+            `(${readded.size} readded) in ${(performance.now() - start).toFixed(1)}ms`);
+    }
+
+    /**
+     * Add markers that the given latest action of each marker says should exist, but don't, to the purge cache.
+     * @param {MarkerAction[]} actions
+     * @returns {Set<MarkerAction>} The deleted markers that were added back. */
+    #findPurges(actions) {
+        const incompleteDetachedActionIds = this.#incompleteDetachedActionIdSet();
 
         /** @type {{ [sectionId: number]: number[] }} */
         const disconnected = {};
@@ -1322,15 +1396,7 @@ ORDER BY id DESC;`;
             this.ignorePurgedMarkers(markerIds, [] /*readdedIds*/, parseInt(sectionId));
         }
 
-        // If no purged markers were found, initialize an empty cache to indicate that.
-        this.#purgeCache ??= {};
-
-        const purgeCount = this.purgeCount();
-        if (purgeCount > 0) {
-            Log.warn(`Found ${purgeCount} purged markers to be addressed (${readded.size} readded).`);
-        } else {
-            Log.info(`Looked for purged markers and didn't find any`);
-        }
+        return readded;
     }
 
     /**
@@ -1484,6 +1550,7 @@ ORDER BY id DESC;`;
      * @returns {PurgeMovieSection|PurgeShowSection} Tree of purged `MarkerAction`s.
      * @throws {ServerError} If the cache is not initialized or the section does not exist. */
     purgesForSection(sectionId) {
+        this.#refreshSectionPurges(sectionId);
         return this.#purgesForSectionInternal(sectionId, true /*populateData*/);
     }
 
