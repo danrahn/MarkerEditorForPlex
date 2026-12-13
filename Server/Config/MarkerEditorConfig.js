@@ -453,7 +453,7 @@ class MarkerEditorConfig extends ConfigBase {
                 // Default value used. If previous JSON had the value, overwrite it, otherwise
                 // leave it out of the config.
                 const jsonSetting = flatToRaw(settingKey, newJson, false /*create*/)?.[mapNameToRaw(settingKey)];
-                if (jsonSetting) {
+                if (jsonSetting !== undefined) { // Explicit check, since false/0/'' still need to be reset.
                     setVal(settingKey, setting, newJson);
                 }
             }

@@ -28,6 +28,7 @@ export default class ConfigTest extends TestBase {
             this.validateEmptyConfig,
             this.getConfigReflectsCurrentSettings,
             this.setConfigAppliesAutoOpenWithoutRestart,
+            this.setConfigResetsFalsySettingToDefault,
             this.setConfigReloadsForExtendedStats,
             this.testPort,
             this.testHostPort,
@@ -159,6 +160,35 @@ export default class ConfigTest extends TestBase {
         const raw = this.#readRawConfig();
         TestHelpers.verify(raw.features?.autoOpen === true,
             `Expected config file features.autoOpen=true, found ${raw.features?.autoOpen}.`);
+    }
+
+    /**
+     * Ensure resetting a setting to its default is saved and applied even if the old value is falsy. */
+    async setConfigResetsFalsySettingToDefault() {
+        // Load the explicit false value from disk, since that's what the reset is compared against.
+        const rawConfig = this.#readRawConfig();
+        rawConfig.features = { ...rawConfig.features, autoOpen : false };
+        fs.writeFileSync(TestBase.testConfig, JSON.stringify(rawConfig));
+        await this.suspend();
+        await this.resume();
+
+        const config = await this.#getConfig();
+        TestHelpers.verify(config.autoOpen.value === false && config.autoOpen.defaultValue === true,
+            `Expected autoOpen.value=false with a default of true, found ${JSON.stringify(config.autoOpen)}.`);
+
+        config.autoOpen.value = null;
+        const result = await this.#setConfig(config);
+        this.#verifySetConfigResponse(result, ServerConfigState.Valid, 'autoOpen reset to default');
+        TestHelpers.verify(Config.autoOpen() === true,
+            `Expected autoOpen to be reset to its default of true, found ${Config.autoOpen()}.`);
+
+        const raw = this.#readRawConfig();
+        TestHelpers.verify(raw.features?.autoOpen === true,
+            `Expected config file features.autoOpen=true after resetting to default, found ${raw.features?.autoOpen}.`);
+
+        const updated = await this.#getConfig();
+        TestHelpers.verify(updated.autoOpen.value === true,
+            `Expected autoOpen.value=true after resetting to default, found ${updated.autoOpen.value}.`);
     }
 
     /**
