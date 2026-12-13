@@ -823,7 +823,8 @@ class PurgeTable {
             return title;
         }
 
-        const icon = getSvgIcon(Icons.Warn, ThemeColors.Orange, { width : '1em', height : '1em' });
+        // Set the tooltip on a wrapper, since getSvgIcon may return a placeholder that's replaced later.
+        const icon = $span(getSvgIcon(Icons.Warn, ThemeColors.Orange, { width : '1em', height : '1em' }));
         Tooltip.setTooltip(icon, $append($span(),
             $text('Some markers below are from an unrecoverable '),
             $span('Detached Mode', { class : 'incompleteDetachedTag' }),

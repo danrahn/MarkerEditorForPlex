@@ -173,6 +173,7 @@ async function showSingleEpisodeRow(action) {
 
 const $$ = (selector, parent=document) => parent.querySelector(selector);
 const isHidden = (ele) => ele.classList.contains('hidden');
+const firstArg = ([arg]) => arg;
 
 /** Let already-settled request promises run their continuations. */
 const flushPromises = () => new Promise(resolve => { setTimeout(resolve, 0); });
@@ -438,6 +439,24 @@ describe('PurgedMarkerManager', () => {
             $$('#purge_all .restoreButton').click();
             expect(mocks.serverCommands.restorePurge).toHaveBeenCalledOnce();
             expect(restoredIds(mocks.serverCommands.restorePurge.mock.calls[0])).toEqual([100, 101, 200, 201]);
+        });
+    });
+
+    describe('detached warning', () => {
+        it('puts the warning tooltip on a wrapper instead of the SVG icon, which may be a placeholder', async () => {
+            const action = tvAction(100);
+            action.incompleteDetached = true;
+            await showSingleEpisodeRow(action);
+
+            const icon = $$('svg[data-icon="warn"]');
+            expect(icon).not.toBeNull();
+
+            // getSvgIcon may return a placeholder that's later replaced, dropping any listeners attached to it.
+            const setTooltip = (await import('../../Client/Script/Tooltip.js')).default.setTooltip;
+            const targets = setTooltip.mock.calls.map(firstArg);
+            expect(targets).not.toContain(icon);
+            expect(targets).toContain(icon.parentElement);
+            expect(icon.parentElement.tagName).toBe('SPAN');
         });
     });
 });
