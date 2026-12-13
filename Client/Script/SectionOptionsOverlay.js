@@ -101,12 +101,20 @@ class SectionOptionsOverlay {
     }
 
     /**
-     * Attempt to export this section's markers (or the entire server). */
-    #exportConfirmed() {
+     * Attempt to export this section's markers (or the entire server).
+     * @param {MouseEvent} _e
+     * @param {HTMLElement} button The export button. */
+    #exportConfirmed(_e, button) {
         const exportAll = $('#exportAll').checked;
         try {
             window.open(`export/${exportAll ? -1 : PlexClientState.activeSection() }`);
-            setTimeout(Overlay.dismiss, 1000);
+
+            // Only dismiss if the export overlay is still showing, not something the user opened in the meantime.
+            setTimeout(() => {
+                if (button.isConnected && Overlay.showing()) {
+                    Overlay.dismiss();
+                }
+            }, 1000);
         } catch (err) {
             errorResponseOverlay('Failed to export library markers.', err);
         }
@@ -149,8 +157,10 @@ class SectionOptionsOverlay {
     }
 
     /**
-     * Upload the attached file and attempt to import all markers it contains. */
-    async #importConfirmed() {
+     * Upload the attached file and attempt to import all markers it contains.
+     * @param {MouseEvent} _e
+     * @param {HTMLElement} button The import button. */
+    async #importConfirmed(_e, button) {
         /** @type {HTMLInputElement} */
         const fileNode = $('#databaseFile');
         const files = fileNode.files;
@@ -170,6 +180,9 @@ class SectionOptionsOverlay {
         }
 
         Log.info(file.name, `Uploading File`);
+
+        // Don't allow additional imports while this one is in progress.
+        button.classList.add('disabled');
         try {
             const result = await ServerCommands.importDatabase(
                 file,
@@ -189,6 +202,7 @@ class SectionOptionsOverlay {
                 false /*dismissible*/);
             Overlay.setFocusBackElement(this.#focusBack);
         } catch (err) {
+            button.classList.remove('disabled');
             errorResponseOverlay('Failed to upload and apply markers', err);
         }
     }
@@ -238,8 +252,10 @@ class SectionOptionsOverlay {
     }
 
     /**
-     * Verify the user actually wants to delete markers, and try to do it. */
-    async #deleteAllConfirmed() {
+     * Verify the user actually wants to delete markers, and try to do it.
+     * @param {MouseEvent} _e
+     * @param {HTMLElement} button The delete button. */
+    async #deleteAllConfirmed(_e, button) {
         const text = $('#confirmDeleteAllText').value;
         if (text !== 'DELETE') {
             this.#flashInput($('#confirmDeleteAllText'));
@@ -248,6 +264,9 @@ class SectionOptionsOverlay {
 
         Log.warn(`Attempting to delete markers for an entire section.`);
         const deleteType = parseInt($('#deleteAllTypeSelect').value);
+
+        // Don't allow additional deletes while this one is in progress.
+        button.classList.add('disabled');
         try {
             const result = await ServerCommands.sectionDelete(PlexClientState.activeSection(), deleteType);
             await Overlay.show(
@@ -260,6 +279,7 @@ class SectionOptionsOverlay {
                 false /*dismissible*/);
             Overlay.setFocusBackElement(this.#focusBack);
         } catch (err) {
+            button.classList.remove('disabled');
             errorResponseOverlay('Failed to delete section markers.', err);
         }
     }
