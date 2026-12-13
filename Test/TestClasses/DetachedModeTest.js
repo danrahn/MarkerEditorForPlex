@@ -7,7 +7,7 @@ import TestHelpers from '../TestHelpers.js';
 
 import { ConsoleLog } from '../../Shared/ConsoleLog.js';
 
-import { DetachedConflictResolution, MarkerConflictResolution } from '../../Shared/PlexTypes.js';
+import { BulkMarkerResolveType, DetachedConflictResolution, MarkerConflictResolution } from '../../Shared/PlexTypes.js';
 import { DetachedSession, DetachedSessionManager } from '../../Server/DetachedSession.js';
 import { GetServerState, ServerState } from '../../Server/ServerState.js';
 import { ServerEvents, waitForServerEvent } from '../../Server/ServerEvents.js';
@@ -67,6 +67,7 @@ class DetachedModeTest extends TestBase {
             this.detachedCommitPersistsForkChanges,
             this.detachedBulkAddStagesToForkNotLive,
             this.detachedBulkDeleteStagesToForkNotLive,
+            this.detachedResolvedAddAndEditStageToForkTest,
             this.detachedImportDuringSessionStagesToFork,
             this.detachedCommitInvolvingTwoSectionsTest,
             this.detachedPurgeCheckIsolatedFromForkChangesTest,
@@ -982,6 +983,53 @@ INSERT INTO actions (
         const preview = await this.#getPreview();
         TestHelpers.verify(preview.touchedParentIds.length >= 3,
             `Expected at least 3 touched parent ids from bulk add (one per episode), found ${preview.touchedParentIds.length}.`);
+    }
+
+    /**
+     * Adding/editing a single marker that merges or overwrites other markers should be staged in the fork,
+     * and committing should apply the same changes to the live database. */
+    async detachedResolvedAddAndEditStageToForkTest() {
+        const episode = TestBase.DefaultMetadata.Show3.Season1.Episode2;
+        const original = this.#liveMarkers(episode.Id);
+        await this.#startSession();
+
+        // Editing the intro to overlap the first credits marker merges them, keeping the intro.
+        const merged = await this.send(PostCommands.EditMarker, {
+            id : episode.Marker1.Id, start : 20000, end : 305000, type : 'intro', final : 0, resolveType : BulkMarkerResolveType.Merge });
+        TestHelpers.verify(!merged.isAdd && merged.marker.id === episode.Marker1.Id && merged.marker.end === 345000
+            && merged.deletedMarkers.length === 1 && merged.deletedMarkers[0].id === episode.Marker2.Id,
+        `Expected the intro to absorb the first credits marker, found ${JSON.stringify(merged)}.`);
+
+        // Adding a commercial over the final credits overwrites them.
+        const added = await this.send(PostCommands.AddMarker, {
+            metadataId : episode.Id, start : 365000, end : 380000, type : 'commercial', final : 0,
+            resolveType : BulkMarkerResolveType.Overwrite });
+        TestHelpers.verify(added.isAdd && added.deletedMarkers.length === 1 && added.deletedMarkers[0].id === episode.Marker3.Id,
+            `Expected the commercial to overwrite the final credits, found ${JSON.stringify(added)}.`);
+
+        // Nothing changed in the live database, but the fork has the new markers.
+        TestHelpers.verify(JSON.stringify(this.#liveMarkers(episode.Id)) === JSON.stringify(original),
+            `Expected live markers to be unchanged while detached, found ${JSON.stringify(this.#liveMarkers(episode.Id))}.`);
+        const forkMarkers = (await this.send(PostCommands.Query, { keys : episode.Id }))[episode.Id]
+            .map(m => [m.markerType, m.start, m.end]);
+        TestHelpers.verify(JSON.stringify(forkMarkers) === JSON.stringify([['intro', 20000, 345000], ['commercial', 365000, 380000]]),
+            `Expected the fork to have the resolved markers, found ${JSON.stringify(forkMarkers)}.`);
+
+        const pending = this.#pendingRows(await this.#getPreview()).map(row => `${row.operation}:${row.markerId}`).sort();
+        const expectedPending = [
+            `add:${added.marker.id}`, `delete:${episode.Marker2.Id}`, `delete:${episode.Marker3.Id}`, `edit:${episode.Marker1.Id}`];
+        TestHelpers.verify(JSON.stringify(pending) === JSON.stringify(expectedPending),
+            `Expected pending changes ${JSON.stringify(expectedPending)}, found ${JSON.stringify(pending)}.`);
+
+        const result = await this.#previewAndCommit();
+        TestHelpers.verify(
+            result.conflicts === 0 && result.updatedMarkers === 1 && result.insertedMarkers === 1 && result.deletedMarkers === 2,
+            `Expected a commit with one update, one insert, and two deletes, found ${JSON.stringify(result)}.`);
+        const live = this.#liveMarkers(episode.Id).map(m => [m.text, m.start, m.end]);
+        TestHelpers.verify(JSON.stringify(live) === JSON.stringify([['intro', 20000, 345000], ['commercial', 365000, 380000]]),
+            `Expected the committed markers in the live database, found ${JSON.stringify(live)}.`);
+        TestHelpers.verify(this.#liveMarkers(episode.Id)[0].id === episode.Marker1.Id, `Expected the merged intro to keep its id.`);
+        await this.#verifyNoPurges(episode.Id);
     }
 
     /**

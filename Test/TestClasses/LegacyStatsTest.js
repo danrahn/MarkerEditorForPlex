@@ -32,6 +32,7 @@ class LegacyStatsTest extends TestBase {
             this.redeleteRejectedWithoutPurgeCacheTest,
             this.addDeleteCreditsUpdatesStatsTest,
             this.editTypeUpdatesStatsTest,
+            this.resolvedAddAndEditUpdateStatsTest,
             this.importUpdatesStatsTest,
             this.partialImportUpdatesStatsTest,
         ];
@@ -178,6 +179,20 @@ class LegacyStatsTest extends TestBase {
         const marker = await this.addMarker(episode.Id, 100000, 110000);
         const before = await this.send(PostCommands.GetStats, { id : 1 });
         await this.send(PostCommands.EditMarker, { id : marker.id, type : 'credits', start : 100000, end : 110000, final : 0 });
+        await this.#verifyCachedStatsChanged(1, before);
+    }
+
+    /**
+     * Adding/editing a marker that merges or overwrites other markers should update the cached stats. */
+    async resolvedAddAndEditUpdateStatsTest() {
+        const episode = TestBase.DefaultMetadata.Show3.Season1.Episode2;
+        let before = await this.send(PostCommands.GetStats, { id : 1 });
+        await this.send(PostCommands.EditMarker, {
+            id : episode.Marker1.Id, type : 'intro', start : 15000, end : 305000, final : 0, resolveType : BulkMarkerResolveType.Merge });
+        before = await this.#verifyCachedStatsChanged(1, before);
+        await this.send(PostCommands.AddMarker, {
+            metadataId : episode.Id, type : 'intro', start : 350000, end : 365000, final : 0,
+            resolveType : BulkMarkerResolveType.Overwrite });
         await this.#verifyCachedStatsChanged(1, before);
     }
 

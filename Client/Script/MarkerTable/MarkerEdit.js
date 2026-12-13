@@ -12,7 +12,7 @@ import { errorResponseOverlay } from '../ErrorHandling.js';
 import Icons from '../Icons.js';
 import { MarkerAddStickySettings } from 'StickySettings';
 import { MarkerData } from '/Shared/PlexTypes.js';
-import Overlay from '../Overlay.js';
+import { resolveMarkerOverlap } from './MarkerOverlapDialog.js';
 import { ServerCommands } from '../Commands.js';
 import { ThemeColors } from '../ThemeColors.js';
 import { TimeInput } from '../TimeInput.js';
@@ -21,6 +21,7 @@ import Tooltip from '../Tooltip.js';
 
 /** @typedef {!import('/Shared/PlexTypes').ChapterData} ChapterData */
 /** @typedef {!import('/Shared/PlexTypes').SerializedMarkerData} SerializedMarkerData */
+/** @typedef {!import('/Shared/PlexTypes').SerializedMarkerResolveResult} SerializedMarkerResolveResult */
 /** @typedef {!import('../ClientDataExtensions').MediaItemWithMarkerTable} MediaItemWithMarkerTable */
 /** @typedef {!import('./MarkerTableRow').MarkerRow} MarkerRow */
 /** @typedef {!import('../TimeExpression').ParseState} ParseState */
@@ -357,7 +358,7 @@ class MarkerEdit {
      * On success, make the temporary row permanent and rearrange the markers based on their start time.
      * @param {Event} event */
     async #onMarkerAddConfirm(event) {
-        const { markerType, startTime, endTime, final, valid } = this.#getCurrentValues(event);
+        const { markerType, startTime, endTime, markerId, final, valid } = this.#getCurrentValues();
         if (!valid) {
             return;
         }
@@ -366,15 +367,27 @@ class MarkerEdit {
         const mediaItem = this.markerRow.baseItemRow().mediaItem();
         const metadataId = mediaItem.metadataId;
         this.#committing = true;
+
+        // Don't wait unless there's overlap, so the request goes out immediately otherwise.
+        const overlapDialog = this.#overlapDialog(markerId, startTime, endTime, event);
+        const resolveType = overlapDialog ? await overlapDialog : undefined;
+        if (resolveType === null) {
+            this.#committing = false; // The user wants to keep editing.
+            return;
+        }
+
         try {
-            const rawMarkerData = await ServerCommands.add(markerType, metadataId, startTime, endTime, +final);
-            const newMarker = new MarkerData().setFromJson(rawMarkerData);
+            const response = await ServerCommands.add(markerType, metadataId, startTime, endTime, +final, resolveType);
 
             // We're going to delete this row, and in mobile layout there's a good chance
             // we're showing (or are going to show) the 'Confirm Add' tooltip after this
             // row is already gone, resulting in a ghost tooltip.
             Tooltip.dismiss();
-            mediaItem.markerTable().addMarker(newMarker, this.markerRow.row());
+            if (resolveType === undefined) {
+                mediaItem.markerTable().addMarker(new MarkerData().setFromJson(response), this.markerRow.row());
+            } else {
+                this.#applyResolveResult(response);
+            }
         } catch (err) {
             this.#committing = false; // The row is still editable, let the user try again.
             errorResponseOverlay('Sorry, something went wrong trying to add the marker. Please try again later.', err);
@@ -393,21 +406,35 @@ class MarkerEdit {
     /** Commits a marker edit, assuming it passes marker validation.
      * @param {Event} event */
     async #onMarkerEditConfirm(event) {
-        const { markerType, startTime, endTime, markerId, final, valid } = this.#getCurrentValues(event);
+        const { markerType, startTime, endTime, markerId, final, valid } = this.#getCurrentValues();
         if (!valid) {
             return;
         }
 
         this.#committing = true;
         const session = this.#session;
+
+        // Don't wait unless there's overlap, so the request goes out immediately otherwise.
+        const overlapDialog = this.#overlapDialog(markerId, startTime, endTime, event);
+        const resolveType = overlapDialog ? await overlapDialog : undefined;
+        if (resolveType === null) {
+            this.#committing = false; // The user wants to keep editing.
+            return;
+        }
+
         try {
-            const rawMarkerData = await ServerCommands.edit(markerType, markerId, startTime, endTime, +final);
-            const editedMarker = new MarkerData().setFromJson(rawMarkerData);
+            const response = await ServerCommands.edit(markerType, markerId, startTime, endTime, +final, resolveType);
 
             // The user may have canceled this session while the request was in flight. If the row has already
             // been reset, it has to be reset again to show the new values. If a new session has started, leave it
             // alone, since the row will show the new values once that session ends.
-            this.markerRow.baseItemRow().baseItem().markerTable().editMarker(editedMarker, !this.editing /*forceReset*/);
+            if (resolveType === undefined) {
+                const editedMarker = new MarkerData().setFromJson(response);
+                this.markerRow.baseItemRow().baseItem().markerTable().editMarker(editedMarker, !this.editing /*forceReset*/);
+            } else {
+                this.#applyResolveResult(response);
+            }
+
             if (session === this.#session) {
                 this.resetAfterEdit();
             }
@@ -421,9 +448,51 @@ class MarkerEdit {
     }
 
     /**
-     * Get all relevant current values for this marker.
-     * @param {Event} e */
-    #getCurrentValues(e) {
+     * If the marker being added/edited overlaps existing markers, ask the user how to resolve the overlap.
+     * @param {number} markerId The id of the marker being edited, or -1 for a new marker.
+     * @param {number} startTime
+     * @param {number} endTime
+     * @param {Event} [event] The event that triggered the add/edit, used to determine where focus goes back to.
+     * @returns {Promise<number?>|undefined} undefined if there's no overlap. Otherwise a promise that resolves to the
+     *          `BulkMarkerResolveType` to use, or null if the user wants to go back to editing the marker. */
+    #overlapDialog(markerId, startTime, endTime, event) {
+        /** @type {MediaItemWithMarkerTable} */
+        const mediaItem = this.markerRow.baseItemRow().mediaItem();
+        const overlapping = mediaItem.markerTable().overlappingMarkers(markerId, startTime, endTime);
+        if (overlapping.length === 0) {
+            return undefined;
+        }
+
+        // Go back to whatever input/button triggered this, or the start time if we can't tell.
+        const focusBack = event?.target?.closest?.('input, .button') ?? this.#startInput.input();
+        return resolveMarkerOverlap(overlapping, this.markerRow.forAdd(), focusBack);
+    }
+
+    /**
+     * Update the marker table after a marker add/edit that resolved overlap with existing markers.
+     * @param {SerializedMarkerResolveResult} result */
+    #applyResolveResult(result) {
+        /** @type {MediaItemWithMarkerTable} */
+        const mediaItem = this.markerRow.baseItemRow().mediaItem();
+        const table = mediaItem.markerTable();
+        for (const deleted of result.deletedMarkers) {
+            table.deleteMarker(new MarkerData().setFromJson(deleted));
+        }
+
+        const marker = new MarkerData().setFromJson(result.marker);
+        if (result.isAdd) {
+            table.addMarker(marker, this.markerRow.row());
+        } else if (this.markerRow.forAdd()) {
+            // The new marker was merged into an existing one.
+            table.editMarker(marker, true /*forceReset*/);
+            table.removeTemporaryMarkerRow(this.markerRow.row());
+        } else {
+            table.editMarker(marker, !this.editing /*forceReset*/);
+        }
+    }
+
+    /** Get all relevant current values for this marker. */
+    #getCurrentValues() {
         const markerType = $$('.inlineMarkerType', this.markerRow.row()).value;
         /** @type {MediaItemWithMarkerTable} */
         const mediaItem = this.markerRow.baseItemRow().mediaItem();
@@ -431,11 +500,7 @@ class MarkerEdit {
         const endTime = realMs(this.#endInput.ms(true /*final*/), mediaItem.duration);
         const markerId = this.markerRow.markerId();
         const final = endTime === mediaItem.duration && markerType === MarkerType.Credits;
-        const valid = mediaItem.markerTable().checkValues(markerId, startTime, endTime);
-        if (!valid) {
-            Overlay.setFocusBackElement(e.target);
-        }
-
+        const valid = mediaItem.markerTable().checkValues(startTime, endTime);
         return { markerType, startTime, endTime, markerId, final, valid };
     }
 

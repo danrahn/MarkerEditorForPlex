@@ -29,7 +29,9 @@ vi.mock('../../Client/Script/SVGHelper.js', () => ({
 
 vi.mock('../../Client/Script/Tooltip.js', () => ({
     default : {
+        clearStaleTooltips : vi.fn(),
         dismiss : vi.fn(),
+        onScroll : vi.fn(),
         removeTooltip : vi.fn(),
         setText : vi.fn(),
         setTooltip : vi.fn(),
@@ -40,12 +42,14 @@ vi.mock('../../Client/Script/Tooltip.js', () => ({
 import { animateOpacity, slideUp } from '../../Client/Script/AnimationHelpers.js';
 import { errorResponseOverlay, errorToast } from '../../Client/Script/ErrorHandling.js';
 import { Attributes } from '../../Client/Script/DataAttributes.js';
+import { BulkMarkerResolveType } from '../../Shared/PlexTypes.js';
 import { ClientSettings } from '../../Client/Script/ClientSettings.js';
 import { ExistingMarkerRow } from '../../Client/Script/MarkerTable/MarkerTableRow.js';
 import { MarkerAddStickySettings } from '../../Client/Script/StickySettings/index.js';
 import { MarkerEdit } from '../../Client/Script/MarkerTable/MarkerEdit.js';
 import { MarkerTable } from '../../Client/Script/MarkerTable/MarkerTable.js';
 import { MarkerType } from '../../Shared/MarkerType.js';
+import { msToHms } from '../../Client/Script/Common.js';
 import { ServerCommands } from '../../Client/Script/Commands.js';
 
 /**
@@ -162,16 +166,22 @@ describe('MarkerEdit repeated confirmation', () => {
     const confirmSessions = sessions.flatMap(session => Object.keys(confirmBy).map(confirm => [...session, confirm]));
     const cancelSessions = sessions.flatMap(session => Object.keys(cancelBy).map(cancel => [...session, cancel]));
 
-    /** Create a marker table with a single marker. */
-    const createTable = variant => {
+    /** The parent row of the current marker table. */
+    let parentRow;
+
+    /**
+     * Create a marker table with a single marker, plus any additional markers given.
+     * @param {string} variant
+     * @param {object[]} [additionalMarkers=[]] */
+    const createTable = (variant, additionalMarkers=[]) => {
         const thumbnails = variant === 'thumbnails';
         ClientSettings.useThumbnails.mockReturnValue(thumbnails);
 
         const mediaItem = { duration : 600000, metadataId : 1, hasThumbnails : thumbnails, markerTable : () => table };
-        const parentRow = { baseItem : () => mediaItem, mediaItem : () => mediaItem, updateMarkerBreakdown : vi.fn() };
+        parentRow = { baseItem : () => mediaItem, mediaItem : () => mediaItem, updateMarkerBreakdown : vi.fn() };
         const marker = { id : markerId, start : 60000, end : 120000, markerType : MarkerType.Intro, createDate : 0, modifiedDate : null };
         const chapters = [{ name : 'One', start : 0, end : 30000 }, { name : 'Two', start : 65000, end : 125000 }];
-        table = MarkerTable.CreateMarkerTable([marker], parentRow, variant === 'chapters' ? chapters : []);
+        table = MarkerTable.CreateMarkerTable([marker, ...additionalMarkers], parentRow, variant === 'chapters' ? chapters : []);
         document.body.appendChild(table.table());
     };
 
@@ -549,5 +559,155 @@ describe('MarkerEdit repeated confirmation', () => {
         pressT();
         await flush();
         expect(hiddenThumbnails().length).toBe(2);
+    });
+
+    /** A credits marker that's added to the table for overlap tests. */
+    const credits = {
+        id : markerId + 1, start : 200000, end : 250000, markerType : MarkerType.Credits, createDate : 0, modifiedDate : null };
+
+    /** The times entered for each operation. An add overlaps both markers, an edit of the intro overlaps the credits. */
+    const overlapTimes = { add : [100000, 210000], edit : [60000, 210000] };
+
+    /** The [type, start, end] of the markers the dialog should list for each operation. */
+    const listed = {
+        add : [['Intro', msToHms(60000), msToHms(120000)], ['Credits', msToHms(200000), msToHms(250000)]],
+        edit : [['Credits', msToHms(200000), msToHms(250000)]],
+    };
+
+    const overlay = () => document.querySelector('#mainOverlay');
+    const dialogButton = text => [...overlay().querySelectorAll('.button')].find(button => button.textContent === text);
+    const listedMarkers = () => [...overlay().querySelectorAll('tbody tr')].map(row => [...row.children].map(td => td.textContent));
+    const tableMarkers = () => table.markers().map(m => [m.id, m.start, m.end]);
+
+    /** Fill in the fields of a server marker response that the tests don't care about. */
+    const asMarker = marker => ({ markerType : MarkerType.Intro, createDate : 0, modifiedDate : null, ...marker });
+
+    /** Start an add/edit session for markers that overlap existing ones. */
+    const overlapSession = operation => {
+        createTable('standard', [{ ...credits }]);
+        startSession(operation, 'standard');
+        enterTimes(...overlapTimes[operation]);
+    };
+
+    /** Where focus should go back to after the dialog is dismissed, based on how the add/edit was confirmed. */
+    const focusBack = { click : () => navTarget('edit-confirm'), 'Ctrl+Enter' : () => timeInput(false /*end*/) };
+
+    /** All the different ways to go back to editing. */
+    const goBackBy = {
+        Escape : () => document.activeElement.dispatchEvent(new KeyboardEvent('keydown', { key : 'Escape', bubbles : true })),
+        'Go Back' : () => dialogButton('Go Back').click(),
+    };
+
+    const goBackSessions = [];
+    for (const operation of ['add', 'edit']) {
+        for (const confirm of Object.keys(focusBack)) {
+            for (const goBack of Object.keys(goBackBy)) {
+                goBackSessions.push([operation, confirm, goBack]);
+            }
+        }
+    }
+
+    it.each(goBackSessions)('%s: overlap confirmed with %s shows a dialog, and %s returns to the edit',
+        async (operation, confirm, goBack) => {
+            overlapSession(operation);
+            confirmBy[confirm]();
+            await flush();
+            expect(overlay()).not.toBeNull();
+            expect(listedMarkers()).toEqual(listed[operation]);
+            expect(overlay().contains(document.activeElement)).toBe(true);
+            expect(errorToast).not.toHaveBeenCalled();
+
+            goBackBy[goBack]();
+            await flush();
+            expect(overlay()).toBeNull();
+            expect(inSession()).toBe(true);
+            expect([timeInput(false /*end*/).value, timeInput(true /*end*/).value]).toEqual(overlapTimes[operation].map(String));
+            expect(document.activeElement).toBe(focusBack[confirm]());
+            expect(request[operation]).not.toHaveBeenCalled();
+
+            // The user can try again.
+            confirmBy[confirm]();
+            await flush();
+            expect(listedMarkers()).toEqual(listed[operation]);
+            dialogButton('Go Back').click();
+            await flush();
+            expect(inSession()).toBe(true);
+            expect(request[operation]).not.toHaveBeenCalled();
+        });
+
+    /** What the server returns for each operation/resolve type, and what the table should look like afterwards. */
+    const resolved = {
+        add : {
+            [BulkMarkerResolveType.Merge] : {
+                response : { marker : { id : markerId, start : 60000, end : 250000 }, isAdd : false, deletedMarkers : [credits] },
+                expected : [[markerId, 60000, 250000]],
+            },
+            [BulkMarkerResolveType.Overwrite] : {
+                response : {
+                    marker : { id : markerId + 2, start : 100000, end : 210000 },
+                    isAdd : true,
+                    deletedMarkers : [{ id : markerId, start : 60000, end : 120000, markerType : MarkerType.Intro }, credits],
+                },
+                expected : [[markerId + 2, 100000, 210000]],
+            },
+        },
+        edit : {
+            [BulkMarkerResolveType.Merge] : {
+                response : { marker : { id : markerId, start : 60000, end : 250000 }, isAdd : false, deletedMarkers : [credits] },
+                expected : [[markerId, 60000, 250000]],
+            },
+            [BulkMarkerResolveType.Overwrite] : {
+                response : { marker : { id : markerId, start : 60000, end : 210000 }, isAdd : false, deletedMarkers : [credits] },
+                expected : [[markerId, 60000, 210000]],
+            },
+        },
+    };
+
+    const resolveSessions = ['add', 'edit'].flatMap(operation => ['Merge', 'Overwrite'].map(resolveType => [operation, resolveType]));
+
+    it.each(resolveSessions)('%s: %s sends a single request and updates the table', async (operation, resolveTypeName) => {
+        const resolveType = BulkMarkerResolveType[resolveTypeName];
+        overlapSession(operation);
+        confirmBy.click();
+        confirmBy.click(); // Doesn't show a second dialog
+        await flush();
+        expect(overlay().querySelectorAll('.markerOverlapTable').length).toBe(1);
+
+        const deferred = deferRequest(operation);
+        dialogButton(resolveTypeName).click();
+        await flush();
+        expect(overlay()).toBeNull();
+        expect(request[operation]).toHaveBeenCalledOnce();
+        expect(request[operation === 'add' ? 'edit' : 'add']).not.toHaveBeenCalled();
+        expect(request[operation].mock.lastCall).toEqual(
+            [MarkerType.Intro, operation === 'add' ? 1 : markerId, ...overlapTimes[operation], 0, resolveType]);
+
+        const { response : serverResponse, expected } = resolved[operation][resolveType];
+        parentRow.updateMarkerBreakdown.mockClear();
+        deferred.resolve({
+            ...serverResponse,
+            marker : asMarker(serverResponse.marker),
+            deletedMarkers : serverResponse.deletedMarkers.map(asMarker),
+        });
+        await flush();
+        expect(request[operation]).toHaveBeenCalledOnce();
+        expect(errorResponseOverlay).not.toHaveBeenCalled();
+        expect(inSession()).toBe(false);
+        expect(tableMarkers()).toEqual(expected);
+        expect(document.querySelectorAll(`[${Attributes.TableNav}="edit"]`).length).toBe(expected.length);
+        expect(navTarget('edit-confirm')).toBeNull();
+        expect(parentRow.updateMarkerBreakdown).toHaveBeenCalled();
+    });
+
+    it.each(['add', 'edit'])('%s: does not send a resolve type without overlap', async operation => {
+        createTable('standard', [{ ...credits }]);
+        startSession(operation, 'standard');
+        const deferred = deferRequest(operation);
+        confirmBy.click();
+        expect(request[operation].mock.lastCall[5]).toBeUndefined();
+        deferred.resolve(response(operation));
+        await flush();
+        expect(overlay()).toBeNull();
+        expect(inSession()).toBe(false);
     });
 });

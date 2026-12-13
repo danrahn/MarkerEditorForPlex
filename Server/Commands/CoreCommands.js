@@ -19,6 +19,7 @@ import ServerError from '../ServerError.js';
 /** @typedef {!import('../../Shared/PlexTypes').ShiftResult} ShiftResult */
 /** @typedef {!import('../PlexQueryManager').RawEpisodeData} RawEpisodeData */
 /** @typedef {!import('../PlexQueryManager').RawMarkerData} RawMarkerData */
+/** @typedef {!import('../../Shared/PlexTypes').SerializedMarkerResolveResult} SerializedMarkerResolveResult */
 /** @typedef {!import('../QueryParse').QueryParser} QueryParser */
 
 
@@ -64,6 +65,64 @@ function checkBulkResolveType(resolveType) {
 }
 
 /**
+ * Ensures the given value is a resolve type that can be used when adding/editing a single marker.
+ * @param {string|undefined} resolveType The raw parameter, if provided.
+ * @returns {number|undefined} The `BulkMarkerResolveType`, or undefined if one wasn't provided.
+ * @throws {ServerError} */
+function parseSingleResolveType(resolveType) {
+    if (resolveType === undefined) {
+        return undefined;
+    }
+
+    const value = /^\d+$/.test(resolveType) ? parseInt(resolveType) : NaN;
+    const allowed = [BulkMarkerResolveType.Fail, BulkMarkerResolveType.Merge, BulkMarkerResolveType.Overwrite];
+    if (!allowed.includes(value)) {
+        throw new ServerError(`Unsupported resolve type "${resolveType}" for a single marker add/edit.`, 400);
+    }
+
+    return value;
+}
+
+/**
+ * Update the marker cache, legacy stats, and backup database after markers were added, edited, and/or deleted.
+ * @param {MarkerData[]} adds
+ * @param {MarkerData[]} edits
+ * @param {MarkerData[]} deletes
+ * @param {OldMarkerTimings} oldMarkerTimings The previous timings of all edited markers. */
+function recordMarkerChanges(adds, edits, deletes, oldMarkerTimings) {
+    // Don't bother updating legacy stats piece by piece, just force them to be recalculated.
+    for (const marker of [...adds, ...edits, ...deletes]) {
+        delete LegacyMarkerBreakdown.Cache[marker.sectionId];
+    }
+
+    for (const add of adds) {
+        MarkerCache?.addMarkerToCache({
+            // Gross, but need to convert from MarkerData to RawMarkerData
+            id : add.id,
+            start : add.start,
+            end : add.end,
+            section_id : add.sectionId,
+            show_id : add.showId,
+            season_id : add.seasonId,
+            parent_id : add.parentId,
+            marker_type : add.markerType,
+        });
+    }
+
+    for (const edit of edits) {
+        MarkerCache?.updateMarkerInCache(edit.id, edit.markerType, edit.start, edit.end);
+    }
+
+    for (const deleted of deletes) {
+        MarkerCache?.removeMarkerFromCache(deleted.id);
+    }
+
+    BackupManager.recordAdds(adds);
+    BackupManager.recordEdits(edits, oldMarkerTimings);
+    BackupManager.recordDeletes(deletes);
+}
+
+/**
  * @param {BulkAddResult} addResult
  * @param {RawMarkerData[]} previousMarkers */
 function bulkAddPostProcess(addResult, previousMarkers) {
@@ -97,36 +156,7 @@ function bulkAddPostProcess(addResult, previousMarkers) {
         oldMarkerTimings[marker.id] = { start : marker.start, end : marker.end };
     }
 
-    // Don't bother updating legacy stats piece by piece, just force them to be recalculated.
-    for (const marker of [...adds, ...edits, ...deletes]) {
-        delete LegacyMarkerBreakdown.Cache[marker.sectionId];
-    }
-
-    for (const add of adds) {
-        MarkerCache?.addMarkerToCache({
-            // Gross, but need to convert from MarkerData to RawMarkerData
-            id : add.id,
-            start : add.start,
-            end : add.end,
-            section_id : add.sectionId,
-            show_id : add.showId,
-            season_id : add.seasonId,
-            parent_id : add.parentId,
-            marker_type : add.markerType,
-        });
-    }
-
-    for (const edit of edits) {
-        MarkerCache?.updateMarkerInCache(edit.id, edit.markerType, edit.start, edit.end);
-    }
-
-    for (const deleted of deletes) {
-        MarkerCache?.removeMarkerFromCache(deleted.id);
-    }
-
-    BackupManager.recordAdds(adds);
-    BackupManager.recordEdits(edits, oldMarkerTimings);
-    BackupManager.recordDeletes(deletes);
+    recordMarkerChanges(adds, edits, deletes, oldMarkerTimings);
     return adds.length;
 }
 
@@ -188,8 +218,10 @@ function parseCustomMarkerData(markers) {
  * @param {number} startMs The start time of the marker, in milliseconds.
  * @param {number} endMs The end time of the marker, in milliseconds.
  * @param {number} final Whether this marker is the final marker (credits only).
+ * @param {number} [resolveType] The `BulkMarkerResolveType` to use if the marker overlaps existing markers.
+ *                               If provided, the result is a SerializedMarkerResolveResult instead of the new marker.
  * @throws {ServerError} */
-function addMarker(markerType, metadataId, startMs, endMs, final) {
+function addMarker(markerType, metadataId, startMs, endMs, final, resolveType) {
     checkMarkerBounds(startMs, endMs, markerType);
 
     if (markerType !== MarkerType.Credits && final) {
@@ -197,6 +229,10 @@ function addMarker(markerType, metadataId, startMs, endMs, final) {
         // That really shouldn't be possible though, since 'final' implies it goes to the end of the episode.
         Log.warn(`Got a request for a 'final' marker that isn't a credit marker!`);
         final = 0;
+    }
+
+    if (resolveType !== undefined) {
+        return resolveSingleMarker(metadataId, null /*editedMarker*/, startMs, endMs, markerType, final, resolveType);
     }
 
     const addResult = PlexQueries.addMarker(metadataId, startMs, endMs, markerType, final);
@@ -217,8 +253,10 @@ function addMarker(markerType, metadataId, startMs, endMs, final) {
  * @param {number} endMs The end time of the marker, in milliseconds.
  * @param {number} userCreated Whether the original marker was user created.
  * @param {number} final Whether this Credits marker goes until the end of the episode
+ * @param {number} [resolveType] The `BulkMarkerResolveType` to use if the edited marker overlaps other markers.
+ *                               If provided, the result is a SerializedMarkerResolveResult instead of the edited marker.
  * @throws {ServerError} */
-function editMarker(markerType, markerId, startMs, endMs, final) {
+function editMarker(markerType, markerId, startMs, endMs, final, resolveType) {
     checkMarkerBounds(startMs, endMs, markerType);
     if (markerType !== MarkerType.Credits && final) {
         Log.warn(`Got a request for a 'final' marker that isn't a credit marker!`);
@@ -228,6 +266,10 @@ function editMarker(markerType, markerId, startMs, endMs, final) {
     const currentMarker = PlexQueries.getSingleMarker(markerId);
     if (!currentMarker) {
         throw new ServerError('Marker not found', 400);
+    }
+
+    if (resolveType !== undefined) {
+        return resolveSingleMarker(currentMarker.parent_id, currentMarker, startMs, endMs, markerType, final, resolveType);
     }
 
     // Get all markers to adjust indexes if necessary
@@ -271,6 +313,30 @@ function editMarker(markerType, markerId, startMs, endMs, final) {
     Log.info(`Edited Marker for item ${currentMarker.parent_id}, ` +
         `was [${currentMarker.start}-${currentMarker.end}], now [${startMs}-${endMs}]`);
     return newMarker;
+}
+
+/**
+ * Add or edit a single marker, resolving any overlap with the item's other markers based on the given resolve type.
+ * @param {number} metadataId The episode/movie the marker belongs to.
+ * @param {RawMarkerData?} editedMarker The marker being edited, or null if a new marker is being added.
+ * @param {number} startMs
+ * @param {number} endMs
+ * @param {string} markerType
+ * @param {number} final
+ * @param {number} resolveType The `BulkMarkerResolveType`. Fail, Merge, or Overwrite.
+ * @returns {SerializedMarkerResolveResult} */
+function resolveSingleMarker(metadataId, editedMarker, startMs, endMs, markerType, final, resolveType) {
+    const result = PlexQueries.resolveSingleMarker(metadataId, editedMarker?.id ?? null, startMs, endMs, markerType, final, resolveType);
+    const marker = new MarkerData(result.marker);
+    const deleted = result.deleted.map(m => new MarkerData(m));
+    /** @type {OldMarkerTimings} */
+    const oldTimings = result.isAdd ? {} : { [marker.id] : result.previous };
+    recordMarkerChanges(result.isAdd ? [marker] : [], result.isAdd ? [] : [marker], deleted, oldTimings);
+
+    const verb = editedMarker ? 'Edited' : result.isAdd ? 'Added' : 'Merged new';
+    Log.info(`${verb} ${marker.markerType} marker for item ${metadataId} [${startMs}-${endMs}], now ` +
+        `[${marker.start}-${marker.end}], removing ${deleted.length} overlapping marker(s) (resolveType=${resolveType})`);
+    return { marker : marker, isAdd : result.isAdd, deletedMarkers : deleted };
 }
 
 /**
@@ -592,8 +658,8 @@ function checkOverflow(seen, rawEpisodeData, startShift, endShift) {
  * Register all "core" POST commands. */
 export function registerCoreCommands() {
     /* eslint-disable max-len */
-    registerCommand(PostCommands.AddMarker, q => addMarker(q.s('type'), ...q.is('metadataId', 'start', 'end', 'final')));
-    registerCommand(PostCommands.EditMarker, q => editMarker(q.s('type'), ...q.is('id', 'start', 'end', 'final')));
+    registerCommand(PostCommands.AddMarker, q => addMarker(q.s('type'), ...q.is('metadataId', 'start', 'end', 'final'), parseSingleResolveType(q.os('resolveType'))));
+    registerCommand(PostCommands.EditMarker, q => editMarker(q.s('type'), ...q.is('id', 'start', 'end', 'final'), parseSingleResolveType(q.os('resolveType'))));
     registerCommand(PostCommands.DeleteMarker, q => deleteMarker(q.i('id')));
     registerCommand(PostCommands.CheckShift, q => shiftMarkers(q.i('id'), 0 /*startShift*/, 0 /*endShift*/, q.i('applyTo'), ShiftApplyType.DontApply, [] /*ignoredMarkerIds*/));
     registerCommand(PostCommands.ShiftMarkers, q => shiftMarkers(...q.is('id', 'startShift', 'endShift', 'applyTo'), q.i('force') ? ShiftApplyType.ForceApply : ShiftApplyType.TryApply, q.ia('ignored', true /*allowEmpty*/)));

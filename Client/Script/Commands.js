@@ -17,6 +17,7 @@ import { PostCommands } from '/Shared/PostCommands.js';
 /** @typedef {!import('/Shared/PlexTypes').SerializedEpisodeData} SerializedEpisodeData */
 /** @typedef {!import('/Shared/PlexTypes').SerializedEpisodeAndMarkerData} SerializedEpisodeAndMarkerData */
 /** @typedef {!import('/Shared/PlexTypes').SerializedMarkerData} SerializedMarkerData */
+/** @typedef {!import('/Shared/PlexTypes').SerializedMarkerResolveResult} SerializedMarkerResolveResult */
 /** @typedef {!import('/Shared/PlexTypes').SerializedMovieData} SerializedMovieData */
 /** @typedef {!import('/Shared/PlexTypes').SerializedSeasonData} SerializedSeasonData */
 /** @typedef {!import('/Shared/PlexTypes').SerializedShowData} SerializedShowData */
@@ -104,6 +105,13 @@ function jsonBodyRequest(endpoint, parameters={}) {
     return jsonPostCore(url, data);
 }
 
+/**
+ * Return the resolveType parameter for a marker add/edit, which is left out entirely if it isn't set.
+ * @param {number|undefined} resolveType */
+function resolveTypeParameter(resolveType) {
+    return resolveType === undefined ? {} : { resolveType };
+}
+
 /* eslint-disable max-len */
 /**
  * Map of all available server endpoints.
@@ -116,8 +124,11 @@ export const ServerCommands = {
      * @param {number} start
      * @param {number} end
      * @param {number} [final=0]
-     * @returns {Promise<SerializedMarkerData>} */
-    add : (type, metadataId, start, end, final = 0) => jsonRequest(PostCommands.AddMarker, { metadataId, start, end, type, final }),
+     * @param {number} [resolveType] How to resolve overlap with existing markers (BulkMarkerResolveType Merge/Overwrite).
+     *                               If provided, the result is a SerializedMarkerResolveResult.
+     * @returns {Promise<SerializedMarkerData|SerializedMarkerResolveResult>} */
+    add : (type, metadataId, start, end, final = 0, resolveType = undefined) =>
+        jsonRequest(PostCommands.AddMarker, { metadataId, start, end, type, final, ...resolveTypeParameter(resolveType) }),
 
     /**
      * Edit an existing marker with the given id.
@@ -126,8 +137,11 @@ export const ServerCommands = {
      * @param {number} start
      * @param {number} end
      * @param {number} [final=0]
-     * @returns {Promise<SerializedMarkerData>} */
-    edit : (type, id, start, end, final = 0) => jsonRequest(PostCommands.EditMarker, { id, start, end, type, final }),
+     * @param {number} [resolveType] How to resolve overlap with other markers (BulkMarkerResolveType Merge/Overwrite).
+     *                               If provided, the result is a SerializedMarkerResolveResult.
+     * @returns {Promise<SerializedMarkerData|SerializedMarkerResolveResult>} */
+    edit : (type, id, start, end, final = 0, resolveType = undefined) =>
+        jsonRequest(PostCommands.EditMarker, { id, start, end, type, final, ...resolveTypeParameter(resolveType) }),
 
     /**
      * Delete the marker with the given id.

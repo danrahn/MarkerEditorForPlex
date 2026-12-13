@@ -1,5 +1,4 @@
-import { $, $$, $append, $br, $clear, $div, $h, $hr, $plainDivHolder, $table, $tbody, $textSpan, $thead } from '../HtmlHelpers.js';
-import { msToHms, toggleVisibility } from '../Common.js';
+import { $, $$, $append, $clear, $div, $h, $hr, $plainDivHolder, $table, $tbody, $thead } from '../HtmlHelpers.js';
 import { ContextualLog } from '/Shared/ConsoleLog.js';
 
 import { animateOpacity, slideDown, slideUp } from '../AnimationHelpers.js';
@@ -11,6 +10,7 @@ import MarkerBreakdown from '/Shared/MarkerBreakdown.js';
 import { MarkerTableActionsRow } from './MarkerTableActionsRow.js';
 import { TableNavigation as Nav } from './MarkerTableNavigation.js';
 import { TableElements } from './TableElements.js';
+import { toggleVisibility } from '../Common.js';
 
 /** @typedef {!import('/Shared/PlexTypes').ChapterData} ChapterData */
 /** @typedef {!import('/Shared/PlexTypes').MarkerData} MarkerData */
@@ -329,16 +329,12 @@ export class MarkerTable {
     }
 
     /**
-     * Returns whether a marker the user wants to add/edit is valid.
-     * Markers must:
-     *  * Have a start time earlier than its end time.
-     *  * Not overlap with any existing marker. The database technically supports overlapping markers (multiple versions of an episode with
-     *    slightly different intro detection), but since the markers apply to the episode regardless of the specific version, there's no
-     *    reason to actually allow overlapping markers.
-     * @param {number} marker The id of the marker we're modifying, or -1 if it's an in-progress marker.
+     * Returns whether the timings of a marker the user wants to add/edit are valid, showing an error if they aren't.
+     * Markers must have a start time earlier than its end time. Overlap with other markers is checked
+     * separately via {@linkcode overlappingMarkers}, since the user can choose to resolve it.
      * @param {number} startTime The start time of the marker, in milliseconds.
      * @param {number} endTime The end time of the marker, in milliseconds. */
-    checkValues(markerId, startTime, endTime) {
+    checkValues(startTime, endTime) {
         if (isNaN(startTime) || isNaN(endTime)) {
             this.#valueErrorToast(
                 `Could not parse start and/or end times.`,
@@ -351,23 +347,22 @@ export class MarkerTable {
             return false;
         }
 
-        for (const row of this.#rows) {
-            if (row.forAdd()) {
-                continue; // Ignore any rows that are not committed.
-            }
-
-            if (row.markerId() !== markerId && row.endTime() >= startTime && row.startTime() <= endTime) {
-                const message = markerId === -1 ?
-                    `Consider expanding the range of the existing marker.` :
-                    `Adjust this marker's timings or delete the other marker first to avoid overlap.`;
-                this.#valueErrorToast(
-                    `Marker Overlap`,
-                    $textSpan(`This marker overlaps [${msToHms(row.startTime())}-${msToHms(row.endTime())}].`, $br(), message));
-                return false;
-            }
-        }
-
         return true;
+    }
+
+    /**
+     * Returns the existing markers that a marker the user wants to add/edit overlaps, sorted by start time.
+     * The database technically supports overlapping markers (multiple versions of an episode with slightly
+     * different intro detection), but since the markers apply to the episode regardless of the specific version,
+     * there's no reason to actually allow overlapping markers. Like the server, markers of any type overlap,
+     * and markers that touch (one ends where the other starts) also count as overlapping.
+     * @param {number} markerId The id of the marker we're modifying, or -1 if it's an in-progress marker.
+     * @param {number} startTime The start time of the marker, in milliseconds.
+     * @param {number} endTime The end time of the marker, in milliseconds.
+     * @returns {MarkerData[]} */
+    overlappingMarkers(markerId, startTime, endTime) {
+        // In-progress additions aren't in this.#markers, so they're ignored.
+        return this.#markers.filter(marker => marker.id !== markerId && marker.end >= startTime && marker.start <= endTime);
     }
 
     /**

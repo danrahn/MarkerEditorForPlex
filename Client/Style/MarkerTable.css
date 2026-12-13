@@ -185,6 +185,17 @@ table .buttonIconAndText {
   }
 }
 
+/* Dialog shown when a marker add/edit overlaps existing markers. */
+.markerOverlapTable {
+  margin-top: 10px;
+}
+
+.markerOverlapButtons {
+  display: flex;
+  justify-content: center;
+  gap: 10px;
+}
+
 @media all and (max-width: 767px) { /* Probably a phone */
   .tableHolder {
     max-width: 95vw;

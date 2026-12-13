@@ -48,6 +48,7 @@ class ExtraDataTest extends TestBase {
             this.addFinalCreditsIsMarkedFinal,
             this.addKeepsExistingCommercials,
             this.editUpdatesExtraData,
+            this.resolvedEditUpdatesExtraData,
             this.deleteClearsExtraData,
             this.bulkAddUpdatesExtraData,
             this.bulkShiftUpdatesExtraData,
@@ -157,6 +158,32 @@ class ExtraDataTest extends TestBase {
         }
 
         this.#verifyUntouched([episode.Id]);
+    }
+
+    /**
+     * Editing a marker that merges other markers into it should update the item's media parts. Absorbing
+     * the final credits marker makes the edited marker final. */
+    async resolvedEditUpdatesExtraData() {
+        const movie = TestBase.DefaultMetadata.Movie2;
+        const result = await this.send(PostCommands.EditMarker, {
+            id : movie.Marker2.Id,
+            type : 'credits',
+            start : movie.Marker2.Start,
+            end : movie.Marker3.Start + 1000,
+            final : 0,
+            resolveType : BulkMarkerResolveType.Merge,
+        });
+        TestHelpers.verify(result.deletedMarkers?.length === 1,
+            `Expected the final credits to be merged, found ${JSON.stringify(result)}.`);
+
+        const [part] = this.#partData(movie.Id);
+        this.#verifyValue(part.credits,
+            '{"MediaPartMarkersArray":{"attributeName":"credits","version":4,"MediaPartMarker":[' +
+            `{"startTimeOffset":${movie.Marker2.Start},"endTimeOffset":${movie.Marker3.End},"final":true}]}}`, 'credits');
+        this.#verifyValue(part.commercials,
+            '{"MediaPartMarkersArray":{"attributeName":"commercials","version":-1,' +
+            `"MediaPartMarker":[{"startTimeOffset":${movie.Marker4.Start},"endTimeOffset":${movie.Marker4.End}}]}}`, 'commercials');
+        this.#verifyUntouched([movie.Id]);
     }
 
     /**

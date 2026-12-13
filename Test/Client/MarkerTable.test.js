@@ -12,12 +12,12 @@ function createParentRow() {
     };
 }
 
-function marker(id, start, end) {
+function marker(id, start, end, markerType='intro') {
     return {
-        id : id,
-        start : start,
-        end : end,
-        markerType : 'intro',
+        id,
+        start,
+        end,
+        markerType,
     };
 }
 
@@ -138,80 +138,87 @@ describe('MarkerTable', () => {
 
         table.lazyInit([marker(6, 5000, 6000)], []);
 
-        // The old marker is gone, so a range that only overlapped it must be valid.
-        expect(table.checkValues(-1, 1000, 2000)).toBe(true);
-        expect(table.checkValues(-1, 5500, 7000)).toBe(false);
+        // The old marker is gone, so a range that only overlapped it must not overlap anything.
+        expect(table.overlappingMarkers(-1, 1000, 2000)).toEqual([]);
+        expect(table.overlappingMarkers(-1, 5500, 7000).map(m => m.id)).toEqual([6]);
     });
 
     describe('checkValues', () => {
         it('returns false when start equals end', () => {
             const parentRow = createParentRow();
             const table = MarkerTable.CreateMarkerTable([], parentRow, []);
-            expect(table.checkValues(-1, 5000, 5000)).toBe(false);
+            expect(table.checkValues(5000, 5000)).toBe(false);
         });
 
         it('returns false when start is greater than end', () => {
             const parentRow = createParentRow();
             const table = MarkerTable.CreateMarkerTable([], parentRow, []);
-            expect(table.checkValues(-1, 10000, 5000)).toBe(false);
+            expect(table.checkValues(10000, 5000)).toBe(false);
         });
 
         it('returns false when start or end is NaN', () => {
             const parentRow = createParentRow();
             const table = MarkerTable.CreateMarkerTable([], parentRow, []);
-            expect(table.checkValues(-1, NaN, 1000)).toBe(false);
-            expect(table.checkValues(-1, 0, NaN)).toBe(false);
+            expect(table.checkValues(NaN, 1000)).toBe(false);
+            expect(table.checkValues(0, NaN)).toBe(false);
         });
 
-        it('returns true for a non-overlapping range on an empty table', () => {
+        it('returns true for a valid range', () => {
             const parentRow = createParentRow();
             const table = MarkerTable.CreateMarkerTable([], parentRow, []);
-            expect(table.checkValues(-1, 1000, 5000)).toBe(true);
+            expect(table.checkValues(1000, 5000)).toBe(true);
         });
 
-        it('returns false when the new range overlaps an existing marker', () => {
+        it('does not show an error for overlap, since the user can choose how to resolve it', async () => {
+            const { errorToast } = await import('../../Client/Script/ErrorHandling.js');
+            const parentRow = createParentRow();
+            const table = MarkerTable.CreateMarkerTable([marker(5, 1000, 5000)], parentRow, []);
+            expect(table.checkValues(4000, 8000)).toBe(true);
+            expect(errorToast).not.toHaveBeenCalled();
+        });
+    });
+
+    describe('overlappingMarkers', () => {
+        const overlapIds = (table, ...args) => table.overlappingMarkers(...args).map(m => m.id);
+
+        it('returns the markers a new range overlaps', () => {
+            const parentRow = createParentRow();
+            const table = MarkerTable.CreateMarkerTable([marker(5, 1000, 5000), marker(6, 7000, 9000)], parentRow, []);
+            expect(overlapIds(table, -1 /*new add*/, 4000, 8000)).toEqual([5, 6]);
+            expect(overlapIds(table, -1 /*new add*/, 4000, 6000)).toEqual([5]);
+        });
+
+        it('ignores the marker being edited', () => {
             const parentRow = createParentRow();
             const existing = marker(5, 1000, 5000);
             const table = MarkerTable.CreateMarkerTable([existing], parentRow, []);
-            // Try to add a marker that overlaps the existing one.
-            expect(table.checkValues(-1 /*new add*/, 4000, 8000)).toBe(false);
-        });
-
-        it('allows editing a marker to a range that overlaps only with itself', () => {
-            const parentRow = createParentRow();
-            const existing = marker(5, 1000, 5000);
-            const table = MarkerTable.CreateMarkerTable([existing], parentRow, []);
-            // Editing the same marker (id=5) to a slightly different range should succeed.
-            expect(table.checkValues(5, 2000, 6000)).toBe(true);
+            // Editing the same marker (id=5) to a slightly different range doesn't overlap anything.
+            expect(overlapIds(table, 5, 2000, 6000)).toEqual([]);
         });
 
         it('allows a new range that is fully before/after an existing marker', () => {
             const parentRow = createParentRow();
             const existing = marker(5, 5000, 10000);
             const table = MarkerTable.CreateMarkerTable([existing], parentRow, []);
-            expect(table.checkValues(-1, 0, 4999)).toBe(true); // Strictly before
-            expect(table.checkValues(-1, 10001, 12000)).toBe(true); // Strictly after
+            expect(overlapIds(table, -1, 0, 4999)).toEqual([]); // Strictly before
+            expect(overlapIds(table, -1, 10001, 12000)).toEqual([]); // Strictly after
         });
 
-        it('rejects ranges that touch an existing marker, matching the server', () => {
+        it('includes markers that touch the range, matching the server', () => {
             const parentRow = createParentRow();
             const table = MarkerTable.CreateMarkerTable([marker(5, 5000, 10000), marker(6, 20000, 30000)], parentRow, []);
-            expect(table.checkValues(-1, 10000, 12000)).toBe(false); // Add starting at an existing end
-            expect(table.checkValues(-1, 2000, 5000)).toBe(false); // Add ending at an existing start
-            expect(table.checkValues(6, 10000, 25000)).toBe(false); // Edit starting at another marker's end
-            expect(table.checkValues(5, 6000, 20000)).toBe(false); // Edit ending at another marker's start
-            expect(table.checkValues(5, 5000, 19999)).toBe(true); // Edit touching only its own bounds
+            expect(overlapIds(table, -1, 10000, 12000)).toEqual([5]); // Add starting at an existing end
+            expect(overlapIds(table, -1, 2000, 5000)).toEqual([5]); // Add ending at an existing start
+            expect(overlapIds(table, 6, 10000, 25000)).toEqual([5]); // Edit starting at another marker's end
+            expect(overlapIds(table, 5, 6000, 20000)).toEqual([6]); // Edit ending at another marker's start
+            expect(overlapIds(table, 5, 5000, 19999)).toEqual([]); // Edit touching only its own bounds
         });
 
-        it('does not call an edited marker a new marker in the overlap message', async () => {
-            const { errorToast } = await import('../../Client/Script/ErrorHandling.js');
+        it('includes markers of any type, matching the server', () => {
             const parentRow = createParentRow();
-            const table = MarkerTable.CreateMarkerTable([marker(5, 5000, 10000), marker(6, 20000, 30000)], parentRow, []);
-            expect(table.checkValues(6, 9000, 25000)).toBe(false);
-            expect(errorToast).toHaveBeenCalledOnce();
-            const message = errorToast.mock.calls[0][0].textContent;
-            expect(message).toContain('This marker overlaps [');
-            expect(message).not.toContain('New marker');
+            const table = MarkerTable.CreateMarkerTable(
+                [marker(5, 5000, 10000, 'credits'), marker(6, 20000, 30000, 'commercial')], parentRow, []);
+            expect(overlapIds(table, -1, 9000, 21000)).toEqual([5, 6]);
         });
     });
 });

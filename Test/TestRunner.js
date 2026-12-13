@@ -31,6 +31,7 @@ import PurgeTest from './TestClasses/PurgeTest.js';
 import QueryParseTest from './TestClasses/QueryParseTest.js';
 import QueryTest from './TestClasses/QueryTest.js';
 import ShiftTest from './TestClasses/ShiftTest.js';
+import SingleMarkerResolveTest from './TestClasses/SingleMarkerResolveTest.js';
 import SslConfigTest from './TestClasses/SslConfigTest.js';
 import ThumbnailTest from './TestClasses/ThumbnailTest.js';
 import TimeExpressionTest from './TestClasses/TimeExpressionTest.js';
@@ -90,6 +91,7 @@ class TestRunner {
         ImageTest,
         QueryTest,
         ShiftTest,
+        SingleMarkerResolveTest,
         BulkDeleteTest,
         BulkAddTest,
         AuthTest,

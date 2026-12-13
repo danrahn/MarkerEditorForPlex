@@ -151,6 +151,14 @@ import { MarkerType } from './MarkerType.js';
  *      episodeData?: { [episodeId: number]: SerializedEpisodeData }
  * }} BulkDeleteResult
  *
+ * @typedef {{
+ *      marker: SerializedMarkerData,
+ *      isAdd: boolean,
+ *      deletedMarkers: SerializedMarkerData[]
+ * }} SerializedMarkerResolveResult The result of adding/editing a single marker with a resolve type. `marker` is the
+ *      new marker if `isAdd` is true. Otherwise it's the edited marker, or the existing marker the new one was merged into.
+ *      `deletedMarkers` are the existing markers that were merged into `marker` or overwritten.
+ *
  * @typedef {{[metadataId: number]: MarkerData[] }} MarkerDataMap
  * @typedef {{[metadataId: number]: SerializedMarkerData[] }} SerializedMarkerDataMap
  *

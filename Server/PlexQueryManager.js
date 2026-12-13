@@ -50,6 +50,11 @@ import TransactionBuilder from './TransactionBuilder.js';
  *            modifiedMarkers: ModifiedMarkerDetails[], ignoredActions: MarkerAction[]}} BulkRestoreResult
  *
  * @typedef {{ start: number, end: number, marker_type: string, final: number, modified_at: number|null }} MinimalMarkerAction
+ *
+ * @typedef {{ marker: RawMarkerData, isAdd: boolean, deleted: RawMarkerData[], previous: { start: number, end: number }? }}
+ *            SingleMarkerResolveResult The result of adding/editing a single marker with overlap resolution. `marker` is the
+ *            added marker if `isAdd` is true, otherwise the edited marker (or the existing marker a new marker was merged
+ *            into), with `previous` holding its old timings. `deleted` are the markers that were removed.
  */
 
 
@@ -60,6 +65,28 @@ const Log = ContextualLog.Create('PlexDB');
  * They aren't markers, and treating them as one that goes from 0 to 0 means nothing can be added at the
  * very start of the item. Leave them out of anything that works with an item's markers. */
 const RealMarkerClause = 'taggings.time_offset IS NOT NULL AND taggings.end_time_offset IS NOT NULL';
+
+/**
+ * Whether a marker from start to end overlaps the given marker. Markers that touch (one ends where
+ * the other starts) are considered overlapping, regardless of marker type.
+ * @param {number} start
+ * @param {number} end
+ * @param {{ start: number, end: number }} marker */
+const markersOverlap = (start, end, marker) => start <= marker.end && end >= marker.start;
+
+/**
+ * Throw if a marker from start to end would overlap any of the given markers.
+ * @param {{ start: number, end: number }[]} markers
+ * @param {number} start
+ * @param {number} end
+ * @throws {ServerError} */
+function throwIfOverlapping(markers, start, end) {
+    const overlap = markers.find(marker => markersOverlap(start, end, marker));
+    if (overlap) {
+        throw new ServerError(`Marker (${start}-${end}) overlaps with existing marker ${overlap.start}-${overlap.end}. ` +
+            `The existing marker should be expanded to include this range instead.`, 400);
+    }
+}
 
 /**
  * extra_data string for different marker types
@@ -1696,16 +1723,7 @@ ORDER BY e.\`index\` ASC;`;
 
         const transaction = new TransactionBuilder(this.#database);
         for (const markerGroup of Object.values(episodeMap)) {
-            markerGroup.sort((a, b) => a.start - b.start).forEach((marker, index) => {
-                marker.newIndex = index;
-            });
-
-            for (const marker of markerGroup) {
-                if (marker.newIndex !== marker.index) {
-                    transaction.addStatement('UPDATE taggings SET `index`=? WHERE id=?;', [marker.newIndex, marker.id]);
-                    marker.index = marker.newIndex;
-                }
-            }
+            this.#addReindexStatements(transaction, markerGroup);
         }
 
         if (!transaction.empty()) {
@@ -1714,6 +1732,25 @@ ORDER BY e.\`index\` ASC;`;
         }
 
         return markerInfo;
+    }
+
+    /**
+     * Sort the given markers of a single item by start time, setting each marker's `newIndex`, and add a statement
+     * to the transaction for every existing marker whose index changes. Markers without an id (i.e. ones that
+     * haven't been added yet) are given a `newIndex`, but are otherwise left to the caller.
+     * @param {TransactionBuilder} transaction
+     * @param {(RawMarkerData & { newIndex?: number })[]} markers All markers of a single episode/movie. */
+    #addReindexStatements(transaction, markers) {
+        markers.sort((a, b) => a.start - b.start).forEach((marker, index) => {
+            marker.newIndex = index;
+        });
+
+        for (const marker of markers) {
+            if (marker.id !== undefined && marker.newIndex !== marker.index) {
+                transaction.addStatement('UPDATE taggings SET `index`=? WHERE id=?;', [marker.newIndex, marker.id]);
+                marker.index = marker.newIndex;
+            }
+        }
     }
 
     /**
@@ -1871,7 +1908,7 @@ ORDER BY e.\`index\` ASC;`;
                 continue;
             }
 
-            if (newMarker.start <= marker.start ? newMarker.end >= marker.start : newMarker.start <= marker.end) {
+            if (markersOverlap(newMarker.start, newMarker.end, marker)) {
                 // Conflict.
                 if (resolveType === BulkMarkerResolveType.Fail) {
                     // Still a success, because the user _wants_ this to fail.
@@ -1905,63 +1942,27 @@ ORDER BY e.\`index\` ASC;`;
             // bool vs number shouldn't matter, since it only really matters for backup db purposes, but be consistent.
             const final = (markerType === MarkerType.Credits && newMarker.end >= duration) ? 1 : 0;
             const episodeMarkers = episodeMarkerMap[episodeId].existingMarkers;
-            if (!episodeMarkers || episodeMarkers.length === 0) {
-                this.#addMarkerStatement(transaction, episodeId, 0 /*newIndex*/, newStart, newEnd, markerType, final);
-                plainAdd.add(episodeId);
-                episodeMarkerMap[episodeId].isAdd = true;
-                continue;
-            }
 
             // Process merges and envelops.
-            const existingCount = episodeMarkers.length;
-            for (let i = 0; i < existingCount; ++i) {
-                const episodeMarker = episodeMarkers[i];
-                if (episodeMarker.end < newStart) {
-                    if (i === existingCount - 1) {
-                        // We're adding beyond the last marker
-                        this.#addMarkerStatement(transaction, episodeId, existingCount, newStart, newEnd, markerType, final);
-                        plainAdd.add(episodeId);
-                        episodeMarkerMap[episodeId].isAdd = true;
-                    }
+            const resolved = this.#resolveOverlap(episodeMarkers, newStart, newEnd, resolveType);
+            for (const deleted of resolved.deleted) {
+                transaction.addStatement(`DELETE FROM taggings WHERE id=?;`, [deleted.id]);
+                (episodeMarkerMap[episodeId].deletedMarkers ??= []).push(deleted);
+            }
 
-                    continue;
-                }
-
-                if (newStart <= episodeMarker.start ? newEnd >= episodeMarker.start : newStart <= episodeMarker.end) {
-                    // If we have a conflict here, we better be merging or overwriting.
-                    const isMerge = resolveType === BulkMarkerResolveType.Merge;
-                    if (!isMerge && resolveType !== BulkMarkerResolveType.Overwrite) {
-                        throw new ServerError(`Attempted to touch existing markers during a bulk add when the user didn't request it`, 500);
-                    }
-
-                    let endAdj = Math.max(newEnd, episodeMarker.end);
-                    while (i < existingCount - 1 && episodeMarkers[i + 1].start <= endAdj) {
-                        // Merge next marker into existing, deleting next marker.
-                        const nextMarker = episodeMarkers[++i];
-                        endAdj = Math.max(endAdj, nextMarker.end);
-                        transaction.addStatement(`DELETE FROM taggings WHERE id=?;`, [nextMarker.id]);
-                        (episodeMarkerMap[episodeId].deletedMarkers ??= []).push(nextMarker);
-                    }
-
-                    if (resolveType === BulkMarkerResolveType.Merge) {
-                        episodeMarker.start = Math.min(newStart, episodeMarker.start);
-                        episodeMarker.end = endAdj;
-                        transaction.addStatement(
-                            `UPDATE taggings SET time_offset=?, end_time_offset=? WHERE id=?;`,
-                            [episodeMarker.start, episodeMarker.end, episodeMarker.id]);
-                        episodeMarkerMap[episodeId].isAdd = false;
-                        mergeEdited.add(episodeMarker.id);
-                        break;
-                    } else {
-                        transaction.addStatement(`DELETE FROM taggings WHERE id=?;`, [episodeMarker.id]);
-                        (episodeMarkerMap[episodeId].deletedMarkers ??= []).push(episodeMarker);
-                    }
-                }
-
-                this.#addMarkerStatement(transaction, episodeId, i, newStart, newEnd, markerType, final);
+            const mergeTarget = resolved.mergeTarget;
+            if (mergeTarget) {
+                mergeTarget.start = resolved.start;
+                mergeTarget.end = resolved.end;
+                transaction.addStatement(
+                    `UPDATE taggings SET time_offset=?, end_time_offset=? WHERE id=?;`,
+                    [mergeTarget.start, mergeTarget.end, mergeTarget.id]);
+                episodeMarkerMap[episodeId].isAdd = false;
+                mergeEdited.add(mergeTarget.id);
+            } else {
+                this.#addMarkerStatement(transaction, episodeId, resolved.index, newStart, newEnd, markerType, final);
                 episodeMarkerMap[episodeId].isAdd = true;
                 plainAdd.add(episodeId);
-                break;
             }
         }
 
@@ -1992,6 +1993,163 @@ ORDER BY e.\`index\` ASC;`;
             episodeMap : episodeMarkerMap,
             ignoredEpisodes : Array.from(ignoredEpisodes)
         };
+    }
+
+    /**
+     * Determine how a new marker fits in with an item's existing markers, resolving any overlap with them.
+     * With Merge, the first overlapping marker is expanded to include the new marker (and any other markers
+     * that the expanded marker would overlap), and those other markers are deleted. With Overwrite, all
+     * markers that overlap the new marker are deleted. Any other resolve type throws if there's overlap.
+     *
+     * This doesn't modify anything, it just returns what needs to change.
+     * @template {{ start: number, end: number }} T
+     * @param {T[]} existingMarkers The item's existing markers, sorted by start time.
+     * @param {number} newStart The start of the new marker, in milliseconds.
+     * @param {number} newEnd The end of the new marker, in milliseconds.
+     * @param {number} resolveType The `BulkMarkerResolveType`.
+     * @returns {{ index: number, mergeTarget: T?, start: number, end: number, deleted: T[] }}
+     *          The index of the new marker, the existing marker to merge into (if any) along with the
+     *          merged marker's new start and end, and the existing markers that should be deleted. */
+    #resolveOverlap(existingMarkers, newStart, newEnd, resolveType) {
+        const result = { index : existingMarkers.length, mergeTarget : null, start : newStart, end : newEnd, deleted : [] };
+        const existingCount = existingMarkers.length;
+        for (let i = 0; i < existingCount; ++i) {
+            const existing = existingMarkers[i];
+            if (existing.end < newStart) {
+                continue;
+            }
+
+            result.index = i;
+            if (!markersOverlap(newStart, newEnd, existing)) {
+                // The first marker after the new one, nothing to resolve.
+                break;
+            }
+
+            // If we have a conflict here, we better be merging or overwriting.
+            const isMerge = resolveType === BulkMarkerResolveType.Merge;
+            if (!isMerge && resolveType !== BulkMarkerResolveType.Overwrite) {
+                throw new ServerError(`Attempted to touch existing markers when the user didn't request it`, 500);
+            }
+
+            // When merging, the merged marker might overlap additional markers, which are merged in as well.
+            // When overwriting, only remove markers that overlap the new marker itself.
+            let endAdj = isMerge ? Math.max(newEnd, existing.end) : newEnd;
+            if (!isMerge) {
+                result.deleted.push(existing);
+            }
+
+            while (i < existingCount - 1 && existingMarkers[i + 1].start <= endAdj) {
+                const nextMarker = existingMarkers[++i];
+                endAdj = isMerge ? Math.max(endAdj, nextMarker.end) : endAdj;
+                result.deleted.push(nextMarker);
+            }
+
+            if (isMerge) {
+                result.mergeTarget = existing;
+                result.start = Math.min(newStart, existing.start);
+                result.end = endAdj;
+            }
+
+            break;
+        }
+
+        return result;
+    }
+
+    /**
+     * Add a marker to an episode/movie, or edit one of its existing markers, resolving any overlap with the item's
+     * other markers using the same rules as bulk add (see #resolveOverlap). All marker changes, including any
+     * necessary reindexing, are made in a single transaction.
+     *
+     * When adding a marker with Merge, the new marker is merged into the existing marker it overlaps, like bulk add.
+     * When editing a marker with Merge, the edited marker is kept, and absorbs the markers it overlaps.
+     * @param {number} metadataId The episode/movie the marker belongs to.
+     * @param {number?} editId The id of the marker to edit, or null to add a new marker.
+     * @param {number} startMs The start of the marker, in milliseconds.
+     * @param {number} endMs The end of the marker, in milliseconds.
+     * @param {string} markerType The type of marker.
+     * @param {number} final Whether this is a Credits marker that goes to the end of the item.
+     * @param {number} resolveType The `BulkMarkerResolveType`. Fail, Merge, or Overwrite.
+     * @returns {SingleMarkerResolveResult} */
+    resolveSingleMarker(metadataId, editId, startMs, endMs, markerType, final, resolveType) {
+        const typeInfo = this.#mediaTypeFromId(metadataId);
+        if (MetadataBaseTypes.indexOf(typeInfo.metadata_type) === -1) {
+            throw new ServerError(`Attempting to add marker to a media item that's not a base type!`, 400);
+        }
+
+        /** @type {(RawMarkerData & { newIndex?: number })[]} */
+        const allMarkers = this.getBaseTypeMarkers(metadataId, typeInfo.metadata_type);
+        const edited = allMarkers.find(m => m.id === editId); // undefined when adding a marker
+        if (editId !== null && !edited) {
+            throw new ServerError(`Marker ${editId} not found for item ${metadataId}`, 400);
+        }
+
+        const others = allMarkers.filter(m => m !== edited).sort((a, b) => a.start - b.start);
+        if (resolveType === BulkMarkerResolveType.Fail) {
+            throwIfOverlapping(others, startMs, endMs);
+        }
+
+        const resolved = this.#resolveOverlap(others, startMs, endMs, resolveType);
+        const deleted = resolved.deleted;
+        let target = edited;
+        if (resolved.mergeTarget) {
+            if (edited) {
+                // The edited marker absorbs the marker it was merged into. If that was the final
+                // credits marker, the edited one is now.
+                deleted.unshift(resolved.mergeTarget);
+                final = (markerType === MarkerType.Credits && deleted.some(m => m.final)) ? 1 : final;
+            } else {
+                target = resolved.mergeTarget;
+            }
+        }
+
+        const previous = target ? { start : target.start, end : target.end } : null;
+        const transaction = new TransactionBuilder(this.#database);
+        for (const marker of deleted) {
+            transaction.addStatement(`DELETE FROM taggings WHERE id=?;`, [marker.id]);
+        }
+
+        if (target) {
+            // Either the new range of the edited marker, or the range of the merged marker.
+            target.start = resolved.start;
+            target.end = resolved.end;
+        }
+
+        if (edited) {
+            edited.marker_type = markerType;
+            edited.final = final;
+            transaction.addStatement(
+                'UPDATE taggings SET text=?, time_offset=?, end_time_offset=?, extra_data=? WHERE id=?;',
+                [markerType, edited.start, edited.end, ExtraData.get(markerType, final), edited.id]);
+        } else if (target) {
+            transaction.addStatement(
+                `UPDATE taggings SET time_offset=?, end_time_offset=? WHERE id=?;`,
+                [target.start, target.end, target.id]);
+        }
+
+        const deletedIds = new Set(deleted.map(m => m.id));
+        const remaining = allMarkers.filter(m => !deletedIds.has(m.id));
+        const added = target ? null : { start : startMs, end : endMs };
+        if (added) {
+            remaining.push(added);
+        }
+
+        this.#addReindexStatements(transaction, remaining);
+        if (added) {
+            if (final && added.newIndex !== remaining.length - 1) {
+                throw new ServerError(`Attempting to make a new marker final, but it won't be the last marker of the item.`, 400);
+            }
+
+            this.#addMarkerStatement(transaction, metadataId, added.newIndex, startMs, endMs, markerType, final);
+        }
+
+        transaction.exec();
+        this.syncExtraData([metadataId]);
+
+        remaining.forEach(m => delete m.newIndex);
+        const marker = target ?? this.#getNewMarker(metadataId, startMs, endMs, typeInfo.metadata_type);
+
+        return { marker : marker, isAdd : !target, deleted : deleted, previous : previous };
     }
 
     /**
