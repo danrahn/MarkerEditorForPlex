@@ -5,7 +5,7 @@ import { PostCommands } from '../../Shared/PostCommands.js';
 import TestBase, { ExpectLog } from '../TestBase.js';
 import TestHelpers from '../TestHelpers.js';
 
-import { ConsoleLog } from '../../Shared/ConsoleLog.js';
+import { BaseLog, ConsoleLog } from '../../Shared/ConsoleLog.js';
 
 /** @typedef {!import('../../Shared/PlexTypes').SerializedEpisodeData} SerializedEpisodeData */
 /** @typedef {!import('../../Shared/PlexTypes').SerializedMarkerData} SerializedMarkerData */
@@ -34,6 +34,8 @@ class BulkDeleteTest extends TestBase {
             this.bulkDeleteAdMarkersDoesNotTouchIntroOrCreditsTest,
             this.bulkDeleteDryRunDoesNotModifyDbTest,
             this.bulkDeleteEpisodeWithNoMarkersIsNoOpTest,
+            this.dryRunEpisodeDataForNonMatchingMarkersTest,
+            this.dryRunNothingToDeleteSkipsEpisodeQueryTest,
         ];
     }
 
@@ -361,6 +363,37 @@ class BulkDeleteTest extends TestBase {
         const deletedLength = response.deletedMarkers ? response.deletedMarkers.length : undefined;
         TestHelpers.verify(deletedLength === 0,
             `Expected 0 deletions for marker-less episode, found ${deletedLength}.`);
+    }
+
+    /**
+     * A dry run returns every marker for the item, so it should also return episode data for every
+     * marker's episode, even ones that don't match applyTo or are in the ignore list. */
+    async dryRunEpisodeDataForNonMatchingMarkersTest() {
+        const show = TestBase.DefaultMetadata.Show3;
+        // Only S1E2 has credits, and S1E1's intro is ignored, so S1E1/S2E1 only have markers that won't be deleted.
+        const response = await this.#bulkDelete(show.Id, true /*dryRun*/, MarkerEnum.Credits, [show.Season1.Episode1.Marker1.Id]);
+        const length = response?.markers?.length;
+        TestHelpers.verify(length === 5, `Expected 5 markers in dry run, found ${length}`);
+        for (const marker of response.markers) {
+            TestHelpers.verify(response.episodeData?.[marker.parentId],
+                `Expected dry run to have episode data for ${marker.parentId} (marker ${marker.id}), didn't find any.`);
+        }
+
+        const episodeCount = Object.keys(response.episodeData).length;
+        TestHelpers.verify(episodeCount === 3, `Expected data for 3 episodes, found ${episodeCount}.`);
+    }
+
+    /**
+     * A dry run on an item without any markers shouldn't try to look up episode data for an empty list. */
+    async dryRunNothingToDeleteSkipsEpisodeQueryTest() {
+        const episode = TestBase.DefaultMetadata.Show1.Season1.Episode1; // No seeded markers
+        BaseLog.reset();
+        using _expectNoWarn = new ExpectLog(ConsoleLog.Level.Warn, 0);
+        const response = await this.#bulkDelete(episode.Id, true /*dryRun*/);
+        const length = response?.markers?.length;
+        TestHelpers.verify(length === 0, `Expected 0 markers in dry run, found ${length}`);
+        const episodeCount = Object.keys(response.episodeData ?? { invalid : true }).length;
+        TestHelpers.verify(episodeCount === 0, `Expected no episode data, found ${episodeCount}.`);
     }
 
     /**

@@ -445,13 +445,11 @@ function bulkDelete(metadataId, dryRun, applyTo, ignoredMarkerIds) {
         ignoreSet.add(markerId);
     }
 
-    const episodeIds = new Set();
     const toDelete = [];
     /** @type {{[episodeId: number]: RawMarkerData[]}} */
     const markerCounts = {};
     for (const marker of markerInfo.markers) {
         if (!ignoreSet.has(marker.id) && MarkerEnum.typeMatch(marker.marker_type, applyTo)) {
-            episodeIds.add(marker.parent_id);
             toDelete.push(marker);
         }
 
@@ -464,14 +462,19 @@ function bulkDelete(metadataId, dryRun, applyTo, ignoredMarkerIds) {
         // and associated episode data for the customization table
         /** @type {SerializedMarkerData[]} */
         const serializedMarkers = [];
+        const episodeIds = new Set();
         for (const marker of markerInfo.markers) {
             serializedMarkers.push(new MarkerData(marker));
+            episodeIds.add(marker.parent_id);
         }
 
         /** @type {{ [episodeId: number]: EpisodeData }} */
         const serializedEpisodeData = {};
-        const rawEpisodeData = PlexQueries.getEpisodesFromList(Array.from(episodeIds));
-        rawEpisodeData.forEach(e => serializedEpisodeData[e.id] = new EpisodeData(e));
+        if (episodeIds.size > 0) {
+            const rawEpisodeData = PlexQueries.getEpisodesFromList(Array.from(episodeIds));
+            rawEpisodeData.forEach(e => serializedEpisodeData[e.id] = new EpisodeData(e));
+        }
+
         return {
             markers : serializedMarkers,
             deletedMarkers : [],
