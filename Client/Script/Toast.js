@@ -1,5 +1,8 @@
 import { $, $clear, $div } from './HtmlHelpers.js';
 import { animate } from './AnimationHelpers.js';
+import { ContextualLog } from '/Shared/ConsoleLog.js';
+
+const Log = ContextualLog.Create('Toast');
 
 /** @enum */
 export const ToastType = {
@@ -73,8 +76,15 @@ export class Toast {
                 msg.style.opacity = 1;
 
                 const start = Date.now();
-                await options.promise;
-                await options.onResolve?.();
+                try {
+                    await options.promise;
+                    await options.onResolve?.();
+                } catch (err) {
+                    // Always dismiss the toast, even if the operation we were waiting on failed.
+                    // Swallow the error, since rethrowing here would leave show()'s promise unsettled.
+                    Log.warn(err, 'Toast promise or onResolve failed, dismissing toast');
+                }
+
                 const remaining = Math.max(options.minDuration - (Date.now() - start), options.dismissDelay);
                 if (remaining > 0) {
                     await new Promise(r => { setTimeout(r, remaining); });
