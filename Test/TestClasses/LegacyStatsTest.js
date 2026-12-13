@@ -22,6 +22,8 @@ class LegacyStatsTest extends TestBase {
             this.bulkAddUpdatesStatsTest,
             this.restorePurgeUpdatesStatsTest,
             this.redeleteUpdatesStatsTest,
+            this.addDeleteCreditsUpdatesStatsTest,
+            this.editTypeUpdatesStatsTest,
         ];
     }
 
@@ -140,9 +142,31 @@ class LegacyStatsTest extends TestBase {
     }
 
     /**
+     * Adding and deleting a non-intro marker should update the cached stats. */
+    async addDeleteCreditsUpdatesStatsTest() {
+        const episode = TestBase.DefaultMetadata.Show1.Season1.Episode2;
+        let before = await this.send(PostCommands.GetStats, { id : 1 });
+        const marker = await this.addMarker(episode.Id, 100000, 110000, 'credits');
+        before = await this.#verifyCachedStatsChanged(1, before);
+        await this.send(PostCommands.DeleteMarker, { id : marker.id });
+        await this.#verifyCachedStatsChanged(1, before);
+    }
+
+    /**
+     * Changing a marker's type should update the cached stats. */
+    async editTypeUpdatesStatsTest() {
+        const episode = TestBase.DefaultMetadata.Show1.Season1.Episode2;
+        const marker = await this.addMarker(episode.Id, 100000, 110000);
+        const before = await this.send(PostCommands.GetStats, { id : 1 });
+        await this.send(PostCommands.EditMarker, { id : marker.id, type : 'credits', start : 100000, end : 110000, final : 0 });
+        await this.#verifyCachedStatsChanged(1, before);
+    }
+
+    /**
      * Verify that cached stats changed from the given stats, and match freshly calculated stats.
      * @param {number} sectionId
-     * @param {{[key: number]: number}} before The stats before the change. */
+     * @param {{[key: number]: number}} before The stats before the change.
+     * @returns {Promise<{[key: number]: number}>} The recalculated stats. */
     async #verifyCachedStatsChanged(sectionId, before) {
         const cached = await this.send(PostCommands.GetStats, { id : sectionId });
         LegacyMarkerBreakdown.Clear();
@@ -151,6 +175,7 @@ class LegacyStatsTest extends TestBase {
             `Expected stats to change, found ${JSON.stringify(expected)} both times.`);
         TestHelpers.verify(JSON.stringify(cached) === JSON.stringify(expected),
             `Expected cached stats ${JSON.stringify(cached)} to match recalculated stats ${JSON.stringify(expected)}.`);
+        return expected;
     }
 
     /**

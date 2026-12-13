@@ -91,19 +91,18 @@ function bulkAddPostProcess(addResult, previousMarkers) {
         if (episodeData.deletedMarkers) deletes.push(...episodeData.deletedMarkers);
     });
 
-    /** @type {{[episodeId: number]: RawMarkerData[]}} */
-    const markerCounts = {};
     /** @type {OldMarkerTimings} */
     const oldMarkerTimings = {};
     for (const marker of previousMarkers) {
-        markerCounts[marker.parent_id] ??= 0;
-        ++markerCounts[marker.parent_id];
         oldMarkerTimings[marker.id] = { start : marker.start, end : marker.end };
     }
 
+    // Don't bother updating legacy stats piece by piece, just force them to be recalculated.
+    for (const marker of [...adds, ...edits, ...deletes]) {
+        delete LegacyMarkerBreakdown.Cache[marker.sectionId];
+    }
+
     for (const add of adds) {
-        markerCounts[add.parentId] ??= 0;
-        LegacyMarkerBreakdown.Update(add, markerCounts[add.parentId]++, 1);
         MarkerCache?.addMarkerToCache({
             // Gross, but need to convert from MarkerData to RawMarkerData
             id : add.id,
@@ -123,9 +122,6 @@ function bulkAddPostProcess(addResult, previousMarkers) {
 
     for (const deleted of deletes) {
         MarkerCache?.removeMarkerFromCache(deleted.id);
-        // TODO: Remove LegacyMarkerBreakdown. Forcing full marker enumeration makes things much easier,
-        //       but I don't have a large enough real-world database to test this on (100K+ episodes)
-        LegacyMarkerBreakdown.Update(deleted, markerCounts[deleted.parentId]--, -1);
     }
 
     BackupManager.recordAdds(adds);
@@ -204,10 +200,9 @@ function addMarker(markerType, metadataId, startMs, endMs, final) {
     }
 
     const addResult = PlexQueries.addMarker(metadataId, startMs, endMs, markerType, final);
-    const allMarkers = addResult.allMarkers;
     const newMarker = addResult.newMarker;
     const markerData = new MarkerData(newMarker);
-    LegacyMarkerBreakdown.Update(markerData, allMarkers.length - 1, 1 /*delta*/);
+    delete LegacyMarkerBreakdown.Cache[markerData.sectionId];
     MarkerCache?.addMarkerToCache(newMarker);
     BackupManager.recordAdds([markerData]);
     Log.info(`Added ${markerType} marker to item ${metadataId} [${startMs}-${endMs}]`);
@@ -266,6 +261,10 @@ function editMarker(markerType, markerId, startMs, endMs, final) {
     const newMarkerRaw = PlexQueries.getSingleMarker(markerId);
     const newMarker = new MarkerData(newMarkerRaw);
     MarkerCache?.updateMarkerInCache(markerId, newMarkerRaw.marker_type, newMarkerRaw.start, newMarkerRaw.end);
+    if (newMarkerRaw.marker_type !== currentMarker.marker_type) {
+        delete LegacyMarkerBreakdown.Cache[newMarkerRaw.section_id];
+    }
+
     const oldStart = currentMarker.start;
     const oldEnd = currentMarker.end;
     BackupManager.recordEdits([newMarker], { [newMarker.id] : { start : oldStart, end : oldEnd } });
@@ -301,7 +300,7 @@ function deleteMarker(markerId) {
 
     const deletedMarker = new MarkerData(markerToDelete);
     MarkerCache?.removeMarkerFromCache(markerId);
-    LegacyMarkerBreakdown.Update(deletedMarker, allMarkers.length, -1 /*delta*/);
+    delete LegacyMarkerBreakdown.Cache[deletedMarker.sectionId];
     BackupManager.recordDeletes([deletedMarker]);
     Log.info(`Deleted marker from item ${markerToDelete.parent_id} [${markerToDelete.start}-${markerToDelete.end}]`);
     return deletedMarker;
@@ -446,15 +445,10 @@ function bulkDelete(metadataId, dryRun, applyTo, ignoredMarkerIds) {
     }
 
     const toDelete = [];
-    /** @type {{[episodeId: number]: RawMarkerData[]}} */
-    const markerCounts = {};
     for (const marker of markerInfo.markers) {
         if (!ignoreSet.has(marker.id) && MarkerEnum.typeMatch(marker.marker_type, applyTo)) {
             toDelete.push(marker);
         }
-
-        markerCounts[marker.parent_id] ??= 0;
-        ++markerCounts[marker.parent_id];
     }
 
     if (dryRun) {
@@ -502,7 +496,7 @@ function bulkDelete(metadataId, dryRun, applyTo, ignoredMarkerIds) {
     for (const deletedMarker of toDelete) {
         const nonRaw = new MarkerData(deletedMarker);
         MarkerCache?.removeMarkerFromCache(deletedMarker.id);
-        LegacyMarkerBreakdown.Update(nonRaw, markerCounts[deletedMarker.parent_id]--, -1);
+        delete LegacyMarkerBreakdown.Cache[nonRaw.sectionId];
         deleted.push(nonRaw);
     }
 

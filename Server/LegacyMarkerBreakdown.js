@@ -1,5 +1,3 @@
-import { BaseLog } from '../Shared/ConsoleLog.js';
-
 /**
  * Manages cached marker breakdown stats, used when extendedMarkerStats are disabled.
  */
@@ -14,30 +12,6 @@ class LegacyMarkerBreakdown {
      * Clear out the current cache, e.g. in preparation for a server restart. */
     static Clear() {
         LegacyMarkerBreakdown.Cache = {};
-    }
-
-    /**
-     * Ensure our marker bucketing stays up to date after the user adds or deletes markers.
-     * @param {MarkerData} marker The marker that changed.
-     * @param {number} oldMarkerCount The old marker count bucket.
-     * @param {number} delta The change from the old marker count, -1 for marker removals, 1 for additions. */
-    static Update(marker, oldMarkerCount, delta) {
-        const section = marker.sectionId;
-        const cache = LegacyMarkerBreakdown.Cache[section];
-        if (!cache) {
-            return;
-        }
-
-        if (!(oldMarkerCount in cache)) {
-            BaseLog.warn(`LegacyMarkerBreakdown::updateMarkerBreakdownCache: no bucket for oldMarkerCount. That's not right!`);
-            cache[oldMarkerCount] = 1; // Bring it down to zero I guess.
-        }
-
-        --cache[oldMarkerCount];
-
-        const newMarkerCount = oldMarkerCount + delta;
-        cache[newMarkerCount] ??= 0;
-        ++cache[newMarkerCount];
     }
 }
 
