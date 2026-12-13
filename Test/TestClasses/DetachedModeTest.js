@@ -78,6 +78,11 @@ class DetachedModeTest extends TestBase {
             this.detachedUndoKeepsMarkerStatsInSyncTest,
             this.detachedCommitMergesWithLiveChangesTest,
             this.detachedCommitOverwriteReplacesLiveChangesTest,
+            this.detachedCommitAppliesStagedEditTest,
+            this.detachedCommitMergeEditOfRecreatedMarkerTest,
+            this.detachedCommitOverwriteEditOfRecreatedMarkerTest,
+            this.detachedCommitMergeDeleteOfRecreatedMarkerTest,
+            this.detachedCommitOverwriteDeleteOfRecreatedMarkerTest,
             this.detachedCommitKeepsAddAtEditedMarkersOldPositionTest,
             this.detachedCommitKeepsIdenticalReAddWithOtherChangesTest,
             this.detachedCommitIdenticalReAddMatchesBackupTest,
@@ -1237,17 +1242,135 @@ INSERT INTO actions (
     }
 
     /**
-     * Committing with the overwrite resolution should replace live changes with the detached copy. */
+     * Committing with the overwrite resolution should replace live changes with the detached copy. Markers Plex
+     * added are deleted, markers Plex changed are reverted, and markers Plex deleted are added back along with ours. */
     async detachedCommitOverwriteReplacesLiveChangesTest() {
-        const episodeId = TestBase.DefaultMetadata.Show1.Season1.Episode1.Id;
-        await this.send(PostCommands.DetachedStart);
-        await this.addMarker(episodeId, 1000, 5000, 'intro');
-        this.#insertLiveMarker(episodeId, 'credits', 500000, 590000);
+        const deleted = await this.addMarker(Episode1, 0, 5000, 'intro');
+        const changed = await this.addMarker(Episode1, 400000, 450000, 'credits');
+        const checkpoint = await this.#startSession();
+        const added = await this.addMarker(Episode1, 100000, 110000, 'intro');
 
-        await this.send(PostCommands.DetachedCommit, { resolution : DetachedConflictResolution.Overwrite });
-        const live = this.#liveMarkers(episodeId);
-        TestHelpers.verify(live.length === 1 && live[0].text === 'intro' && live[0].start === 1000,
-            `Expected only the staged intro after overwrite, found ${JSON.stringify(live)}.`);
+        // Simulate Plex deleting and changing existing markers, and adding one that doesn't have the same id as ours.
+        this.testDb.run('DELETE FROM taggings WHERE id=?;', [deleted.id]);
+        this.testDb.run('UPDATE taggings SET time_offset=410000, end_time_offset=460000 WHERE id=?;', [changed.id]);
+        this.#useLiveIds(1);
+        const creditsId = this.#insertLiveMarker(Episode1, 'credits', 500000, 590000);
+        TestHelpers.verify(creditsId !== added.id, `Expected the live marker to have a different id than ${added.id}.`);
+
+        const result = await this.#previewAndCommit(DetachedConflictResolution.Overwrite);
+        TestHelpers.verify(result.conflicts === 1 && result.deletedMarkers === 1 && result.updatedMarkers === 1
+            && result.insertedMarkers === 2 && result.remappedMarkerIds === 1,
+        `Expected an overwrite with one delete, one update, two inserts, and one remapped id, found ${JSON.stringify(result)}.`);
+
+        // Our new marker's id was taken in live, so it gets a new one.
+        const addedId = this.#liveMarkers(Episode1).find(marker => marker.start === 100000)?.id;
+        TestHelpers.verify(addedId !== added.id, `Expected the staged marker to get a new id, found ${addedId}.`);
+        this.#verifyLiveMarkers(Episode1, [
+            { id : deleted.id, text : 'intro', start : 0, end : 5000 },
+            { id : addedId, text : 'intro', start : 100000, end : 110000 },
+            { id : changed.id, text : 'credits', start : 400000, end : 450000 },
+        ]);
+        this.#verifySessionActions(checkpoint, [addedId]);
+        await this.#verifyPurgeAndRestore(Episode1, addedId);
+    }
+
+    /**
+     * Committing a staged edit should update the live marker in place, including its type and whether it's final,
+     * alongside other staged changes to the same item. */
+    async detachedCommitAppliesStagedEditTest() {
+        const edited = await this.addMarker(Episode1, 1000, 5000, 'intro');
+        const deleted = await this.addMarker(Episode1, 100000, 110000, 'intro');
+        const untouched = await this.addMarker(Episode3, 1000, 5000, 'intro');
+        await this.#startSession();
+        await this.editMarker(edited.id, 500000, 600000, 'credits', true /*final*/);
+        await this.send(PostCommands.DeleteMarker, { id : deleted.id });
+        const added = await this.addMarker(Episode1, 200000, 210000, 'commercial');
+
+        const result = await this.#previewAndCommit();
+        TestHelpers.verify(result.conflicts === 0 && result.parentCount === 1 && result.updatedMarkers === 1
+            && result.insertedMarkers === 1 && result.deletedMarkers === 1 && result.remappedMarkerIds === 0,
+        `Expected a commit with one update, insert, and delete, found ${JSON.stringify(result)}.`);
+        this.#verifyLiveMarkers(Episode1, [
+            { id : added.id, text : 'commercial', start : 200000, end : 210000 },
+            { id : edited.id, text : 'credits', start : 500000, end : 600000 },
+        ]);
+        this.#verifyLiveMarkers(Episode3, [{ id : untouched.id, text : 'intro', start : 1000, end : 5000 }]);
+
+        const extraData = this.testDb.get('SELECT extra_data FROM taggings WHERE id=?;', [edited.id]).extra_data;
+        TestHelpers.verify(extraData === ExtraData.get('credits', true /*final*/),
+            `Expected the edited marker to be final credits, found extra_data ${extraData}.`);
+        const [marker] = (await this.send(PostCommands.Query, { keys : Episode1 }))[Episode1].filter(m => m.id === edited.id);
+        TestHelpers.verify(marker?.markerType === 'credits' && marker.isFinal,
+            `Expected the edited marker to be final credits, found ${JSON.stringify(marker)}.`);
+        await this.#verifyNoPurges(Episode1);
+    }
+
+    /**
+     * Plex can delete a marker and create it again with a new id (e.g. when analyzing an item again) while we've
+     * edited it. Merging keeps Plex's marker and adds our edited one back. */
+    detachedCommitMergeEditOfRecreatedMarkerTest() {
+        return this.#commitChangeToRecreatedMarker(DetachedConflictResolution.Merge, true /*edit*/);
+    }
+
+    /**
+     * Same as above, but overwriting, which only keeps our edited marker. */
+    detachedCommitOverwriteEditOfRecreatedMarkerTest() {
+        return this.#commitChangeToRecreatedMarker(DetachedConflictResolution.Overwrite, true /*edit*/);
+    }
+
+    /**
+     * Same as above, but we deleted the marker. There's nothing left to delete when merging, so Plex's marker is kept. */
+    detachedCommitMergeDeleteOfRecreatedMarkerTest() {
+        return this.#commitChangeToRecreatedMarker(DetachedConflictResolution.Merge, false /*edit*/);
+    }
+
+    /**
+     * Same as above, but overwriting, which deletes Plex's marker. */
+    detachedCommitOverwriteDeleteOfRecreatedMarkerTest() {
+        return this.#commitChangeToRecreatedMarker(DetachedConflictResolution.Overwrite, false /*edit*/);
+    }
+
+    /**
+     * Edit or delete an existing marker, then have Plex recreate it with a new id before committing.
+     * @param {string} resolution
+     * @param {boolean} edit Whether to edit the marker instead of deleting it. */
+    async #commitChangeToRecreatedMarker(resolution, edit) {
+        const marker = await this.addMarker(Episode1, 1000, 5000, 'intro');
+        const checkpoint = await this.#startSession();
+        if (edit) {
+            await this.editMarker(marker.id, 2000, 6000, 'intro');
+        } else {
+            await this.send(PostCommands.DeleteMarker, { id : marker.id });
+        }
+
+        // Make sure Plex's new marker doesn't get the old marker's id.
+        this.#useLiveIds(1);
+        this.testDb.run('DELETE FROM taggings WHERE id=?;', [marker.id]);
+        const recreatedId = this.#insertLiveMarker(Episode1, 'intro', 1000, 5000);
+        TestHelpers.verify(recreatedId !== marker.id, `Expected the recreated marker to have a different id than ${marker.id}.`);
+
+        const merge = resolution === DetachedConflictResolution.Merge;
+        const result = await this.#previewAndCommit(resolution);
+        const expected = { conflicts : 1, insertedMarkers : edit ? 1 : 0, updatedMarkers : 0, deletedMarkers : merge ? 0 : 1 };
+        TestHelpers.verify(Object.entries(expected).every(([key, value]) => result[key] === value) && result.remappedMarkerIds === 0,
+            `Expected commit to match ${JSON.stringify(expected)}, found ${JSON.stringify(result)}.`);
+
+        const live = [];
+        if (merge) {
+            live.push({ id : recreatedId, text : 'intro', start : 1000, end : 5000 });
+        }
+
+        if (edit) {
+            live.push({ id : marker.id, text : 'intro', start : 2000, end : 6000 });
+        }
+
+        this.#verifyLiveMarkers(Episode1, live);
+        if (edit) {
+            this.#verifySessionActions(checkpoint, [marker.id]);
+            await this.#verifyPurgeAndRestore(Episode1, marker.id);
+        } else {
+            await this.#verifyPurgedIds(Episode1, []);
+        }
     }
 
     /**
