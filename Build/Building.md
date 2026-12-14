@@ -60,8 +60,11 @@ node Build/build.js [platform] [arch] [compress] [debug]
 Because the binaries aren't signed, macOS probably won't allow the binary to run out-of-the-box, so an extra script, `start.command`, is bundled. It's a first-run helper that:
 
 1. Removes quarantine attributes from the extracted folder.
-2. Applies ad-hoc signatures to `MarkerEditor` and bundled `.node` files.
-3. Launches `MarkerEditor`.
+2. Applies ad-hoc signatures to `MarkerEditor` (if it isn't already signed) and bundled `.node` files.
+3. Runs `MarkerEditor --version` as a quick test, retrying up to three times. If the user ran `MarkerEditor` directly before `start.command`, Gatekeeper blocked it, and it also blocks the first launch after the quarantine is removed and the binary signed. The second launch succeeds, so the throwaway test run absorbs that block.
+4. Launches `MarkerEditor`.
+
+The packaged README tells macOS users to always start with `start.command`. Without a Developer ID signature and notarization, there's no way to make a downloaded `MarkerEditor` launch cleanly on its own.
 
 All-in-one release matrix example (build + pack for win/mac/linux x64+arm64):
 

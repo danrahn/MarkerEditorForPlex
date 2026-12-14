@@ -44,7 +44,8 @@ export default [{
         indent : ['error', 4, { SwitchCase : 1, ObjectExpression : 'first' }],
         'key-spacing' : ['error', { beforeColon : true, mode : 'minimum' }],
         'keyword-spacing' : 'error',
-        'linebreak-style' : ['error', 'windows'],
+        // Line endings are normalized by .gitattributes, so each platform checks out its native style.
+        'linebreak-style' : 'off',
         'logical-assignment-operators' : ['error', 'always'],
         'max-len' : ['error', { code : 140 }],
         'max-nested-callbacks' : ['error', 3],

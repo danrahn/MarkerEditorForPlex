@@ -18,6 +18,7 @@ import webpack from 'webpack';
 /** @typedef {!import('webpack').Stats} Stats */
 
 import { applyWindowsResources } from './stampWindowsResources.js';
+import { ensureValidMachOSea } from './MachOFixups.js';
 import ReadMeGenerator from './ReadMeGenerator.cjs';
 import { writeTarGz } from './TarWriter.js';
 
@@ -581,11 +582,20 @@ function writeReadme(targetPlatform) {
             recipe = `-:-Welcome to Marker Editor for Plex!`;
             break;
         case 'darwin':
-            recipe = `Welcome to Marker Editor for Plex! On macOS, run ${macLauncherName()} on first launch.
-||It will remove quarantine metadata and apply ad-hoc signatures before starting MarkerEditor:
+            recipe = `-:-Welcome to Marker Editor for Plex!
 !
-   ~ $ chmod +x ./${macLauncherName()}
-   MarkerEditorForPlex $ ./${macLauncherName()}`;
+IMPORTANT: On macOS, always start Marker Editor with ${macLauncherName()}, not by running
+||${targetBinaryName(targetPlatform)} directly. From Terminal:
+!
+   ~ $ cd /path/to/MarkerEditorForPlex
+   MarkerEditorForPlex $ ./${macLauncherName()}
+!
+${targetBinaryName(targetPlatform)} isn't signed by a registered Apple developer, so macOS blocks it
+||until ${macLauncherName()} removes the download quarantine and signs it for this Mac.
+!
+If you already ran ${targetBinaryName(targetPlatform)} directly and macOS said it couldn't be opened
+||(or Terminal printed "Killed: 9"), run ${macLauncherName()} anyway. It recovers from that.
+||If macOS still refuses, open System Settings > Privacy & Security and click "Open Anyway".`;
             break;
         case 'linux':
             recipe = `Welcome to Marker Editor for Plex! If double-clicking MarkerEditor doesn't start
@@ -641,13 +651,28 @@ if command -v xattr >/dev/null 2>&1; then
 fi
 
 if command -v codesign >/dev/null 2>&1; then
-    codesign --force --sign - --timestamp=none "$BIN" 2>/dev/null || true
+    # Signing the full binary takes a moment, so skip it if it's already signed.
+    if ! codesign -d "$BIN" >/dev/null 2>&1; then
+        codesign --force --sign - --timestamp=none "$BIN" 2>/dev/null || true
+    fi
+
     if [[ -d "$SCRIPT_DIR/node_modules" ]]; then
         find "$SCRIPT_DIR/node_modules" -name '*.node' -print0 2>/dev/null | while IFS= read -r -d '' addon; do
             codesign --force --sign - --timestamp=none "$addon" 2>/dev/null || true
         done
     fi
 fi
+
+# If ${targetBinary} was run directly before this script, Gatekeeper blocked it, and it blocks the next
+# launch as well even after the quarantine is removed and the binary is signed. Do a quick test run first,
+# retrying if it's killed, so the real launch below isn't the one that gets blocked.
+for _ in 1 2 3; do
+    if ("$BIN" --version >/dev/null 2>&1) 2>/dev/null; then
+        break
+    fi
+
+    sleep 1
+done
 
 exec "$BIN" "$@"
 `;
@@ -737,6 +762,10 @@ async function packTarget(dist, targetPlatform, targetArch) {
 async function buildExecutable(msg, targetPlatform, targetArch, nodeVersionOverride=null) {
     msg('Building exe');
     const targetNodeVersion = await toExe(targetPlatform, targetArch, nodeVersionOverride);
+    if (targetPlatform === 'darwin') {
+        // postject can't add the SEA blob to every Node binary without breaking it. Fails the build if it can't be fixed.
+        ensureValidMachOSea(resolve(buildDir, `../dist/${targetBinaryName(targetPlatform)}`), { verbose });
+    }
 
     msg('Copying native modules');
     await copyNativeModules(targetArch, targetPlatform, targetNodeVersion);
