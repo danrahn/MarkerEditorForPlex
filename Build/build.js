@@ -19,6 +19,7 @@ import webpack from 'webpack';
 
 import { applyWindowsResources } from './stampWindowsResources.js';
 import ReadMeGenerator from './ReadMeGenerator.cjs';
+import { writeTarGz } from './TarWriter.js';
 
 /**
  * @typedef {{
@@ -540,12 +541,24 @@ function getPackCommand(dist, targetPlatform, zipName) {
             `${q(`${dist}/README.txt`)} ${q(`${dist}/${targetBinary}`)}`;
     }
 
-    if (targetPlatform === 'darwin') {
-        return `tar -C ${q(dist)} -czvf ${q(`${dist}/${zipName}.tar.gz`)} node_modules README.txt ` +
-            `${q(macLauncherName())} ${q(targetBinary)}`;
+    throw new Error(`getPackCommand: ${targetPlatform} targets are packed with writeTarGz`);
+}
+
+/**
+ * Pack a Linux or macOS target into a .tar.gz, marking the binary and its launch script as executable.
+ * @param {string} dist
+ * @param {SupportedPlatform} targetPlatform
+ * @param {string} zipName */
+function packTarGz(dist, targetPlatform, zipName) {
+    const targetBinary = targetBinaryName(targetPlatform);
+    const launcher = targetPlatform === 'darwin' ? macLauncherName() : 'start.sh';
+    const entries = ['node_modules', launcher, 'README.txt', targetBinary];
+    const outFile = join(dist, `${zipName}.tar.gz`);
+    if (verbose) {
+        console.log(`Writing "${outFile}" (${entries.join(', ')})`);
     }
 
-    return `tar -C ${q(dist)} -czvf ${q(`${dist}/${zipName}.tar.gz`)} node_modules start.sh README.txt ${q(targetBinary)}`;
+    writeTarGz(outFile, dist, entries, new Set([launcher, targetBinary]));
 }
 
 /**
@@ -583,7 +596,11 @@ function writeReadme(targetPlatform) {
 2. Open a new terminal window, navigate to the folder with MarkerEditor, and execute it from there:!!3
 !
    ~ $ cd /path/to/MarkerEditorForPlex
-   MarkerEditorForPlex $ ./MarkerEditor`;
+   MarkerEditorForPlex $ ./MarkerEditor
+!
+If either fails with "Permission denied", mark them as executable first:
+!
+   MarkerEditorForPlex $ chmod +x ./MarkerEditor ./start.sh`;
             break;
     }
 
@@ -687,6 +704,11 @@ function persistTargetOutput(dist, targetPlatform, targetArch) {
  * @param {SupportedArch} targetArch */
 async function packTarget(dist, targetPlatform, targetArch) {
     const zipName = `${binaryName}.v${version}-${targetPlatform}-${targetArch}`;
+    if (targetPlatform !== 'win32') {
+        packTarGz(dist, targetPlatform, zipName);
+        return;
+    }
+
     const cmd = getPackCommand(dist, targetPlatform, zipName);
 
     if (verbose) {
