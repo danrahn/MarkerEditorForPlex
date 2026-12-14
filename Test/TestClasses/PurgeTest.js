@@ -38,6 +38,7 @@ class PurgeTest extends TestBase {
             this.restorePurgesWithRedeleteTest,
             this.ignorePurgesWithReaddedMarkerTest,
             this.readdedUserCreatedMarkerNotReportedTest,
+            this.userAddedMarkerMatchingDeletedPlexMarkerNotReaddedTest,
             this.redeleteThenFailedRestoreUpdatesCacheTest,
             this.failedRedeleteKeepsReaddedMarkerTest,
             this.redeleteWithBackupFailureUpdatesCacheTest,
@@ -748,6 +749,41 @@ class PurgeTest extends TestBase {
         TestHelpers.checkError(await this.send(PostCommands.DeleteMarker, { id : oldId }));
         await this.#verifyNoPurges(1 /*sectionId*/);
 
+        const newId = addPlexMarker();
+        await this.#verifyReadded(episode.Id, oldId, newId);
+    }
+
+    /**
+     * A marker the user adds with the same timings as a Plex marker they deleted (by hand, import, or restore) wasn't
+     * added back by Plex, so it shouldn't be reported as readded, either right away or after a restart. If the user
+     * deletes it again and Plex adds the marker back, that should still be reported. */
+    async userAddedMarkerMatchingDeletedPlexMarkerNotReaddedTest() {
+        const episode = TestBase.DefaultMetadata.Show1.Season1.Episode1;
+        const addPlexMarker = () => {
+            this.testDb.run(`
+                INSERT INTO taggings
+                    (metadata_item_id, tag_id, "index", text, time_offset, end_time_offset, created_at, extra_data)
+                SELECT ?, tag_id, 0, text, 8000, 24000, created_at, extra_data FROM taggings WHERE id=?;`,
+            [episode.Id, TestBase.DefaultMetadata.Show1.Season1.Episode2.Marker1.Id]);
+            return this.testDb.get('SELECT MAX(id) AS id FROM taggings;').id;
+        };
+
+        const oldId = addPlexMarker();
+        await this.send(PostCommands.GetLibrary, { id : 1 });
+        TestHelpers.checkError(await this.send(PostCommands.DeleteMarker, { id : oldId }));
+        await this.#verifyNoPurges(1 /*sectionId*/);
+
+        const userMarker = await this.addMarker(episode.Id, 8000, 24000);
+        TestHelpers.verify(userMarker.id !== oldId, `Expected the user's marker to have a new id, found ${userMarker.id}.`);
+        await this.#verifyNoPurges(1 /*sectionId*/, episode.Id);
+
+        // The full rebuild on startup should come to the same conclusion.
+        await this.send(PostCommands.ServerReload);
+        await this.#verifyNoPurges(1 /*sectionId*/, episode.Id);
+
+        // Once the user's marker is gone, a marker Plex adds back is still reported.
+        TestHelpers.checkError(await this.send(PostCommands.DeleteMarker, { id : userMarker.id }));
+        await this.#verifyNoPurges(1 /*sectionId*/);
         const newId = addPlexMarker();
         await this.#verifyReadded(episode.Id, oldId, newId);
     }

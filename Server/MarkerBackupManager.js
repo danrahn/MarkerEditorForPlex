@@ -1426,8 +1426,15 @@ ORDER BY id DESC;`, [this.#uuids[sectionId]]);
         const deleteMap = {};
         /** @type {Set<MarkerAction>} */
         const deletedPlexMarkers = new Set();
+        /**
+         * Markers whose latest action says they exist, i.e. markers the user added (by hand, import, or restore) or
+         * edited. A deleted Plex marker that matches one of these wasn't added back by Plex.
+         * @type {Set<string>} */
+        const knownMarkers = new Set();
+        const markerKey = (sectionUuid, markerId) => `${sectionUuid}|${markerId}`;
         for (const action of markerActions) {
             if (action.op !== MarkerOp.Delete) {
+                knownMarkers.add(markerKey(action.section_uuid, action.marker_id));
                 continue;
             }
 
@@ -1449,7 +1456,7 @@ ORDER BY id DESC;`, [this.#uuids[sectionId]]);
         const existingMarkers = MarkerCache.existingMarkerMapFromDeletes(Array.from(deletedPlexMarkers));
         for (const deleted of deletedPlexMarkers) {
             const existingId = existingMarkers[deleted.show_id]?.[deleted.season_id]?.[deleted.parent_id]?.[deleted.start]?.[deleted.end];
-            if (existingId) {
+            if (existingId && !knownMarkers.has(markerKey(deleted.section_uuid, existingId))) {
                 deleted.readded = true;
                 deleted.readded_id = existingId;
                 this.#tagIncompleteDetachedAction(deleted, incompleteDetachedActionIds);
