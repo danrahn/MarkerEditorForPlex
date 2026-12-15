@@ -233,8 +233,11 @@ function sign(config, binaryPath, addons, entitlementsPath, verbose) {
             run(config.rcodesign, [...base, addon], { verbose });
         }
 
-        run(config.rcodesign, [...base, '--entitlements-xml-file', entitlementsPath, '--binary-identifier', BinaryIdentifier, binaryPath],
-            { verbose });
+        // rcodesign treats everything before the first colon of these settings as a "scope", so a Windows path like
+        // C:\...\entitlements.plist would be silently applied to a nonexistent "C" path instead of the binary. Scope
+        // them explicitly to the main binary, so the value can contain colons.
+        run(config.rcodesign, [...base, '--entitlements-xml-file', `@main:${entitlementsPath}`,
+            '--binary-identifier', `@main:${BinaryIdentifier}`, binaryPath], { verbose });
         return;
     }
 
@@ -244,6 +247,24 @@ function sign(config, binaryPath, addons, entitlementsPath, verbose) {
     }
 
     run('codesign', [...base, '--entitlements', entitlementsPath, '--identifier', BinaryIdentifier, binaryPath], { verbose });
+}
+
+/**
+ * Make sure the binary was signed with the JIT entitlements. Without them, V8 can't reserve memory for its code
+ * under the hardened runtime, and the binary crashes on launch ("Failed to reserve virtual memory for CodeRange").
+ * @param {MacSigningConfig} config
+ * @param {string} binaryPath
+ * @param {boolean} verbose */
+function verifyEntitlements(config, binaryPath, verbose) {
+    const command = config.backend === 'rcodesign' ?
+        [config.rcodesign, 'print-signature-info', binaryPath] :
+        ['codesign', '-d', '--entitlements', '-', '--xml', binaryPath];
+    const { output } = run(command[0], command.slice(1), { verbose });
+    for (const entitlement of ['com.apple.security.cs.allow-jit', 'com.apple.security.cs.allow-unsigned-executable-memory']) {
+        if (!output.includes(entitlement)) {
+            throw new Error(`The signed binary is missing the ${entitlement} entitlement, so it would crash on launch.`);
+        }
+    }
 }
 
 /**
@@ -308,6 +329,7 @@ export function signAndNotarizeMac(dist, binaryName, config, { verbose=false }={
 
         console.log(`Signing ${binaryName} and ${addons.length} native addon(s) with ${config.backend}`);
         sign(config, binaryPath, addons, entitlementsPath, verbose);
+        verifyEntitlements(config, binaryPath, verbose);
         chmodSync(binaryPath, 0o755);
 
         if (process.platform === 'darwin') {
