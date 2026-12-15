@@ -66,6 +66,30 @@ Because the binaries aren't signed, macOS probably won't allow the binary to run
 
 The packaged README tells macOS users to always start with `start.command`. Without a Developer ID signature and notarization, there's no way to make a downloaded `MarkerEditor` launch cleanly on its own.
 
+### Developer ID signing and notarization
+
+macOS builds are signed with a Developer ID (hardened runtime, plus the JIT entitlements V8 needs) and notarized whenever signing is configured through environment variables. Pass `sign` to make it mandatory, so a release build fails instead of silently producing an unsigned binary. A notarized build gets a README that tells users to run `MarkerEditor` directly, and `start.command` leaves Developer ID signatures alone.
+
+Set the variables below in the shell, or copy `Build/signing.env.example` to `Build/signing.env` (ignored by git) and fill it in. The build loads that file automatically, and variables already set in the shell take precedence. The variables only hold paths: keep the certificate, its password file and the notary key outside the repo.
+
+On any build host (including Windows), with [rcodesign](https://github.com/indygreg/apple-platform-rs/releases):
+
+| Variable | Value |
+|---|---|
+| `MARKER_EDITOR_MAC_P12` | Path to the Developer ID Application certificate and key, exported as `.p12` |
+| `MARKER_EDITOR_MAC_P12_PASSWORD_FILE` | Path to a file whose first line is the `.p12` password |
+| `MARKER_EDITOR_MAC_NOTARY_KEY` | Path to the JSON from `rcodesign encode-app-store-connect-api-key -o key.json <issuer-id> <key-id> AuthKey_<key-id>.p8`. Without it, builds are signed but not notarized. |
+| `MARKER_EDITOR_RCODESIGN` | Optional path to `rcodesign`, if it isn't on the `PATH` |
+
+On a macOS build host, with the keychain and Apple's tools instead:
+
+| Variable | Value |
+|---|---|
+| `MARKER_EDITOR_MAC_SIGN_IDENTITY` | Keychain identity, e.g. `Developer ID Application: Name (TEAMID)` |
+| `MARKER_EDITOR_MAC_NOTARY_PROFILE` | Profile created with `xcrun notarytool store-credentials`. Without it, builds are signed but not notarized. |
+
+Apple can't notarize a bare executable, so the build zips the signed binary and its native addons, submits the zip, and waits for Apple's verdict. A rejected submission fails the build and prints Apple's notarization log. The ticket can't be stapled to a bare binary, so Gatekeeper looks it up online the first time the binary runs.
+
 All-in-one release matrix example (build + pack for win/mac/linux x64+arm64):
 
 ```bash

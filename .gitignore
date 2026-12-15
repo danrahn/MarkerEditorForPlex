@@ -30,3 +30,9 @@ SVG/Raw/*
 # Local/environment-specific Docker Compose files and secrets.
 docker-compose.local.yml
 .env
+
+# macOS Finder metadata
+.DS_Store
+
+# Local macOS signing settings (see Build/signing.env.example)
+Build/signing.env

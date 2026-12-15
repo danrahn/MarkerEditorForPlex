@@ -17,6 +17,7 @@ import webpack from 'webpack';
 
 /** @typedef {!import('webpack').Stats} Stats */
 
+import { getMacSigningConfig, signAndNotarizeMac } from './MacSigning.js';
 import { applyWindowsResources } from './stampWindowsResources.js';
 import { ensureValidMachOSea } from './MachOFixups.js';
 import ReadMeGenerator from './ReadMeGenerator.cjs';
@@ -78,6 +79,9 @@ Options:
     debug                   Pass --debug to pkg.
     version <x.y.z>         Override Node.js version used for pkg target.
     verbose                 Print additional build command output.
+    sign                    Require macOS builds to be signed with a Developer ID (and notarized,
+                            if notarization credentials are set). Without it, macOS builds are
+                            still signed whenever signing is configured. See Build/MacSigning.js.
 
 Platforms:
     win32, win, windows
@@ -565,8 +569,10 @@ function packTarGz(dist, targetPlatform, zipName) {
 /**
  * Write a small README to include in the package. On Windows/Mac, simply
  * direct users to the wiki. Add a bit more information about launching
- * on Linux, as it's not "double-clickable" on all variants. */
-function writeReadme(targetPlatform) {
+ * on Linux, as it's not "double-clickable" on all variants.
+ * @param {SupportedPlatform} targetPlatform
+ * @param {boolean} notarized Whether the macOS binary is signed with a Developer ID and notarized. */
+function writeReadme(targetPlatform, notarized=false) {
     const recipeHeader = `~\n!\n-:-MARKER EDITOR ${version}\n!\n~\n!\n`;
 
     const recipeFooter = `
@@ -582,6 +588,19 @@ function writeReadme(targetPlatform) {
             recipe = `-:-Welcome to Marker Editor for Plex!`;
             break;
         case 'darwin':
+            if (notarized) {
+                recipe = `-:-Welcome to Marker Editor for Plex!
+!
+${targetBinaryName(targetPlatform)} is signed and notarized by Apple, so it can be run directly. From Terminal:
+!
+   ~ $ cd /path/to/MarkerEditorForPlex
+   MarkerEditorForPlex $ ./${targetBinaryName(targetPlatform)}
+!
+If macOS refuses to open it anyway, run ./${macLauncherName()} instead, which removes the download
+||quarantine before starting ${targetBinaryName(targetPlatform)}.`;
+                break;
+            }
+
             recipe = `-:-Welcome to Marker Editor for Plex!
 !
 IMPORTANT: On macOS, always start Marker Editor with ${macLauncherName()}, not by running
@@ -650,7 +669,14 @@ if command -v xattr >/dev/null 2>&1; then
     xattr -dr com.apple.quarantine "$SCRIPT_DIR" 2>/dev/null || true
 fi
 
+# Release builds may be signed with a Developer ID. Re-signing those ad-hoc would break them (the hardened
+# runtime only loads addons signed by the same team), so only sign builds that don't have a team ID.
+TEAM_ID=""
 if command -v codesign >/dev/null 2>&1; then
+    TEAM_ID="$(codesign -dv "$BIN" 2>&1 | sed -n 's/^TeamIdentifier=//p' || true)"
+fi
+
+if [[ -z "$TEAM_ID" || "$TEAM_ID" == "not set" ]] && command -v codesign >/dev/null 2>&1; then
     # Signing the full binary takes a moment, so skip it if it's already signed.
     if ! codesign -d "$BIN" >/dev/null 2>&1; then
         codesign --force --sign - --timestamp=none "$BIN" 2>/dev/null || true
@@ -758,8 +784,10 @@ async function packTarget(dist, targetPlatform, targetArch) {
  * @param {(message: string) => void} msg
  * @param {SupportedPlatform} targetPlatform
  * @param {SupportedArch} targetArch
- * @param {string?} nodeVersionOverride */
-async function buildExecutable(msg, targetPlatform, targetArch, nodeVersionOverride=null) {
+ * @param {string?} nodeVersionOverride
+ * @param {import('./MacSigning.js').MacSigningConfig?} macSigning Developer ID signing configuration, if any.
+ * @returns {Promise<import('./MacSigning.js').MacSigningResult|undefined>} */
+async function buildExecutable(msg, targetPlatform, targetArch, nodeVersionOverride=null, macSigning=null) {
     msg('Building exe');
     const targetNodeVersion = await toExe(targetPlatform, targetArch, nodeVersionOverride);
     if (targetPlatform === 'darwin') {
@@ -769,6 +797,11 @@ async function buildExecutable(msg, targetPlatform, targetArch, nodeVersionOverr
 
     msg('Copying native modules');
     await copyNativeModules(targetArch, targetPlatform, targetNodeVersion);
+
+    if (targetPlatform === 'darwin' && macSigning) {
+        msg('Signing and notarizing macOS binary');
+        return signAndNotarizeMac(resolve(buildDir, '../dist'), targetBinaryName(targetPlatform), macSigning, { verbose });
+    }
 
     if (targetPlatform === 'win32') {
         msg('Applying Windows icon/version');
@@ -822,6 +855,22 @@ async function copyNativeModules(arch, targetPlatform, nodeVersion) {
 
 /**
  * Full pipeline to create MarkerEditor. */
+/**
+ * Read the macOS signing configuration before the long build steps, so a bad configuration fails fast.
+ * @param {SupportedPlatform[]} targetPlatforms */
+function readMacSigningConfig(targetPlatforms) {
+    if (!targetPlatforms.includes('darwin')) {
+        return null;
+    }
+
+    const config = getMacSigningConfig();
+    if (args.includes('sign') && !config) {
+        throw new Error('"sign" was passed, but macOS signing isn\'t configured. See Build/MacSigning.js for the environment variables.');
+    }
+
+    return config;
+}
+
 async function build() {
     if (showHelp()) {
         printHelp();
@@ -832,6 +881,8 @@ async function build() {
     const targetPlatforms = getTargetPlatforms();
     const targetArchitectures = getTargetArchitectures();
     const packRequested = args.includes('zip') || args.includes('pack');
+    const macSigning = readMacSigningConfig(targetPlatforms);
+
     /** @type {{ targetPlatform: SupportedPlatform, targetArch: SupportedArch }[]} */
     const buildTargets = [];
     for (const targetPlatform of targetPlatforms) {
@@ -876,10 +927,10 @@ async function build() {
         }
 
         clearTargetRuntimeOutput(dist);
-        await buildExecutable(msg, targetPlatform, targetArch, nodeVersion);
+        const signing = await buildExecutable(msg, targetPlatform, targetArch, nodeVersion, macSigning);
 
         msg('Writing README');
-        writeReadme(targetPlatform);
+        writeReadme(targetPlatform, !!signing?.notarized);
 
         if (targetPlatform === 'linux') {
             msg('Writing Linux Start script');
